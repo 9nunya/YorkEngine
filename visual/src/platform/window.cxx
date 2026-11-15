@@ -1,0 +1,95 @@
+#include "platform/window.hxx"
+
+#include <stdexcept>
+#include <utility>
+
+namespace york::platform {
+    namespace {
+        uint32_t liveWindowCount{};
+    }
+
+    Window::Window(const int width, const int height, std::string title, const bool visible)
+        : title_{std::move(title)} {
+        initialize(width, height, visible);
+    }
+
+    Window::~Window() {
+        gamepad_.reset();
+        input_.reset();
+        if (window_ != nullptr)
+            glfwDestroyWindow(window_);
+        if (liveWindowCount > 0 && --liveWindowCount == 0)
+            glfwTerminate();
+    }
+
+    void Window::initialize(const int width, const int height, const bool visible) {
+        if (liveWindowCount == 0 && !glfwInit())
+            throw std::runtime_error("Failed to initialize GLFW.");
+
+        glfwWindowHint(GLFW_CLIENT_API, GLFW_NO_API);
+        glfwWindowHint(GLFW_RESIZABLE, GLFW_TRUE);
+        glfwWindowHint(GLFW_VISIBLE, visible ? GLFW_TRUE : GLFW_FALSE);
+        window_ = glfwCreateWindow(width, height, title_.c_str(), nullptr, nullptr);
+        // Hints are global; leave the default behind for the next window.
+        glfwWindowHint(GLFW_VISIBLE, GLFW_TRUE);
+        if (window_ == nullptr) {
+            if (liveWindowCount == 0)
+                glfwTerminate();
+            throw std::runtime_error("Failed to create the GLFW window.");
+        }
+        ++liveWindowCount;
+
+        int framebufferWidth = 0;
+        int framebufferHeight = 0;
+        glfwGetFramebufferSize(window_, &framebufferWidth, &framebufferHeight);
+        framebufferWidth_ = framebufferWidth;
+        framebufferHeight_ = framebufferHeight;
+        try {
+            input_ = std::make_unique<input::WindowMkbInput>(window_);
+            gamepad_ = std::make_unique<input::GamepadInput>();
+        } catch (...) {
+            gamepad_.reset();
+            input_.reset();
+            glfwDestroyWindow(window_);
+            window_ = nullptr;
+            --liveWindowCount;
+            if (liveWindowCount == 0)
+                glfwTerminate();
+            throw;
+        }
+        glfwSetWindowUserPointer(window_, this);
+        glfwSetFramebufferSizeCallback(window_, framebufferResizeCallback);
+    }
+
+    std::pair<int, int> Window::framebufferSize() const {
+        int width = 0;
+        int height = 0;
+        if (window_ != nullptr)
+            glfwGetFramebufferSize(window_, &width, &height);
+        return {width, height};
+    }
+
+    void Window::framebufferResizeCallback(GLFWwindow *window,
+                                           const int width,
+                                           const int height) {
+        const auto self = static_cast<Window *>(glfwGetWindowUserPointer(window));
+        if (self == nullptr)
+            return;
+        self->framebufferResized_ = true;
+        self->framebufferWidth_ = width;
+        self->framebufferHeight_ = height;
+    }
+
+    void Window::pollEvents() {
+        input::beginInputFrame();
+        input::beginGamepadInputFrame();
+        glfwPollEvents();
+        input::pollGamepads();
+    }
+
+    bool Window::consumeResize() {
+        const bool resized = framebufferResized_;
+        framebufferResized_ = false;
+        return resized;
+    }
+}

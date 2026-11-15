@@ -1,0 +1,55 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Resolve symlinks so an installed launcher can be linked from another bin dir.
+service_script=${BASH_SOURCE[0]}
+while [[ -L "$service_script" ]]; do
+    service_dir=$(cd -P "$(dirname "$service_script")" && pwd)
+    service_target=$(readlink "$service_script")
+    [[ "$service_target" = /* ]] || service_target="$service_dir/$service_target"
+    service_script=$service_target
+done
+here=$(cd -P "$(dirname "$service_script")" && pwd)
+prefix=$(dirname "$here")
+
+# Installed layout: <prefix>/bin/york-lsp, <prefix>/libexec/york-lsp/luau-lsp,
+# and <prefix>/share/york-lsp/{YorkEngine.d.luau,settings.json}.
+server=${YORK_LSP_SERVER:-"$prefix/libexec/york-lsp/luau-lsp"}
+definitions=${YORK_LSP_DEFINITIONS:-"$prefix/share/york-lsp/YorkEngine.d.luau"}
+settings=${YORK_LSP_SETTINGS:-"$prefix/share/york-lsp/settings.json"}
+
+# Development checkout fallback: lsp/build plus engine/types beside lsp/.
+if [[ ! -x "$server" && -x "$here/build/luau-lsp" ]]; then
+    server="$here/build/luau-lsp"
+fi
+if [[ ! -f "$definitions" && -f "$here/../engine/types/YorkEngine.d.luau" ]]; then
+    definitions="$here/../engine/types/YorkEngine.d.luau"
+fi
+if [[ ! -f "$settings" && -f "$here/settings.json" ]]; then
+    settings="$here/settings.json"
+fi
+
+if [[ ! -x "$server" ]]; then
+    echo "york-lsp: language server not found at $server" >&2
+    echo "york-lsp: run lsp/install.sh or set YORK_LSP_SERVER" >&2
+    exit 1
+fi
+if [[ ! -f "$definitions" ]]; then
+    echo "york-lsp: York type definitions not found at $definitions" >&2
+    echo "york-lsp: run lsp/install.sh or set YORK_LSP_DEFINITIONS" >&2
+    exit 1
+fi
+if [[ ! -f "$settings" ]]; then
+    echo "york-lsp: settings not found at $settings" >&2
+    echo "york-lsp: run lsp/install.sh or set YORK_LSP_SETTINGS" >&2
+    exit 1
+fi
+
+# Clients such as the CLion Luau plugin invoke "<server> lsp"; the subcommand is
+# supplied below, so a leading "lsp" would reach luau-lsp as a stray positional.
+if [[ "${1:-}" == lsp ]]; then
+    shift
+fi
+
+exec "$server" lsp "--definitions:@york=$definitions" "--settings=$settings" \
+    "--flag:LuauSolverV2=true" "$@"

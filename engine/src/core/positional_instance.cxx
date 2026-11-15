@@ -1,0 +1,83 @@
+#include "engine/core/positional_instance.hxx"
+
+#include <cmath>
+#include <stdexcept>
+#include <utility>
+#include <vector>
+
+namespace york::engine {
+    namespace {
+        bool sameVector(const glm::vec3 &left, const glm::vec3 &right) {
+            return left.x == right.x && left.y == right.y && left.z == right.z;
+        }
+
+        bool sameRotation(const glm::quat &left, const glm::quat &right) {
+            const float dot = glm::dot(glm::normalize(left), glm::normalize(right));
+            return std::abs(dot) >= 1.0f - 1e-6f;
+        }
+
+        struct WorldChange {
+            PositionalInstance *instance{};
+            PFrame oldWorld{};
+        };
+    }
+
+    PositionalInstance::PositionalInstance(
+        std::vector<ClassAttribute> classAttributes,
+        const InstanceType instanceType,
+        std::string name)
+        : Instance{std::move(classAttributes), instanceType, std::move(name)} {}
+
+    PFrame PositionalInstance::worldPFrame() const {
+        for (Instance *ancestor = parent(); ancestor != nullptr; ancestor = ancestor->parent())
+            if (auto *positional = dynamic_cast<PositionalInstance *>(ancestor))
+                return compose(positional->worldPFrame(), localPFrame_);
+        return localPFrame_;
+    }
+
+    void PositionalInstance::setLocalPFrame(PFrame frame) {
+        const glm::quat &rotation = frame.rotation;
+        const float squaredLength = glm::dot(rotation, rotation);
+        if (!std::isfinite(frame.position.x) || !std::isfinite(frame.position.y) ||
+            !std::isfinite(frame.position.z) || !std::isfinite(rotation.w) ||
+            !std::isfinite(rotation.x) || !std::isfinite(rotation.y) ||
+            !std::isfinite(rotation.z) || !std::isfinite(squaredLength) || squaredLength <= 1e-12f)
+            throw std::invalid_argument("invalid positional frame");
+        frame.rotation = glm::normalize(frame.rotation);
+        const PFrame oldLocal = localPFrame_;
+        const bool positionChanged = !sameVector(oldLocal.position, frame.position);
+        const bool rotationChanged = !sameRotation(oldLocal.rotation, frame.rotation);
+        if (!positionChanged && !rotationChanged)
+            return;
+
+        std::vector<WorldChange> affected;
+        affected.reserve(descendants().size() + 1);
+        affected.push_back({this, worldPFrame()});
+        for (Instance *descendant : descendants())
+            if (auto *positional = dynamic_cast<PositionalInstance *>(descendant))
+                affected.push_back({positional, positional->worldPFrame()});
+
+        localPFrame_ = frame;
+        if (positionChanged)
+            PositionChanged.fire(frame.position, oldLocal.position);
+        if (rotationChanged)
+            RotationChanged.fire(frame.rotation, oldLocal.rotation);
+        PFrameChanged.fire(frame, oldLocal);
+
+        for (const WorldChange &change : affected)
+            change.instance->WorldPFrameChanged.fire(
+                change.instance->worldPFrame(), change.oldWorld);
+    }
+
+    void PositionalInstance::setPosition(const glm::vec3 position) {
+        PFrame next = localPFrame_;
+        next.position = position;
+        setLocalPFrame(next);
+    }
+
+    void PositionalInstance::setRotation(const glm::quat rotation) {
+        PFrame next = localPFrame_;
+        next.rotation = rotation;
+        setLocalPFrame(next);
+    }
+}

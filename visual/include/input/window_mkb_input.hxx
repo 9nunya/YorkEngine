@@ -1,0 +1,119 @@
+//
+// Created by Nunya Bidness on 11/1/26.
+//
+
+#ifndef YORK_WINDOW_MKB_INPUT_HXX
+#define YORK_WINDOW_MKB_INPUT_HXX
+
+#include <glm/vec2.hpp>
+
+#include <unordered_set>
+
+#include "GLFW/glfw3.h"
+
+namespace york::input {
+
+    // Per-window mouse/keyboard state fed by GLFW callbacks.
+    // Mouse and scroll deltas accumulate between calls to consumeMouseDelta /
+    // consumeScrollDelta; nothing is delivered twice. "Pressed" edges are
+    // visible until the next platform::Window::pollEvents() boundary, which clears them.
+    class WindowMkbInput {
+    public:
+        explicit WindowMkbInput(GLFWwindow *window);
+        ~WindowMkbInput();
+
+        WindowMkbInput(const WindowMkbInput &) = delete;
+        WindowMkbInput &operator=(const WindowMkbInput &) = delete;
+
+        [[nodiscard]] bool isKeyDown(const int key) const
+            { return heldKeys_.contains(key); }
+        [[nodiscard]] bool isMouseButtonDown(const int button) const
+            { return heldMouseButtons_.contains(button); }
+
+        // Edge-triggered: true only while the press event is in the current
+        // frame's press set (cleared by the next platform::Window::pollEvents()).
+        [[nodiscard]] bool wasKeyPressed(const int key) const
+            { return pressedKeys_.contains(key); }
+        [[nodiscard]] bool wasMouseButtonPressed(const int button) const
+            { return pressedMouseButtons_.contains(button); }
+
+        [[nodiscard]] glm::vec2 getMousePosition() const
+            { return mousePosition_; };
+        // Returns the delta accumulated since the last call and zeroes it.
+        [[nodiscard]] glm::vec2 consumeMouseDelta();
+        // Returns the scroll offsets accumulated since the last call and zeroes them.
+        [[nodiscard]] glm::vec2 consumeScrollDelta();
+        [[nodiscard]] bool isWindowFocused() const
+            { return windowFocused_; };
+        [[nodiscard]] bool isMouseLocked() const
+            { return isMouseLocked_; };
+
+        void setMouseLocked(bool lock);
+
+        // Like setMouseLocked, the cursor is hidden and raw deltas keep
+        // flowing, but getMousePosition() stays pinned at the position the
+        // cursor had when the lock began, and the cursor returns there when
+        // the lock ends. Mutually exclusive with setMouseLocked: the most
+        // recent call wins.
+        void setMouseLockedInPlace(bool lock);
+        [[nodiscard]] bool isMouseLockedInPlace() const
+            { return lockedInPlace_; }
+
+    private:
+        friend void beginInputFrame();
+
+        void beginFrame();
+        // Applies the GLFW cursor and raw-motion modes for the current lock state.
+        void applyCursorMode();
+
+        static void keyCallback(
+            GLFWwindow *window,
+            int key,
+            int scancode,
+            int action,
+            int mods);
+        static void mouseButtonCallback(
+            GLFWwindow *window,
+            int button,
+            int action,
+            int mods);
+        static void cursorPositionCallback(
+            GLFWwindow *window,
+            double x,
+            double y);
+        static void scrollCallback(
+            GLFWwindow *window,
+            double x,
+            double y);
+        static void windowFocusCallback(
+            GLFWwindow *window,
+            int focused);
+
+        GLFWwindow *window_;
+        glm::vec2 mousePosition_{};
+        // The last position GLFW reported, used for deltas. It differs from
+        // mousePosition_ while locked in place, where that stays pinned.
+        glm::vec2 lastCursorPosition_{};
+        glm::vec2 lockAnchor_{};
+        // Cursor callbacks before the first one (or after a focus loss / lock
+        // toggle) only re-anchor mousePosition_; they emit no delta, so the
+        // camera never jumps by (0,0) -> cursor or by a gap while unfocused.
+        bool hasMousePosition_{false};
+        glm::vec2 mouseDeltaAccumulator_{};
+        glm::vec2 scrollAccumulator_{};
+        bool isMouseLocked_{false};
+        bool lockedInPlace_{false};
+        bool windowFocused_{false};
+        std::unordered_set<int> heldKeys_{};
+        std::unordered_set<int> heldMouseButtons_{};
+        std::unordered_set<int> pressedKeys_{};
+        std::unordered_set<int> pressedMouseButtons_{};
+    };
+
+    // Clears the per-frame press sets of all live instances. Called by
+    // platform::Window::pollEvents before pumping GLFW events.
+    void beginInputFrame();
+
+}
+
+#endif //YORK_WINDOW_MKB_INPUT_HXX

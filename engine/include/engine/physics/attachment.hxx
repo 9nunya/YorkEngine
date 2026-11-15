@@ -1,0 +1,6 @@
+#ifndef YORK_ENGINE_PHYSICS_ATTACHMENT_COMPAT_HXX
+#define YORK_ENGINE_PHYSICS_ATTACHMENT_COMPAT_HXX
+
+#include "engine/physics/instances/attachment.hxx"
+
+#endif // YORK_ENGINE_PHYSICS_ATTACHMENT_COMPAT_HXX

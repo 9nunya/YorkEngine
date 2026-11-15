@@ -1,0 +1,471 @@
+#include "render/visual_assets.hxx"
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstring>
+#include <iterator>
+#include <limits>
+#include <optional>
+#include <stdexcept>
+#include <utility>
+
+#include "render/device.hxx"
+#include "render/render_pipeline.hxx"
+#include "util/vulkan.hxx"
+
+namespace york::render {
+    namespace {
+        constexpr uint32_t kMaterialTextureCount = 5;
+        constexpr size_t kFallbackBaseColor = 0;
+        constexpr size_t kFallbackMetallicRoughness = 1;
+        constexpr size_t kFallbackNormal = 2;
+        constexpr size_t kFallbackOcclusion = 3;
+        constexpr size_t kFallbackEmissive = 4;
+
+        [[nodiscard]] vk::Filter mapFilter(const types::TextureFilter filter) {
+            switch (filter) {
+                case types::TextureFilter::Nearest:
+                case types::TextureFilter::NearestMipmapNearest:
+                case types::TextureFilter::NearestMipmapLinear:
+                    return vk::Filter::eNearest;
+                case types::TextureFilter::Linear:
+                case types::TextureFilter::LinearMipmapNearest:
+                case types::TextureFilter::LinearMipmapLinear:
+                    return vk::Filter::eLinear;
+            }
+            throw std::runtime_error("unsupported texture filter");
+        }
+
+        [[nodiscard]] vk::SamplerMipmapMode mapMipMode(const types::TextureFilter filter) {
+            return filter == types::TextureFilter::NearestMipmapNearest ||
+                   filter == types::TextureFilter::LinearMipmapNearest
+                ? vk::SamplerMipmapMode::eNearest
+                : vk::SamplerMipmapMode::eLinear;
+        }
+
+        [[nodiscard]] bool usesMipmaps(const types::TextureFilter filter) {
+            return filter == types::TextureFilter::NearestMipmapNearest ||
+                   filter == types::TextureFilter::LinearMipmapNearest ||
+                   filter == types::TextureFilter::NearestMipmapLinear ||
+                   filter == types::TextureFilter::LinearMipmapLinear;
+        }
+
+        [[nodiscard]] vk::SamplerAddressMode mapWrap(const types::TextureWrap wrap) {
+            switch (wrap) {
+                case types::TextureWrap::ClampToEdge: return vk::SamplerAddressMode::eClampToEdge;
+                case types::TextureWrap::MirroredRepeat: return vk::SamplerAddressMode::eMirroredRepeat;
+                case types::TextureWrap::Repeat: return vk::SamplerAddressMode::eRepeat;
+            }
+            throw std::runtime_error("unsupported texture wrap mode");
+        }
+
+        [[nodiscard]] types::FragmentMaterialParams buildMaterialParams(
+            const types::SceneMaterialData &data) {
+            const auto makeUv = [](const types::TextureUvTransform &transform) {
+                const float cosine = std::cos(transform.rotation);
+                const float sine = std::sin(transform.rotation);
+                return types::TextureUvTransformParams{
+                    .scaleOffset = {transform.scale.x, transform.scale.y,
+                                    transform.offset.x, transform.offset.y},
+                    .rotation = {cosine, sine, 0.0f, 0.0f},
+                };
+            };
+
+            types::FragmentMaterialParams params{};
+            params.baseColorFactor = data.baseColorFactor;
+            params.emissiveFactor = glm::vec4{data.emissiveFactor, 0.0f};
+            params.metallicFactor = data.metallicFactor;
+            params.roughnessFactor = data.roughnessFactor;
+            params.normalScale = data.normalScale;
+            params.occlusionStrength = data.occlusionStrength;
+            params.alphaCutoff = data.alphaCutoff;
+            params.alphaMode = static_cast<uint32_t>(data.alphaMode);
+            params.doubleSided = data.doubleSided ? 1u : 0u;
+            params.unlit = data.unlit ? 1u : 0u;
+            params.textureTexCoordSets0 = {
+                data.baseColorTexCoord,
+                data.metallicRoughnessTexCoord,
+                data.normalMapTexCoord,
+                data.occlusionTexCoord,
+            };
+            params.textureTexCoordSets1.x = data.emissiveTexCoord;
+            params.baseColorTransform = makeUv(data.baseColorTransform);
+            params.metallicRoughnessTransform = makeUv(data.metallicRoughnessTransform);
+            params.normalTransform = makeUv(data.normalMapTransform);
+            params.occlusionTransform = makeUv(data.occlusionTransform);
+            params.emissiveTransform = makeUv(data.emissiveTransform);
+            return params;
+        }
+
+        void writeImageDescriptor(Device &device,
+                                  const vk::DescriptorSet &set,
+                                  const uint32_t binding,
+                                  const vk::Sampler sampler,
+                                  const vk::ImageView view) {
+            const vk::DescriptorImageInfo imageInfo{
+                .sampler = sampler,
+                .imageView = view,
+                .imageLayout = vk::ImageLayout::eShaderReadOnlyOptimal,
+            };
+            const vk::WriteDescriptorSet write{
+                .dstSet = set,
+                .dstBinding = binding,
+                .dstArrayElement = 0,
+                .descriptorCount = 1,
+                .descriptorType = vk::DescriptorType::eCombinedImageSampler,
+                .pImageInfo = &imageInfo,
+            };
+            device.getDevice().updateDescriptorSets(write, {});
+        }
+
+        void writeParameterDescriptor(Device &device,
+                                      const vk::DescriptorSet &set,
+                                      const uint32_t binding,
+                                      const vk::Buffer buffer,
+                                      const vk::DeviceSize byteSize) {
+            const vk::DescriptorBufferInfo bufferInfo{
+                .buffer = buffer,
+                .offset = 0,
+                .range = byteSize,
+            };
+            const vk::WriteDescriptorSet write{
+                .dstSet = set,
+                .dstBinding = binding,
+                .dstArrayElement = 0,
+                .descriptorCount = 1,
+                .descriptorType = vk::DescriptorType::eUniformBuffer,
+                .pBufferInfo = &bufferInfo,
+            };
+            device.getDevice().updateDescriptorSets(write, {});
+        }
+    }
+
+    VisualAssets::VisualAssets(Device &device, const RenderPipeline &pipeline)
+        : device_{device}, pipeline_{pipeline} {}
+
+    VisualAssets::~VisualAssets() = default;
+
+    void VisualAssets::initialize() {
+        if (initialized_)
+            throw std::logic_error("VisualAssets is already initialized");
+        createFallbackResources();
+        initialized_ = true;
+    }
+
+    vk::raii::Sampler VisualAssets::createSampler(const types::SamplerData &data) const {
+        const float maxLod = usesMipmaps(data.minFilter) ? VK_LOD_CLAMP_NONE : 0.0f;
+        return device_.getDevice().createSampler(vk::SamplerCreateInfo{
+            .magFilter = mapFilter(data.magFilter),
+            .minFilter = mapFilter(data.minFilter),
+            .mipmapMode = mapMipMode(data.minFilter),
+            .addressModeU = mapWrap(data.wrapS),
+            .addressModeV = mapWrap(data.wrapT),
+            .addressModeW = mapWrap(data.wrapT),
+            .mipLodBias = 0.0f,
+            .anisotropyEnable = false,
+            .maxAnisotropy = 1.0f,
+            .compareEnable = false,
+            .compareOp = vk::CompareOp::eNever,
+            .minLod = 0.0f,
+            .maxLod = maxLod,
+            .borderColor = vk::BorderColor::eFloatOpaqueBlack,
+            .unnormalizedCoordinates = false,
+        });
+    }
+
+    void VisualAssets::createFallbackResources() {
+        const auto addFallback = [this](const glm::u8vec4 color,
+                                        const char *name,
+                                        const types::TextureColorSpace colorSpace,
+                                        const bool normalMap = false) {
+            types::ImageData image{
+                .name = name,
+                .mimeType = "image/raw-rgba",
+                .width = 1,
+                .height = 1,
+                .rgbaPixels = {color.r, color.g, color.b, color.a},
+            };
+            images_.push_back(std::make_unique<TextureImage>(device_, image, colorSpace, normalMap));
+        };
+
+        samplers_.emplace_back(createSampler(types::SamplerData{}));
+        addFallback({255, 255, 255, 255}, "Fallback base color",
+                    types::TextureColorSpace::Srgb);
+        addFallback({255, 255, 255, 255}, "Fallback metallic roughness",
+                    types::TextureColorSpace::Linear);
+        addFallback({128, 128, 255, 255}, "Fallback flat normal",
+                    types::TextureColorSpace::Linear, true);
+        addFallback({255, 255, 255, 255}, "Fallback occlusion",
+                    types::TextureColorSpace::Linear);
+        addFallback({0, 0, 0, 255}, "Fallback emissive",
+                    types::TextureColorSpace::Srgb);
+
+        types::FragmentMaterialParams fallbackParams{};
+        fallbackParams.metallicFactor = 0.0f;
+        fallbackParams.roughnessFactor = 1.0f;
+        auto fallbackAllocation = util::vulkan::createBuffer(
+            device_, sizeof(fallbackParams), vk::BufferUsageFlagBits::eUniformBuffer,
+            vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent);
+        fallbackParameterMemory_ = std::move(fallbackAllocation.memory);
+        fallbackParameterBuffer_ = std::move(fallbackAllocation.buffer);
+        void *mapped = fallbackParameterMemory_.mapMemory(0, sizeof(fallbackParams));
+        std::memcpy(mapped, &fallbackParams, sizeof(fallbackParams));
+        fallbackParameterMemory_.unmapMemory();
+
+        const std::array poolSizes{
+            vk::DescriptorPoolSize{
+                .type = vk::DescriptorType::eCombinedImageSampler,
+                .descriptorCount = kMaterialTextureCount,
+            },
+            vk::DescriptorPoolSize{
+                .type = vk::DescriptorType::eUniformBuffer,
+                .descriptorCount = 1,
+            },
+        };
+        descriptorPools_.push_back(device_.getDevice().createDescriptorPool(
+            vk::DescriptorPoolCreateInfo{
+                .flags = vk::DescriptorPoolCreateFlagBits::eFreeDescriptorSet,
+                .maxSets = 1,
+                .poolSizeCount = static_cast<uint32_t>(poolSizes.size()),
+                .pPoolSizes = poolSizes.data(),
+            }));
+        const vk::DescriptorSetLayout layout = *pipeline_.getMaterialDescriptorSetLayout();
+        auto sets = device_.getDevice().allocateDescriptorSets(vk::DescriptorSetAllocateInfo{
+            .descriptorPool = *descriptorPools_.back(),
+            .descriptorSetCount = 1,
+            .pSetLayouts = &layout,
+        });
+        fallbackDescriptorSet_ = std::move(sets.front());
+        for (uint32_t binding = 0; binding < kMaterialTextureCount; ++binding)
+            writeImageDescriptor(device_, *fallbackDescriptorSet_, binding,
+                                 *samplers_.front(), images_[binding]->view());
+        writeParameterDescriptor(device_, *fallbackDescriptorSet_, 5,
+                                 *fallbackParameterBuffer_, sizeof(fallbackParams));
+    }
+
+    types::FragmentMaterialParams VisualAssets::makeMaterialParams(
+        const types::SceneMaterialData &data) const {
+        return buildMaterialParams(data);
+    }
+
+    size_t VisualAssets::createTextureVariant(
+        const types::VisualAssetBundle &data,
+        const uint32_t imageIndex,
+        const types::TextureColorSpace colorSpace,
+        const bool normalMap,
+        std::map<std::tuple<uint32_t, types::TextureColorSpace, bool>, size_t> &cache) {
+        if (imageIndex >= data.images.size())
+            throw std::out_of_range("material refers to an image that is not in the loaded scene");
+        const auto key = std::tuple{imageIndex, colorSpace, normalMap};
+        if (const auto found = cache.find(key); found != cache.end())
+            return found->second;
+        const size_t index = images_.size();
+        images_.push_back(std::make_unique<TextureImage>(
+            device_, data.images[imageIndex], colorSpace, normalMap));
+        cache.emplace(key, index);
+        return index;
+    }
+
+    SceneAssetHandles VisualAssets::loadSceneData(const types::VisualAssetBundle &data) {
+        if (!initialized_)
+            throw std::logic_error("initialize VisualAssets before loading scene assets");
+        if (data.meshes.size() > std::numeric_limits<uint64_t>::max() - nextMeshId_ ||
+            data.materials.size() > std::numeric_limits<uint64_t>::max() - nextMaterialId_)
+            throw std::length_error("scene asset count exceeds visual resource ID range");
+        if (materials_.size() > std::numeric_limits<uint32_t>::max() ||
+            data.materials.size() > std::numeric_limits<uint32_t>::max() - materials_.size() ||
+            data.materials.size() > std::numeric_limits<uint32_t>::max() / kMaterialTextureCount)
+            throw std::length_error("scene material count exceeds descriptor indexing limits");
+        for (const auto &mesh : data.meshes)
+            for (const auto &primitive : mesh.primitives)
+                if (primitive.materialIndex && *primitive.materialIndex >= data.materials.size())
+                    throw std::out_of_range("mesh primitive refers to a missing scene material");
+        for (const auto &texture : data.textures) {
+            if (texture.imageIndex >= data.images.size())
+                throw std::out_of_range("scene texture refers to a missing image");
+            if (texture.samplerIndex && *texture.samplerIndex >= data.samplers.size())
+                throw std::out_of_range("scene texture refers to a missing sampler");
+        }
+        for (const auto &material : data.materials) {
+            const std::optional<uint32_t> maps[]{
+                material.baseColorTextureIndex,
+                material.metallicRoughnessTextureIndex,
+                material.normalMapTextureIndex,
+                material.occlusionTextureIndex,
+                material.emissiveTextureIndex,
+            };
+            for (const auto map : maps)
+                if (map && *map >= data.textures.size())
+                    throw std::out_of_range("scene material refers to a missing texture");
+            const uint32_t texCoords[]{
+                material.baseColorTexCoord,
+                material.metallicRoughnessTexCoord,
+                material.normalMapTexCoord,
+                material.occlusionTexCoord,
+                material.emissiveTexCoord,
+            };
+            for (const uint32_t texCoord : texCoords)
+                if (texCoord > 1)
+                    throw std::out_of_range("VisualAssets supports TEXCOORD_0 and TEXCOORD_1");
+        }
+
+        const size_t meshCountBefore = meshes_.size();
+        const size_t imageCountBefore = images_.size();
+        const size_t samplerCountBefore = samplers_.size();
+        const size_t poolCountBefore = descriptorPools_.size();
+        const size_t materialCountBefore = materials_.size();
+        const uint64_t nextMeshIdBefore = nextMeshId_;
+        const uint64_t nextMaterialIdBefore = nextMaterialId_;
+        try {
+            const size_t samplerOffset = samplers_.size();
+            for (const auto &sampler : data.samplers)
+                samplers_.emplace_back(createSampler(sampler));
+
+            std::map<std::tuple<uint32_t, types::TextureColorSpace, bool>, size_t> imageVariants;
+            const auto resolveMap = [&](const std::optional<uint32_t> textureIndex,
+                                        const types::TextureColorSpace colorSpace,
+                                        const bool normalMap,
+                                        const size_t fallbackImage) {
+                if (!textureIndex)
+                    return std::pair{*samplers_.front(), images_[fallbackImage]->view()};
+                const auto &texture = data.textures.at(*textureIndex);
+                const size_t image = createTextureVariant(
+                    data, texture.imageIndex, colorSpace, normalMap, imageVariants);
+                const size_t samplerIndex = texture.samplerIndex
+                    ? samplerOffset + *texture.samplerIndex
+                    : 0;
+                return std::pair{*samplers_.at(samplerIndex), images_.at(image)->view()};
+            };
+
+            SceneAssetHandles handles;
+            handles.meshes.reserve(data.meshes.size());
+            const uint32_t materialOffset = static_cast<uint32_t>(materials_.size());
+            for (const auto &meshData : data.meshes) {
+                const MeshId id{nextMeshId_++};
+                meshes_.emplace(std::piecewise_construct,
+                                std::forward_as_tuple(id),
+                                std::forward_as_tuple(meshData, device_, materialOffset));
+                handles.meshes.push_back(id);
+            }
+
+            handles.materials.reserve(data.materials.size());
+            if (!data.materials.empty()) {
+                const uint32_t materialCount = static_cast<uint32_t>(data.materials.size());
+                const std::array poolSizes{
+                    vk::DescriptorPoolSize{
+                        .type = vk::DescriptorType::eCombinedImageSampler,
+                        .descriptorCount = materialCount * kMaterialTextureCount,
+                    },
+                    vk::DescriptorPoolSize{
+                        .type = vk::DescriptorType::eUniformBuffer,
+                        .descriptorCount = materialCount,
+                    },
+                };
+                descriptorPools_.push_back(device_.getDevice().createDescriptorPool(
+                    vk::DescriptorPoolCreateInfo{
+                        .flags = vk::DescriptorPoolCreateFlagBits::eFreeDescriptorSet,
+                        .maxSets = materialCount,
+                        .poolSizeCount = static_cast<uint32_t>(poolSizes.size()),
+                        .pPoolSizes = poolSizes.data(),
+                    }));
+                std::vector<vk::DescriptorSetLayout> layouts(
+                    materialCount, *pipeline_.getMaterialDescriptorSetLayout());
+                auto sets = device_.getDevice().allocateDescriptorSets(vk::DescriptorSetAllocateInfo{
+                    .descriptorPool = *descriptorPools_.back(),
+                    .descriptorSetCount = materialCount,
+                    .pSetLayouts = layouts.data(),
+                });
+
+                for (size_t materialIndex = 0; materialIndex < data.materials.size(); ++materialIndex) {
+                    const auto &materialData = data.materials[materialIndex];
+                    MaterialResource resource;
+                    resource.data = materialData;
+                    resource.descriptorSet = std::move(sets[materialIndex]);
+                    const types::FragmentMaterialParams params = makeMaterialParams(materialData);
+                    auto allocation = util::vulkan::createBuffer(
+                        device_, sizeof(params), vk::BufferUsageFlagBits::eUniformBuffer,
+                        vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent);
+                    resource.parameterMemory = std::move(allocation.memory);
+                    resource.parameterBuffer = std::move(allocation.buffer);
+                    void *mapped = resource.parameterMemory.mapMemory(0, sizeof(params));
+                    std::memcpy(mapped, &params, sizeof(params));
+                    resource.parameterMemory.unmapMemory();
+
+                    const auto [baseSampler, baseView] = resolveMap(
+                        materialData.baseColorTextureIndex, types::TextureColorSpace::Srgb,
+                        false, kFallbackBaseColor);
+                    const auto [metallicSampler, metallicView] = resolveMap(
+                        materialData.metallicRoughnessTextureIndex, types::TextureColorSpace::Linear,
+                        false, kFallbackMetallicRoughness);
+                    const auto [normalSampler, normalView] = resolveMap(
+                        materialData.normalMapTextureIndex, types::TextureColorSpace::Linear,
+                        true, kFallbackNormal);
+                    const auto [occlusionSampler, occlusionView] = resolveMap(
+                        materialData.occlusionTextureIndex, types::TextureColorSpace::Linear,
+                        false, kFallbackOcclusion);
+                    const auto [emissiveSampler, emissiveView] = resolveMap(
+                        materialData.emissiveTextureIndex, types::TextureColorSpace::Srgb,
+                        false, kFallbackEmissive);
+                    const std::array samplers{baseSampler, metallicSampler, normalSampler,
+                                              occlusionSampler, emissiveSampler};
+                    const std::array views{baseView, metallicView, normalView,
+                                           occlusionView, emissiveView};
+                    for (uint32_t binding = 0; binding < kMaterialTextureCount; ++binding)
+                        writeImageDescriptor(device_, *resource.descriptorSet, binding,
+                                             samplers[binding], views[binding]);
+                    writeParameterDescriptor(device_, *resource.descriptorSet, 5,
+                                             *resource.parameterBuffer, sizeof(params));
+
+                    handles.materials.push_back(MaterialId{nextMaterialId_++});
+                    materials_.push_back(std::move(resource));
+                }
+            }
+            return handles;
+        } catch (...) {
+            materials_.resize(materialCountBefore);
+            while (descriptorPools_.size() > poolCountBefore)
+                descriptorPools_.pop_back();
+            while (samplers_.size() > samplerCountBefore)
+                samplers_.pop_back();
+            while (images_.size() > imageCountBefore)
+                images_.pop_back();
+            while (meshes_.size() > meshCountBefore)
+                meshes_.erase(std::prev(meshes_.end()));
+            nextMeshId_ = nextMeshIdBefore;
+            nextMaterialId_ = nextMaterialIdBefore;
+            throw;
+        }
+    }
+
+    void VisualAssets::clear() {
+        device_.getDevice().waitIdle();
+        materials_.clear();
+        meshes_.clear();
+        fallbackDescriptorSet_ = nullptr;
+        fallbackParameterBuffer_ = nullptr;
+        fallbackParameterMemory_ = nullptr;
+        descriptorPools_.clear();
+        samplers_.clear();
+        images_.clear();
+        initialized_ = false;
+        nextMeshId_ = 1;
+        nextMaterialId_ = 1;
+    }
+
+    const types::Mesh &VisualAssets::mesh(const MeshId id) const {
+        return meshes_.at(id);
+    }
+
+    const types::SceneMaterialData &VisualAssets::material(const MaterialId id) const {
+        if (id.value == 0 || id.value > materials_.size())
+            throw std::out_of_range("material ID is not owned by VisualAssets");
+        return materials_[id.value - 1].data;
+    }
+
+    const vk::DescriptorSet &VisualAssets::materialDescriptorSet(const MaterialId id) const {
+        if (id.value == 0 || id.value > materials_.size())
+            throw std::out_of_range("material ID is not owned by VisualAssets");
+        return *materials_[id.value - 1].descriptorSet;
+    }
+}

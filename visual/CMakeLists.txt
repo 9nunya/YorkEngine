@@ -1,0 +1,79 @@
+cmake_minimum_required(VERSION 3.15)
+project(YorkVisualEngine VERSION 0.1.0 LANGUAGES CXX)
+
+file(GLOB_RECURSE VISUAL_SOURCE_FILES
+  CONFIGURE_DEPENDS
+  "${CMAKE_CURRENT_SOURCE_DIR}/src/*.cxx")
+
+list(REMOVE_ITEM VISUAL_SOURCE_FILES
+  "${CMAKE_CURRENT_SOURCE_DIR}/src/lab/matrix_lab.cxx")
+
+add_library(YorkVisualEngine STATIC ${VISUAL_SOURCE_FILES})
+add_library(York::VisualEngine ALIAS YorkVisualEngine)
+
+target_include_directories(YorkVisualEngine
+  PUBLIC
+    "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>")
+target_compile_features(YorkVisualEngine PUBLIC cxx_std_20)
+target_compile_definitions(YorkVisualEngine
+  PUBLIC
+    VK_NO_PROTOTYPES
+    VULKAN_HPP_DISPATCH_LOADER_DYNAMIC=1
+    VULKAN_HPP_ENABLE_DYNAMIC_LOADER_TOOL=0
+    VULKAN_HPP_NO_CONSTRUCTORS
+    GLFW_INCLUDE_VULKAN
+    VK_ENABLE_BETA_EXTENSIONS
+  PRIVATE
+    YORK_SOURCE_ROOT="${CMAKE_CURRENT_SOURCE_DIR}")
+target_link_libraries(YorkVisualEngine
+  PUBLIC
+    Vulkan::Headers
+    volk::volk
+    shaderc::shaderc_combined
+    glfw
+    glm::glm
+  PRIVATE
+    fastgltf::fastgltf
+    meshoptimizer
+    york_draco
+    york_stb_image)
+
+if(APPLE)
+  target_link_libraries(YorkVisualEngine PUBLIC
+    "-framework Cocoa"
+    "-framework QuartzCore"
+    "-framework Foundation"
+    "-framework IOKit")
+endif()
+
+add_executable(MatrixLab src/lab/matrix_lab.cxx)
+target_link_libraries(MatrixLab PRIVATE glm::glm)
+
+if(BUILD_TESTING)
+  add_executable(GltfImporterTest tests/gltf_importer_test.cxx)
+  target_link_libraries(GltfImporterTest PRIVATE YorkVisualEngine meshoptimizer york_draco)
+  add_test(NAME GltfImporterTest
+    COMMAND GltfImporterTest mesh "${CMAKE_CURRENT_SOURCE_DIR}/assets/triangle.gltf")
+  add_test(NAME GltfCameraImporterTest
+    COMMAND GltfImporterTest camera "${CMAKE_CURRENT_SOURCE_DIR}/assets/camera.gltf")
+  add_test(NAME GltfTexturedImporterTest
+    COMMAND GltfImporterTest textured "${CMAKE_CURRENT_SOURCE_DIR}/assets/textured.gltf")
+  add_test(NAME GltfFeatureCompatibilityTest
+    COMMAND GltfImporterTest features "${CMAKE_CURRENT_SOURCE_DIR}/assets/camera.gltf")
+
+  add_executable(ObjImporterTest tests/obj_importer_test.cxx)
+  target_link_libraries(ObjImporterTest PRIVATE YorkVisualEngine)
+  add_test(NAME ObjImporterTest
+    COMMAND ObjImporterTest "${CMAKE_CURRENT_SOURCE_DIR}/assets/obj_importer_test.obj")
+
+  # Needs a GPU; exits 77 (skipped) when there is no display or Vulkan driver.
+  add_executable(ViewportTargetTest tests/viewport_target_test.cxx)
+  target_link_libraries(ViewportTargetTest PRIVATE YorkVisualEngine)
+  add_test(NAME ViewportTargetTest COMMAND ViewportTargetTest)
+  set_tests_properties(ViewportTargetTest PROPERTIES SKIP_RETURN_CODE 77)
+
+  add_executable(ShaderCompileTest tests/shader_compile_test.cxx)
+  target_link_libraries(ShaderCompileTest PRIVATE YorkVisualEngine)
+  add_test(NAME ShaderCompileTest
+    COMMAND ShaderCompileTest "${CMAKE_CURRENT_SOURCE_DIR}")
+endif()
