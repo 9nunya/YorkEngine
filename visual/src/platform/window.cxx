@@ -1,5 +1,9 @@
 #include "platform/window.hxx"
 
+#include <GLFW/glfw3.h>
+
+#include "render/vulkan_loader.hxx"
+
 #include <stdexcept>
 #include <utility>
 
@@ -23,6 +27,20 @@ namespace york::platform {
     }
 
     void Window::initialize(const int width, const int height, const bool visible) {
+#if defined(GLFW_VERSION_MAJOR) && (GLFW_VERSION_MAJOR > 3 || (GLFW_VERSION_MAJOR == 3 && GLFW_VERSION_MINOR >= 4))
+        // GLFW looks for the Vulkan library by bare name, which misses
+        // Homebrew's /opt/homebrew/lib. Without this it reports no surface
+        // extensions and window surface creation fails, so hand it the loader
+        // the renderer already found.
+        if (liveWindowCount == 0) {
+            try {
+                render::initializeVulkanLoader();
+                glfwInitVulkanLoader(render::getVulkanProcAddr());
+            } catch (const std::exception &) {
+                // No Vulkan library: GLFW's own lookup runs and reports it.
+            }
+        }
+#endif
         if (liveWindowCount == 0 && !glfwInit())
             throw std::runtime_error("Failed to initialize GLFW.");
 
