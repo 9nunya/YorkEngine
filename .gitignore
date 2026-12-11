@@ -63,3 +63,22 @@ tools/.elevenlabs_key
 # agent state and macOS metadata
 .omc/
 .DS_Store
+
+# game projects, assets, notes and local tool state stay out of the engine repo
+/game/
+/notes/
+/assets/
+/visual/assets/
+/editor/fonts/
+/engine/tests/data/
+/YorkEngine.webp
+*.md
+!/README.md
+!/lsp/README.md
+imgui.ini
+cmake-build-*/
+.barstool/
+.agents/
+.claude/
+.idea/
+.scratch/
