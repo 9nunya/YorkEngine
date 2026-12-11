@@ -3,11 +3,132 @@ project(YorkEditor VERSION 0.1.0 LANGUAGES CXX)
 
 # The editor is a host, not a second engine. It borrows Engine's World,
 # simulation, renderer, and Luau runtime so authored and played state cannot
-# diverge. Future viewport/panel UI belongs in this package.
-add_executable(york-editor
-  src/main.cxx
-  src/editor_host.cxx)
+# diverge. Everything but main() lives in a library so tests can drive it.
+file(GLOB_RECURSE EDITOR_SOURCE_FILES
+  CONFIGURE_DEPENDS
+  "${CMAKE_CURRENT_SOURCE_DIR}/src/*.cxx")
+list(REMOVE_ITEM EDITOR_SOURCE_FILES "${CMAKE_CURRENT_SOURCE_DIR}/src/main.cxx")
 
-target_compile_features(york-editor PRIVATE cxx_std_20)
-target_include_directories(york-editor PRIVATE include)
-target_link_libraries(york-editor PRIVATE York::Engine)
+add_library(YorkEditorCore STATIC ${EDITOR_SOURCE_FILES})
+target_compile_features(YorkEditorCore PUBLIC cxx_std_20)
+target_include_directories(YorkEditorCore PUBLIC include)
+# fastgltf supplies simdjson either as a system target or its bundled one.
+if(TARGET simdjson::simdjson)
+  set(YORK_EDITOR_SIMDJSON simdjson::simdjson)
+else()
+  set(YORK_EDITOR_SIMDJSON fastgltf::simdjson)
+endif()
+# Luau.Analysis is the same Luau revision the engine VM runs, so the script
+# editor's diagnostics and completion match runtime behaviour exactly.
+target_link_libraries(YorkEditorCore
+  PUBLIC York::Engine York::UI
+  PRIVATE ${YORK_EDITOR_SIMDJSON} Luau.Analysis Luau.Compiler nfd)
+set(YORK_LUAU_DEFINITIONS_FILE "${CMAKE_SOURCE_DIR}/engine/types/YorkEngine.d.luau")
+target_compile_definitions(YorkEditorCore PRIVATE
+  YORK_DEV_LUAU_DEFINITIONS="${YORK_LUAU_DEFINITIONS_FILE}")
+
+# D10 typefaces, shipped in the repository: IBM Plex Sans (UI) and Plex
+# Mono (code and data surfaces), SIL Open Font License (fonts/OFL.txt).
+set(YORK_FONT_DIR "${CMAKE_CURRENT_SOURCE_DIR}/fonts")
+target_compile_definitions(YorkEditorCore PRIVATE YORK_DEV_FONT_DIR="${YORK_FONT_DIR}")
+
+# ---- Release player runtime ---------------------------------------------
+# Built games always ship a Release york-player, whatever this build is.
+# In a non-Release build a second, player-only Release configure produces
+# it; dependency sources are shared, never fetched twice, and the two
+# builds keep separate binary trees.
+get_property(YORK_MULTI_CONFIG GLOBAL PROPERTY GENERATOR_IS_MULTI_CONFIG)
+if(NOT YORK_MULTI_CONFIG AND CMAKE_BUILD_TYPE STREQUAL "Release")
+  set(YORK_PLAYER_RUNTIME "$<TARGET_FILE:york-player>")
+  set(YORK_PLAYER_DEPENDENCY york-player)
+else()
+  # Debug editors (and every multi-config generator, e.g. Visual Studio)
+  # ship a Release player built by a nested configure of this same tree.
+  include(ExternalProject)
+  set(YORK_PLAYER_SOURCE_ARGS "")
+  foreach(dependency volk york_fastgltf york_meshoptimizer york_draco york_stb_image_source york_luau
+                     york_miniaudio york_glfw york_glm vulkan_hpp shaderc)
+    FetchContent_GetProperties(${dependency})
+    if(${dependency}_POPULATED)
+      string(TOUPPER "${dependency}" upper)
+      list(APPEND YORK_PLAYER_SOURCE_ARGS "-DFETCHCONTENT_SOURCE_DIR_${upper}=${${dependency}_SOURCE_DIR}")
+    endif()
+  endforeach()
+  # The nested build must find the same packages (vcpkg, CMAKE_PREFIX_PATH).
+  foreach(variable CMAKE_C_COMPILER CMAKE_TOOLCHAIN_FILE VCPKG_TARGET_TRIPLET CMAKE_PREFIX_PATH CMAKE_OSX_ARCHITECTURES
+                   CMAKE_MSVC_RUNTIME_LIBRARY)
+    if(DEFINED ${variable} AND NOT "${${variable}}" STREQUAL "")
+      string(REPLACE ";" "$<SEMICOLON>" value "${${variable}}")
+      list(APPEND YORK_PLAYER_SOURCE_ARGS "-D${variable}=${value}")
+    endif()
+  endforeach()
+  set(YORK_PLAYER_BINARY_DIR "${CMAKE_BINARY_DIR}/player-release")
+  ExternalProject_Add(york_player_release
+    SOURCE_DIR "${CMAKE_SOURCE_DIR}"
+    BINARY_DIR "${YORK_PLAYER_BINARY_DIR}"
+    CMAKE_ARGS
+      -DCMAKE_BUILD_TYPE=Release
+      -DYORK_PLAYER_ONLY=ON
+      -DBUILD_TESTING=OFF
+      -DFETCHCONTENT_FULLY_DISCONNECTED=ON
+      "-DCMAKE_CXX_COMPILER=${CMAKE_CXX_COMPILER}"
+      # One fixed folder for the player whatever the generator: multi-config
+      # generators would otherwise put it under a per-configuration folder.
+      "-DCMAKE_RUNTIME_OUTPUT_DIRECTORY=${CMAKE_BINARY_DIR}/player-release/game"
+      "-DCMAKE_RUNTIME_OUTPUT_DIRECTORY_RELEASE=${CMAKE_BINARY_DIR}/player-release/game"
+      ${YORK_PLAYER_SOURCE_ARGS}
+    BUILD_COMMAND "${CMAKE_COMMAND}" --build "${YORK_PLAYER_BINARY_DIR}" --target york-player --config Release
+    INSTALL_COMMAND ""
+    BUILD_ALWAYS ON
+    USES_TERMINAL_BUILD ON)
+  set(YORK_PLAYER_RUNTIME "${YORK_PLAYER_BINARY_DIR}/game/york-player${CMAKE_EXECUTABLE_SUFFIX}")
+  set(YORK_PLAYER_DEPENDENCY york_player_release)
+endif()
+set(YORK_SHADER_DIR "${CMAKE_SOURCE_DIR}/visual/shaders")
+target_compile_definitions(YorkEditorCore PRIVATE YORK_DEV_SHADER_DIR="${YORK_SHADER_DIR}")
+# Shaders are not sources of any target, so without this the editor would
+# not relink when one changes and its post-build copy (which the packer
+# prefers over the source tree) would keep stale shaders. The build-time
+# glob also makes adding a shader relink the editor.
+file(GLOB YORK_SHADER_FILES CONFIGURE_DEPENDS
+  "${YORK_SHADER_DIR}/*.vert" "${YORK_SHADER_DIR}/*.frag" "${YORK_SHADER_DIR}/*.glsl")
+
+add_executable(york-editor src/main.cxx)
+add_dependencies(york-editor ${YORK_PLAYER_DEPENDENCY})
+target_link_libraries(york-editor PRIVATE YorkEditorCore)
+set_property(TARGET york-editor APPEND PROPERTY LINK_DEPENDS ${YORK_SHADER_FILES})
+# A copy beside the binary keeps the editor working outside the checkout.
+add_custom_command(TARGET york-editor POST_BUILD
+  COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+          "${YORK_LUAU_DEFINITIONS_FILE}" "$<TARGET_FILE_DIR:york-editor>/YorkEngine.d.luau"
+  COMMAND "${CMAKE_COMMAND}" -E copy_directory "${YORK_FONT_DIR}" "$<TARGET_FILE_DIR:york-editor>/fonts"
+  COMMAND "${CMAKE_COMMAND}" -E copy_directory "${YORK_SHADER_DIR}" "$<TARGET_FILE_DIR:york-editor>/shaders"
+  COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${YORK_PLAYER_RUNTIME}"
+          "$<TARGET_FILE_DIR:york-editor>/york-player${CMAKE_EXECUTABLE_SUFFIX}")
+
+# The york CLI lives with the editor (D5). It never opens a window, but it
+# links the editor core so `york build` packs a real standalone game through
+# the same GameBuilder the editor's Build uses (no source in the output), and
+# finds york-player and shaders beside itself.
+add_executable(york cli/york.cxx)
+target_compile_features(york PRIVATE cxx_std_20)
+target_link_libraries(york PRIVATE YorkEditorCore)
+# york-editor's post-build copies york-player and shaders into this directory,
+# which york (built beside it) needs at runtime to pack a game.
+add_dependencies(york york-editor)
+
+if(BUILD_TESTING)
+  add_executable(LuauLanguageServiceTest tests/luau_language_service_test.cxx)
+  target_link_libraries(LuauLanguageServiceTest PRIVATE YorkEditorCore)
+  add_test(NAME LuauLanguageServiceTest COMMAND LuauLanguageServiceTest)
+  add_executable(DocumentationTest tests/documentation_test.cxx)
+  target_link_libraries(DocumentationTest PRIVATE YorkEditorCore)
+  add_test(NAME DocumentationTest COMMAND DocumentationTest)
+  # The whole editor on a hidden window; exits 77 (skipped) without a display.
+  add_executable(EditorSmokeTest tests/editor_smoke_test.cxx)
+  add_dependencies(EditorSmokeTest york-editor)
+  target_link_libraries(EditorSmokeTest PRIVATE YorkEditorCore)
+  target_compile_definitions(EditorSmokeTest PRIVATE YORK_TEST_ASSETS="${CMAKE_SOURCE_DIR}/visual/assets")
+  add_test(NAME EditorSmokeTest COMMAND EditorSmokeTest)
+  set_tests_properties(EditorSmokeTest PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+endif()

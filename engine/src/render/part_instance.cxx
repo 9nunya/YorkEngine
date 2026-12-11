@@ -25,6 +25,17 @@ namespace york::engine {
         setSize(size);
     }
 
+    LocalBounds Part::localBounds() const {
+        LocalBounds bounds = BasePart::localBounds();
+        // The round caps reach a radius past each end of the segment.
+        if (shape_ == Shape::Capsule) {
+            const float radius = 0.5f * std::max(size().x, size().z);
+            bounds.min.y -= radius;
+            bounds.max.y += radius;
+        }
+        return bounds;
+    }
+
     std::vector<physics::Collider> Part::defaultColliders() const {
         if (shape_ == Shape::Ball) {
             // A sphere enclosing the scaled visual ball also handles nonuniform size.

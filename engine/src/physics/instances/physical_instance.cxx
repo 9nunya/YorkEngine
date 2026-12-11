@@ -7,7 +7,23 @@ namespace york::engine {
         : PositionalInstance{{ClassAttribute::PhysicalObject}, type, std::move(name)} {}
 
     physics::BodyDescription PhysicalInstance::physicsDescription() const {
-        return {mode_, colliders_ ? *colliders_ : defaultColliders(),
+        auto colliders = canCollide_ ? (colliders_ ? *colliders_ : defaultColliders()) : std::vector<physics::Collider>{};
+        if (friction_)
+            for (auto &collider : colliders)
+                collider.material.friction = *friction_;
+        if (collisionGroup_ != 0)
+            for (auto &collider : colliders)
+                collider.filter.group = collisionGroup_;
+        if (collisionCategory_)
+            for (auto &collider : colliders)
+                collider.filter.category = *collisionCategory_;
+        if (collisionMask_)
+            for (auto &collider : colliders)
+                collider.filter.mask = *collisionMask_;
+        if (selfCollide_)
+            for (auto &collider : colliders)
+                collider.filter.selfCollide = true;
+        return {mode_, std::move(colliders),
                 mass_, linearDamping_, angularDamping_, continuousCollision_};
     }
 
@@ -65,6 +81,15 @@ namespace york::engine {
         PhysicsChanged.fire();
     }
 
+    void PhysicalInstance::setCanCollide(bool enabled) {
+        if (canCollide_ == enabled) return;
+        auto description = physicsDescription();
+        description.colliders = enabled ? (colliders_ ? *colliders_ : defaultColliders()) : std::vector<physics::Collider>{};
+        physics::validate(description);
+        canCollide_ = enabled;
+        PhysicsChanged.fire();
+    }
+
     void PhysicalInstance::setContinuousCollision(bool enabled) {
         if (continuousCollision_ == enabled)
             return;
@@ -72,6 +97,45 @@ namespace york::engine {
         description.continuousCollision = enabled;
         physics::validate(description);
         continuousCollision_ = enabled;
+        PhysicsChanged.fire();
+    }
+
+    void PhysicalInstance::setFriction(float friction) {
+        if (friction_ && *friction_ == friction)
+            return;
+        auto description = physicsDescription();
+        for (auto &collider : description.colliders)
+            collider.material.friction = friction;
+        physics::validate(description);
+        friction_ = friction;
+        PhysicsChanged.fire();
+    }
+
+    void PhysicalInstance::setCollisionGroup(std::uint32_t group) {
+        if (collisionGroup_ == group)
+            return;
+        collisionGroup_ = group;
+        PhysicsChanged.fire();
+    }
+
+    void PhysicalInstance::setCollisionCategory(std::uint32_t category) {
+        if (collisionCategory_ && *collisionCategory_ == category)
+            return;
+        collisionCategory_ = category;
+        PhysicsChanged.fire();
+    }
+
+    void PhysicalInstance::setCollisionMask(std::uint32_t mask) {
+        if (collisionMask_ && *collisionMask_ == mask)
+            return;
+        collisionMask_ = mask;
+        PhysicsChanged.fire();
+    }
+
+    void PhysicalInstance::setSelfCollide(bool enabled) {
+        if (selfCollide_ == enabled)
+            return;
+        selfCollide_ = enabled;
         PhysicsChanged.fire();
     }
 

@@ -1,6 +1,9 @@
 #include "render/shader.hxx"
 
+#include <fstream>
 #include <iostream>
+#include <set>
+#include <sstream>
 #include <stdexcept>
 
 namespace {
@@ -72,5 +75,52 @@ namespace york::render {
 
         shaderc_result_release(result);
         return spirv;
+    }
+
+    namespace {
+        void expandInto(std::string_view glsl, const std::filesystem::path &directory,
+                        std::set<std::string> &included, std::string &out, const int depth) {
+            if (depth > 16)
+                throw std::runtime_error("shader includes nest too deeply");
+            std::size_t lineNumber = 0;
+            std::size_t start = 0;
+            while (start <= glsl.size()) {
+                const std::size_t end = glsl.find('\n', start);
+                const std::string_view line = glsl.substr(start, end == std::string_view::npos ? glsl.size() - start : end - start);
+                ++lineNumber;
+                const std::size_t first = line.find_first_not_of(" \t");
+                if (first != std::string_view::npos && line.substr(first).starts_with("#include")) {
+                    const std::size_t open = line.find('"');
+                    const std::size_t close = open == std::string_view::npos ? open : line.find('"', open + 1);
+                    if (open == std::string_view::npos || close == std::string_view::npos)
+                        throw std::runtime_error("malformed shader #include: " + std::string{line});
+                    const std::string name{line.substr(open + 1, close - open - 1)};
+                    if (included.insert(name).second) {
+                        std::ifstream file{directory / name, std::ios::binary};
+                        if (!file)
+                            throw std::runtime_error("shader include not found: " + (directory / name).string());
+                        std::ostringstream contents;
+                        contents << file.rdbuf();
+                        out += "#line 1\n";
+                        expandInto(contents.str(), directory, included, out, depth + 1);
+                        out += "\n#line " + std::to_string(lineNumber + 1) + "\n";
+                    }
+                } else {
+                    out.append(line);
+                    out += '\n';
+                }
+                if (end == std::string_view::npos)
+                    break;
+                start = end + 1;
+            }
+        }
+    }
+
+    std::string expandIncludes(const std::string_view glsl, const std::filesystem::path &directory) {
+        std::set<std::string> included;
+        std::string out;
+        out.reserve(glsl.size());
+        expandInto(glsl, directory, included, out, 0);
+        return out;
     }
 }

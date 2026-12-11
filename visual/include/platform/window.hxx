@@ -5,6 +5,7 @@
 #include <memory>
 #include <string>
 #include <utility>
+#include <vector>
 
 #include <GLFW/glfw3.h>
 
@@ -43,12 +44,15 @@ namespace york::platform {
 
         // True once after each framebuffer resize event.
         [[nodiscard]] bool consumeResize();
+        // Files dropped onto the window since the last call (OS drag & drop).
+        [[nodiscard]] std::vector<std::string> consumeDroppedPaths();
 
         [[nodiscard]] const std::string &title() const
             { return title_; }
 
     private:
         static void framebufferResizeCallback(GLFWwindow *window, int width, int height);
+        static void dropCallback(GLFWwindow *window, int count, const char **paths);
         void initialize(int width, int height, bool visible);
 
         GLFWwindow *window_{};
@@ -58,6 +62,7 @@ namespace york::platform {
         int framebufferWidth_{};
         int framebufferHeight_{};
         bool framebufferResized_{};
+        std::vector<std::string> droppedPaths_;
     };
 }
 

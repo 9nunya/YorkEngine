@@ -1,13 +1,20 @@
 #ifndef YORK_RENDER_FRAME_HXX
 #define YORK_RENDER_FRAME_HXX
 
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <memory>
 #include <optional>
 #include <span>
+#include <vector>
 
 #include <glm/glm.hpp>
 
 #include "render/resource_id.hxx"
 #include "types/light.hxx"
+#include "types/ui_draw.hxx"
+#include "types/vertex.hxx"
 
 namespace york::render {
     // Borrowed, CPU-only description of one image to render. Its spans must
@@ -19,6 +26,267 @@ namespace york::render {
         bool visible{true};
         // Tint multiplied into the material's base color.
         glm::vec4 color{1.0f};
+        // Negative uses the asset material; 0..1 overrides surface roughness.
+        float roughnessOverride{-1.0f};
+        // CPU-skinned vertices replacing the mesh's own vertex buffer for
+        // this frame (same count and order; the mesh's indices and
+        // primitives still apply). Empty for a static mesh.
+        std::span<const types::Vertex> deformedVertices;
+    };
+
+    // Many copies of one mesh in one draw (trees, grass). Opaque and
+    // alpha-masked materials only. `windSway` bends the upper part of each
+    // copy with the wind: metres of tip movement per m/s, for a plant
+    // `plantHeight` metres tall (0 = rigid). `flutter` shakes the outer
+    // branches and tips (metres per m/s); `swayFrequency` is how fast the
+    // whole plant rocks (Hz; 0 for the default).
+    // One grass clump as the GPU keeps it: 32 bytes where a model matrix is
+    // 64, and the whole clump is rebuilt in the vertex shader from these.
+    // Tiles of them are uploaded once and stay resident (see InstanceBatch).
+    struct alignas(16) GrassClump {
+        glm::vec4 positionYaw{}; // root position (m), yaw (rad)
+        float spread{};          // horizontal scale of the clump mesh
+        float height{};          // vertical scale
+        // 0..1, ascending through a tile's list: distance LOD keeps the
+        // lowest ranks, so the clumps that survive far out are a prefix.
+        float rank{};
+        // Bits 0-7: index into GrassFrameData::tints. Bits 8-15: blood that
+        // has landed on the clump and stays (0..255, GrassInstance stains).
+        uint32_t tint{};
+    };
+    static_assert(sizeof(GrassClump) == 32);
+
+    // Per-frame grass state the grass programs read from the frame uniforms:
+    // colours by tint index (0-3 grass, 4-7 flowers) and what is pressing
+    // the grass flat or staining it right now. Kept out of the resident
+    // clumps so trampling and recolouring never re-upload a tile.
+    struct GrassFrameData {
+        static constexpr std::size_t kMaxTouches = 16;
+        std::array<glm::vec4, 8> tints{};
+        std::array<glm::vec4, kMaxTouches> touch{};     // xyz position, w radius
+        std::array<glm::vec4, kMaxTouches> touchInfo{}; // x pressure, y 1 = blood
+        uint32_t touchCount{};
+    };
+
+    struct InstanceBatch {
+        MeshId mesh;
+        std::span<const glm::mat4> transforms;
+        std::optional<MaterialId> materialOverride;
+        glm::vec4 color{1.0f};
+        float windSway{0.0f};
+        float plantHeight{1.0f};
+        float flutter{0.0f};
+        float swayFrequency{0.0f};
+        bool castsShadows{true};
+        // Which shadow cascades it is drawn into (bit 0 the nearest, 8 m or
+        // so): small dense things like grass only shade what is close.
+        uint32_t shadowCascades{0xFu};
+        // Grass and ground foliage: drawn with the lean grass programs (no
+        // normal/metallic/occlusion maps, a single-tap shadow) instead of the
+        // hero PBR shader, because alpha-masked blades overdraw heavily. A
+        // grass batch draws `grassClumps` instead of `transforms`.
+        bool grassShader{false};
+        // The whole (rank-sorted) clump list of one grass tile and kind. The
+        // renderer uploads it once under `residentKey` and keeps it on the GPU
+        // while batches keep naming that key; a rebuilt tile gets a new key.
+        std::span<const GrassClump> grassClumps;
+        uint64_t residentKey{};
+        // How many of them to draw: the prefix whose ranks the nearest point
+        // of the tile can keep. The vertex shader thins the rest per clump.
+        uint32_t grassCount{};
+        // x: radius squared (m^2) inside which every clump is kept, y: least
+        // fraction kept far out, z: kept-fraction scale for this list (its
+        // generated density relative to full), w: 1 = colour every clump with
+        // tint 1 (flower stems) rather than its own tint.
+        glm::vec4 grassLod{};
+        // Cheaper mesh for the shadow pass (grass shadows are noise-scale).
+        std::optional<MeshId> shadowMesh;
+        // Bounding sphere of the tile (xyz centre, w radius, wind included),
+        // for culling it per shadow cascade without touching its clumps.
+        glm::vec4 grassBounds{};
+        // This frame's tints and trampling (owned by the producer, valid for
+        // the frame).
+        const GrassFrameData *grassFrame{};
+        // Drawn into the shadow maps only (liquid drops: their surface is
+        // drawn by the fluid renderer, their shadows still come from here).
+        bool shadowOnly{false};
+    };
+
+    // One particle of a liquid as the fluid renderer reads it.
+    struct alignas(16) FluidParticle {
+        glm::vec4 positionRadius{}; // world position (m), drawn radius (m)
+        glm::vec4 velocity{};       // world velocity (m/s), w unused
+    };
+    static_assert(sizeof(FluidParticle) == 32);
+
+    // Liquid lying on a surface (YorkFluid's surface layer): a film whose
+    // outline the renderer grows from `params.x`, so every stain differs.
+    struct alignas(16) FluidStain {
+        glm::vec4 positionRadius{};   // world centre (m), radius across (m)
+        glm::vec4 normalThickness{};  // surface normal, film thickness now (m)
+        glm::vec4 alongElongation{};  // unit direction in the surface it was going, length / width (>= 1)
+        glm::vec4 params{};           // x seed 0..1, y dryness 0..1, z run down a wall (m), w splash 0..1
+    };
+    static_assert(sizeof(FluidStain) == 64);
+
+    // A body of liquid drawn as one continuous surface (screen-space fluid:
+    // the particles are splatted as spheres, their depth smoothed into a
+    // surface and shaded as a liquid). The look is physical, so any liquid
+    // is a set of numbers:
+    //   absorption   Beer-Lambert extinction per metre per channel: light
+    //                through `t` metres keeps exp(-absorption * t). Water
+    //                ~(0.45, 0.06, 0.03), blood ~(30, 600, 600).
+    //   albedo       the colour a liquid shows lit from inside: an opaque one
+    //                (opacity 1: mud, paint) or a turbid one as it deepens
+    //                (linear).
+    //   scattering   per metre: how fast a turbid liquid (blood, milk) turns
+    //                from see-through into its own lit albedo with depth;
+    //                0 for a clear one (water).
+    //   opacity      0 a clear liquid (only absorption tints what is behind)
+    //                .. 1 an opaque one (diffuse albedo).
+    //   roughness    of the surface (sharp sky reflections at 0).
+    //   reflectance  F0 at normal incidence (~0.02 for water and blood).
+    //   refraction   how far what is behind is bent, per metre of thickness.
+    //   smoothing    filter radius in particle radii (more: one smooth sheet).
+    //   stretch      seconds of motion a moving drop is stretched along.
+    //   maxStretch   longest a streak gets, in drawn radii (rain: long).
+    // and for its stains (liquid that has landed and lies on a surface):
+    //   driedColor   the residue's colour once dry (linear).
+    //   wetting      0..1: how much the surface under it darkens, soaked.
+    //   iridescence  0..1: a thin-film rainbow in its reflection (oil).
+    struct FluidDraw {
+        std::span<const FluidParticle> particles;
+        std::span<const FluidStain> stains;
+        glm::vec3 driedColor{0.1f};
+        float wetting{0.0f};
+        float iridescence{0.0f};
+        float maxStretch{4.0f};
+        glm::vec3 absorption{0.45f, 0.06f, 0.03f};
+        float opacity{0.0f};
+        glm::vec3 albedo{0.5f};
+        float roughness{0.05f};
+        float scattering{0.0f};
+        float reflectance{0.02f};
+        float refraction{1.5f};
+        float smoothing{2.5f};
+        float stretch{0.02f};
+    };
+
+    // A full-screen vignette drawn over the finished scene: from `radius`
+    // (0 at the centre, 1 at the corners) over `softness` the edges are
+    // blurred by `blur` and tinted toward `color` by `intensity` (all 0..1).
+    // `color` is sRGB, as an Instance's Color3 is.
+    struct ScreenVignette {
+        glm::vec3 color{0.0f};
+        float intensity{0.0f};
+        float radius{0.45f};
+        float softness{0.45f};
+        float blur{0.0f};
+    };
+
+    // How edges are smoothed. TAA jitters the projection by a sub-pixel
+    // each frame and accumulates the samples into a reprojected history (it
+    // also upsamples a render-scaled scene); FXAA is a single-frame
+    // edge-directed blur for GPUs or scenes where history is unwelcome.
+    enum class AntiAliasing : uint8_t { None = 0, FXAA = 1, TAA = 2 };
+
+    // How the HDR scene becomes the displayed image. The defaults keep the
+    // look of scenes lit for the old fixed-exposure pipeline.
+    struct PostProcessSettings {
+        // Linear multiplier on radiance with auto exposure off.
+        float exposure{1.0f};
+        // Adapt exposure to the scene's average luminance, like an eye.
+        bool autoExposure{false};
+        // Stops (EV) added to either mode: +1 doubles the brightness.
+        float exposureCompensation{0.0f};
+        // Auto exposure limits, as exposure multipliers.
+        float minExposure{1.0f / 16.0f};
+        float maxExposure{16.0f};
+        // How fast auto exposure follows, per second (1 - e^(-rate * dt)).
+        float adaptationRate{1.5f};
+        // How much of the image is bloom (0..1, mixed in before exposure).
+        float bloomIntensity{0.04f};
+        // Upsample filter radius in screen heights; wider is softer.
+        float bloomRadius{0.004f};
+        // Shafts of sunlight through gaps between leaves, blades and
+        // clouds (screen space, from the sky around the sun). 0 is off.
+        float sunRays{0.0f};
+        // 0..1: how far the shafts reach across the screen.
+        float sunRayLength{0.65f};
+        // Depth of field: sharp within inFocusRadius of focusDistance
+        // (metres); nearBlur / farBlur (0..1) scale how blurred things in
+        // front and behind get, up to maxBlur (fraction of screen height).
+        // farBlur alone softens a whole distant map.
+        float focusDistance{10.0f};
+        // Focus on whatever is at the centre of the screen (smoothly, like
+        // a camera's autofocus) instead of focusDistance.
+        bool autoFocus{false};
+        float inFocusRadius{4.0f};
+        float nearBlur{0.0f};
+        float farBlur{0.0f};
+        float maxBlur{0.012f};
+        // Camera motion blur: the shutter, as a fraction of the frame time
+        // (0.5 is a 180 degree shutter). 0 is off.
+        float motionBlur{0.0f};
+        // Screen-space ambient occlusion: how strongly nearby geometry
+        // darkens the sky light (0 off, 1 full), within aoRadius metres.
+        float ambientOcclusion{0.0f};
+        float aoRadius{1.2f};
+        // Screen-space reflections on smooth and wet surfaces (0 off).
+        float reflections{1.0f};
+        AntiAliasing antiAliasing{AntiAliasing::None};
+        // TAA: how much of the previous frames is kept (0.8 lively .. 0.95
+        // smooth); and the sharpening that wins back what the resolve softens.
+        float taaFeedback{0.9f};
+        float aaSharpness{0.3f};
+    };
+
+    // Physically based sky, sun, moon, stars, height fog with volumetric
+    // light, and volumetric clouds. Off by default: a frame without a sky
+    // keeps the clear colour and flat ambient light. Distances are metres.
+    struct SkySettings {
+        bool enabled{false};
+        // Toward the sun / moon. Illuminance matches the sun light's
+        // intensity, so the sky's brightness agrees with the scene's.
+        glm::vec3 sunDirection{0.0f, 1.0f, 0.0f};
+        float sunIlluminance{3.0f};
+        glm::vec3 sunTint{1.0f};
+        float sunAngularRadius{0.00465f};
+        glm::vec3 moonDirection{0.0f, -1.0f, 0.0f};
+        float moonIlluminance{0.01f};
+        float moonAngularRadius{0.0045f};
+        // 0 new moon .. 1 full.
+        float moonPhase{1.0f};
+        float starIntensity{0.0f};
+        // Scales of air (blue sky) and aerosol (haze, sun halo) scattering.
+        float rayleigh{1.0f};
+        float mie{1.0f};
+        float mieAnisotropy{0.8f};
+        glm::vec3 groundAlbedo{0.3f};
+        // How much the sky lights surfaces (diffuse and reflections).
+        float ambientIntensity{1.0f};
+        // Exponential height fog: density at baseHeight, falling off by
+        // e^(-falloff * metres above it).
+        float fogDensity{0.0f};
+        float fogHeightFalloff{0.05f};
+        float fogBaseHeight{0.0f};
+        float fogAnisotropy{0.6f};
+        glm::vec3 fogAlbedo{1.0f};
+        // Sun shafts through the fog, shadowed by the shadow map.
+        float volumetricStrength{1.0f};
+        float volumetricDistance{250.0f};
+        bool clouds{false};
+        float cloudCover{0.45f};
+        float cloudDensity{0.6f};
+        float cloudAltitude{1500.0f};
+        float cloudThickness{1800.0f};
+        glm::vec3 cloudColor{1.0f};
+        // Where the wind has carried the clouds.
+        glm::vec2 cloudOffset{0.0f};
+        glm::vec3 wind{0.0f};
+        float gustiness{0.5f};
+        // Seconds, for anything that moves on its own (twinkle, gusts).
+        float time{0.0f};
     };
 
     struct RenderCamera {
@@ -26,13 +294,48 @@ namespace york::render {
         glm::mat4 projection{1.0f};
     };
 
+    // Rain on the scene: how soaked surfaces are, how hard it is raining
+    // (puddle ripples), and the standing water the weather has collected
+    // around the camera. The puddle map is kPuddleMapSize^2 RGBA16F texels
+    // (r: water depth in metres, g: height of the surface it lies on, b: wet
+    // patch coverage, a: 1 where the cell has a surface) laid over the ground
+    // from `puddleOrigin` (world x, z of texel 0) at `puddleCellSize` metres
+    // a texel. The buffer is immutable once published; a new version replaces
+    // it, so frames on another thread can keep a reference.
+    struct WeatherFrameData {
+        static constexpr uint32_t kPuddleMapSize = 256;
+        float wetness{0.0f};
+        float rain{0.0f};
+        float time{0.0f};
+        std::shared_ptr<const std::vector<uint16_t>> puddles;
+        uint64_t puddleVersion{0};
+        glm::vec2 puddleOrigin{0.0f};
+        float puddleCellSize{0.25f};
+    };
+
     struct RenderFrame {
         RenderCamera camera;
         glm::vec3 ambientColor{0.08f, 0.08f, 0.08f};
         std::span<const RenderItem> items;
+        std::span<const InstanceBatch> instanced;
+        // Liquids, each drawn as one surface after the transparent pass.
+        std::span<const FluidDraw> fluids;
         // Alpha blended items should be supplied back-to-front. Opaque and
         // masked materials are depth tested and can be in any order.
         std::span<const types::Light> lights;
+        // Drawn in order over the scene, after everything else in it.
+        std::span<const ScreenVignette> vignettes;
+        PostProcessSettings post;
+        SkySettings sky;
+        WeatherFrameData weather;
+        // Set by the renderer, not the caller: with TAA, `camera.projection`
+        // carries a sub-pixel jitter; this is the same projection without it
+        // (what history reprojection and camera-relative maths should use).
+        glm::mat4 projectionUnjittered{1.0f};
+        bool jittered{false};
+        // The 2D UI, drawn last over the scene and its vignettes. Its texture
+        // uploads are taken even when the frame is skipped.
+        const types::UiDrawData *ui{};
     };
 }
 

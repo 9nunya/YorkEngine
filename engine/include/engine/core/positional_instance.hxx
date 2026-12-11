@@ -28,6 +28,31 @@ namespace york::engine {
         Event<PFrame, PFrame> PFrameChanged;
         Event<PFrame, PFrame> WorldPFrameChanged;
 
+        // `instance` as a PositionalInstance, or null. Tagged classes are
+        // answered from their InstanceType; only untagged ones need a
+        // dynamic_cast. Transform code runs this for every ancestor of every
+        // body on every physics tick.
+        [[nodiscard]] static PositionalInstance *cast(Instance *instance) noexcept {
+            if (instance == nullptr) return nullptr;
+            switch (instance->instanceType()) {
+                case InstanceType::BasePart:
+                case InstanceType::Part:
+                case InstanceType::MeshPart:
+                case InstanceType::Camera:
+                case InstanceType::Light:
+                    return static_cast<PositionalInstance *>(instance);
+                case InstanceType::World:
+                case InstanceType::Service:
+                case InstanceType::Observer:
+                case InstanceType::Sound:
+                case InstanceType::Model:
+                    return nullptr;
+                case InstanceType::Nothing:
+                    break;
+            }
+            return dynamic_cast<PositionalInstance *>(instance);
+        }
+
     private:
         PFrame localPFrame_{};
     };

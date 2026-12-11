@@ -14,6 +14,7 @@
 #include <string>
 #include <string_view>
 #include <type_traits>
+#include <unordered_map>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -556,6 +557,11 @@ namespace york::assets {
             const auto *uv0 = findDracoAttribute(dracoMesh, compression, "TEXCOORD_0");
             const auto *uv1 = findDracoAttribute(dracoMesh, compression, "TEXCOORD_1");
             const auto *tangent = findDracoAttribute(dracoMesh, compression, "TANGENT");
+            // Blender's "Compression" export puts skin influences in the
+            // Draco stream too; they must stay parallel to the vertices.
+            const auto *joints = findDracoAttribute(dracoMesh, compression, "JOINTS_0");
+            const auto *weights = findDracoAttribute(dracoMesh, compression, "WEIGHTS_0");
+            const bool skinned = joints != nullptr && weights != nullptr;
 
             const size_t vertexCount = static_cast<size_t>(dracoMesh.num_faces()) * 3;
             if (vertexCount > kMaxSceneIndex ||
@@ -564,6 +570,9 @@ namespace york::assets {
                 throw std::length_error("Draco-compressed glTF mesh exceeds renderer limits");
             const uint32_t firstVertex = static_cast<uint32_t>(meshData.vertices.size());
             const uint32_t firstIndex = static_cast<uint32_t>(meshData.indices.size());
+            // Earlier static primitives in a skinned mesh get zero weights.
+            if (skinned || !meshData.skin.empty())
+                meshData.skin.resize(firstVertex);
 
             for (uint32_t faceIndex = 0; faceIndex < dracoMesh.num_faces(); ++faceIndex) {
                 const auto &face = dracoMesh.face(draco::FaceIndex(faceIndex));
@@ -577,6 +586,27 @@ namespace york::assets {
                     meshData.vertices.emplace_back(positionValue, normalValue, uv0Value,
                                                    tangentValue, uv1Value);
                     meshData.indices.push_back(index);
+                    if (skinned) {
+                        std::array<float, 4> jointValues{};
+                        std::array<float, 4> weightValues{};
+                        if (!joints->ConvertValue(joints->mapped_index(point), jointValues.data()) ||
+                            !weights->ConvertValue(weights->mapped_index(point), weightValues.data()))
+                            throw std::runtime_error("failed to read KHR_draco_mesh_compression skin attributes");
+                        types::SkinVertex influence;
+                        float total = 0.0f;
+                        for (int slot = 0; slot < 4; ++slot) {
+                            const float joint = std::round(jointValues[slot]);
+                            if (!(joint >= 0.0f && joint <= 65535.0f))
+                                throw std::runtime_error("KHR_draco_mesh_compression joint index is out of range");
+                            influence.joints[slot] = static_cast<uint16_t>(joint);
+                            influence.weights[slot] = std::max(weightValues[slot], 0.0f);
+                            total += influence.weights[slot];
+                        }
+                        influence.weights = total > 1.0e-6f ? influence.weights / total : glm::vec4{0.0f};
+                        meshData.skin.push_back(influence);
+                    } else if (!meshData.skin.empty()) {
+                        meshData.skin.emplace_back();
+                    }
                 }
             }
 
@@ -594,6 +624,51 @@ namespace york::assets {
                     .indexCount = static_cast<uint32_t>(vertexCount),
                     .materialIndex = materialIndex,
                 });
+        }
+
+        // JOINTS_0 / WEIGHTS_0 into MeshData::skin, parallel to the vertices
+        // just appended at firstVertex. Unskinned primitives in a skinned mesh
+        // get zero weights, which skinning treats as rigid. A fifth or later
+        // influence (JOINTS_1) is dropped; Blender exports four by default.
+        void appendSkinVertices(
+            const fastgltf::Asset &asset,
+            const fastgltf::Primitive &primitive,
+            const size_t vertexCount,
+            const uint32_t firstVertex,
+            const BufferViewData &bufferViews,
+            types::MeshData &meshData) {
+            const auto jointsAttribute = primitive.findAttribute("JOINTS_0");
+            const auto weightsAttribute = primitive.findAttribute("WEIGHTS_0");
+            const bool skinned = jointsAttribute != primitive.attributes.end() &&
+                                 weightsAttribute != primitive.attributes.end();
+            if (!skinned && meshData.skin.empty())
+                return;
+            meshData.skin.resize(firstVertex);
+            if (!skinned) {
+                meshData.skin.resize(firstVertex + vertexCount);
+                return;
+            }
+
+            const auto &jointsAccessor = asset.accessors.at(jointsAttribute->accessorIndex);
+            const auto &weightsAccessor = asset.accessors.at(weightsAttribute->accessorIndex);
+            if (jointsAccessor.type != fastgltf::AccessorType::Vec4 ||
+                weightsAccessor.type != fastgltf::AccessorType::Vec4)
+                throw std::runtime_error("glTF JOINTS_0 and WEIGHTS_0 must be VEC4");
+            if (jointsAccessor.count != vertexCount || weightsAccessor.count != vertexCount)
+                throw std::runtime_error("glTF skin attributes have a different vertex count");
+
+            meshData.skin.reserve(firstVertex + vertexCount);
+            fastgltf::iterateAccessor<glm::u16vec4>(asset, jointsAccessor,
+                [&](const glm::u16vec4 joints) {
+                    meshData.skin.push_back({.joints = joints});
+                }, bufferViews);
+            size_t vertex = firstVertex;
+            fastgltf::iterateAccessor<glm::vec4>(asset, weightsAccessor,
+                [&](glm::vec4 weights) {
+                    weights = glm::max(weights, glm::vec4{0.0f});
+                    const float total = weights.x + weights.y + weights.z + weights.w;
+                    meshData.skin[vertex++].weights = total > 1.0e-6f ? weights / total : glm::vec4{0.0f};
+                }, bufferViews);
         }
 
         [[nodiscard]] types::MeshData readMesh(
@@ -678,6 +753,9 @@ namespace york::assets {
                                                    uv0, tangent, uv1);
                 }
 
+                appendSkinVertices(asset, primitive, positions.size(), firstVertex,
+                                   bufferViews, meshData);
+
                 for (const uint32_t index : triangleIndices)
                     meshData.indices.push_back(firstVertex + index);
                 if (normals.empty())
@@ -695,6 +773,10 @@ namespace york::assets {
                     .materialIndex = materialIndex,
                 });
             }
+            // A Draco primitive after a skinned one has no influences of its
+            // own; it stays rigid (zero weights) but keeps the arrays parallel.
+            if (!meshData.skin.empty())
+                meshData.skin.resize(meshData.vertices.size());
             return meshData;
         }
 
@@ -792,6 +874,250 @@ namespace york::assets {
             const glm::mat4 scaleMatrix = glm::scale(glm::mat4{1.0f}, scale);
             return translationMatrix * rotationMatrix * scaleMatrix;
         }
+
+        struct NodeRest {
+            glm::vec3 translation{0.0f};
+            glm::quat rotation{1.0f, 0.0f, 0.0f, 0.0f};
+            glm::vec3 scale{1.0f};
+        };
+
+        [[nodiscard]] NodeRest nodeRest(const fastgltf::Node &node) {
+            const auto toVec3 = [](const fastgltf::math::nvec3 &value) {
+                return glm::vec3{static_cast<float>(value[0]), static_cast<float>(value[1]),
+                                 static_cast<float>(value[2])};
+            };
+            const auto toQuat = [](const fastgltf::math::nquat &value) {
+                return glm::normalize(glm::quat{static_cast<float>(value.w()), static_cast<float>(value.x()),
+                                                static_cast<float>(value.y()), static_cast<float>(value.z())});
+            };
+            NodeRest rest;
+            std::visit(Overloaded{
+                [&](const fastgltf::TRS &trs) {
+                    rest = {toVec3(trs.translation), toQuat(trs.rotation), toVec3(trs.scale)};
+                },
+                [&](const fastgltf::math::nmat4x4 &matrix) {
+                    fastgltf::math::nvec3 scale;
+                    fastgltf::math::nquat rotation;
+                    fastgltf::math::nvec3 translation;
+                    fastgltf::math::decomposeTransformMatrix(matrix, scale, rotation, translation);
+                    rest = {toVec3(translation), toQuat(rotation), toVec3(scale)};
+                },
+            }, node.transform);
+            return rest;
+        }
+
+        [[nodiscard]] std::string nodeName(const fastgltf::Asset &asset, const size_t nodeIndex) {
+            return fallbackName(asset.nodes.at(nodeIndex).name, "node_" + std::to_string(nodeIndex));
+        }
+
+        // Global transform and parent of every node, scene or not. Skins and
+        // animations reach nodes the visited scene never draws (bones).
+        struct NodeHierarchy {
+            std::vector<std::optional<size_t>> parent;
+            std::vector<glm::mat4> global;
+        };
+
+        [[nodiscard]] NodeHierarchy nodeHierarchy(const fastgltf::Asset &asset) {
+            const size_t count = asset.nodes.size();
+            NodeHierarchy hierarchy{
+                .parent = std::vector<std::optional<size_t>>(count),
+                .global = std::vector<glm::mat4>(count, glm::mat4{1.0f}),
+            };
+            for (size_t index = 0; index < count; ++index)
+                for (const size_t child : asset.nodes[index].children) {
+                    if (child >= count)
+                        throw std::runtime_error("glTF node hierarchy contains an invalid node reference");
+                    if (hierarchy.parent[child])
+                        throw std::runtime_error("glTF node has more than one parent");
+                    hierarchy.parent[child] = index;
+                }
+            std::vector<uint8_t> state(count, 0); // 0 unvisited, 1 in progress, 2 done
+            const auto resolve = [&](const auto &self, const size_t index) -> void {
+                if (state[index] == 2)
+                    return;
+                if (state[index] == 1)
+                    throw std::runtime_error("glTF node hierarchy contains a cycle");
+                state[index] = 1;
+                const glm::mat4 local = toGlm(fastgltf::getLocalTransformMatrix(asset.nodes[index]));
+                if (const auto parent = hierarchy.parent[index]) {
+                    self(self, *parent);
+                    hierarchy.global[index] = hierarchy.global[*parent] * local;
+                } else {
+                    hierarchy.global[index] = local;
+                }
+                state[index] = 2;
+            };
+            for (size_t index = 0; index < count; ++index)
+                resolve(resolve, index);
+            return hierarchy;
+        }
+
+        [[nodiscard]] types::SkinData readSkin(
+            const fastgltf::Asset &asset,
+            const fastgltf::Skin &sourceSkin,
+            const size_t skinIndex,
+            const NodeHierarchy &hierarchy,
+            const BufferViewData &bufferViews) {
+            if (sourceSkin.joints.empty())
+                throw std::runtime_error("glTF skin has no joints");
+            if (sourceSkin.joints.size() > std::numeric_limits<uint16_t>::max())
+                throw std::length_error("glTF skin has too many joints");
+
+            types::SkinData skin;
+            skin.name = fallbackName(sourceSkin.name, "skin_" + std::to_string(skinIndex));
+            std::vector<glm::mat4> inverseBinds(sourceSkin.joints.size(), glm::mat4{1.0f});
+            if (sourceSkin.inverseBindMatrices) {
+                const auto &accessor = asset.accessors.at(*sourceSkin.inverseBindMatrices);
+                if (accessor.type != fastgltf::AccessorType::Mat4)
+                    throw std::runtime_error("glTF inverseBindMatrices must be MAT4");
+                if (accessor.count < sourceSkin.joints.size())
+                    throw std::runtime_error("glTF skin has fewer inverse bind matrices than joints");
+                size_t index = 0;
+                fastgltf::iterateAccessor<glm::mat4>(asset, accessor, [&](const glm::mat4 &matrix) {
+                    if (index < inverseBinds.size())
+                        inverseBinds[index] = matrix;
+                    ++index;
+                }, bufferViews);
+            }
+
+            std::unordered_map<size_t, uint32_t> jointOfNode;
+            for (size_t index = 0; index < sourceSkin.joints.size(); ++index) {
+                const size_t node = sourceSkin.joints[index];
+                if (node >= asset.nodes.size())
+                    throw std::runtime_error("glTF skin refers to an invalid joint node");
+                if (!jointOfNode.emplace(node, static_cast<uint32_t>(index)).second)
+                    throw std::runtime_error("glTF skin lists a joint twice");
+            }
+
+            // Roots must share one parent outside the skin: one skeleton, one
+            // space. The usual Blender export (one Armature) always does.
+            std::optional<std::optional<size_t>> rootParent;
+            skin.joints.reserve(sourceSkin.joints.size());
+            for (size_t index = 0; index < sourceSkin.joints.size(); ++index) {
+                const size_t node = sourceSkin.joints[index];
+                const NodeRest rest = nodeRest(asset.nodes[node]);
+                types::JointData joint{
+                    .name = nodeName(asset, node),
+                    .translation = rest.translation,
+                    .rotation = rest.rotation,
+                    .scale = rest.scale,
+                    .inverseBind = inverseBinds[index],
+                };
+                const auto parentNode = hierarchy.parent[node];
+                if (parentNode) {
+                    if (const auto found = jointOfNode.find(*parentNode); found != jointOfNode.end())
+                        joint.parent = found->second;
+                }
+                if (!joint.parent) {
+                    if (rootParent && *rootParent != parentNode)
+                        throw std::runtime_error("glTF skin '" + skin.name +
+                                                 "' has root joints under different parents");
+                    rootParent = parentNode;
+                }
+                skin.joints.push_back(std::move(joint));
+            }
+            if (rootParent && *rootParent)
+                skin.skeletonRoot = hierarchy.global[**rootParent];
+            return skin;
+        }
+
+        [[nodiscard]] std::vector<float> readScalarAccessor(
+            const fastgltf::Asset &asset,
+            const size_t accessorIndex,
+            const BufferViewData &bufferViews) {
+            const auto &accessor = asset.accessors.at(accessorIndex);
+            if (accessor.type != fastgltf::AccessorType::Scalar)
+                throw std::runtime_error("glTF animation input must be SCALAR");
+            std::vector<float> result;
+            result.reserve(accessor.count);
+            fastgltf::iterateAccessor<float>(asset, accessor,
+                [&](const float value) { result.push_back(value); }, bufferViews);
+            return result;
+        }
+
+        [[nodiscard]] glm::quat rotationOf(const glm::mat4 &matrix) {
+            const glm::mat3 basis{glm::normalize(glm::vec3{matrix[0]}),
+                                  glm::normalize(glm::vec3{matrix[1]}),
+                                  glm::normalize(glm::vec3{matrix[2]})};
+            return glm::normalize(glm::quat_cast(basis));
+        }
+
+        [[nodiscard]] types::AnimationClipData readAnimation(
+            const fastgltf::Asset &asset,
+            const fastgltf::Animation &sourceAnimation,
+            const size_t animationIndex,
+            const NodeHierarchy &hierarchy,
+            const BufferViewData &bufferViews) {
+            types::AnimationClipData clip;
+            clip.name = fallbackName(sourceAnimation.name, "animation_" + std::to_string(animationIndex));
+            std::unordered_map<size_t, bool> restRecorded;
+            for (const fastgltf::AnimationChannel &channel : sourceAnimation.channels) {
+                // Morph weights are not supported; a channel without a node
+                // targets something the base spec cannot name.
+                if (!channel.nodeIndex || channel.path == fastgltf::AnimationPath::Weights)
+                    continue;
+                if (*channel.nodeIndex >= asset.nodes.size())
+                    throw std::runtime_error("glTF animation channel targets an invalid node");
+                if (channel.samplerIndex >= sourceAnimation.samplers.size())
+                    throw std::runtime_error("glTF animation channel refers to an invalid sampler");
+                const fastgltf::AnimationSampler &sampler = sourceAnimation.samplers[channel.samplerIndex];
+
+                types::AnimationChannelData data;
+                data.target = nodeName(asset, *channel.nodeIndex);
+                data.interpolation = sampler.interpolation == fastgltf::AnimationInterpolation::Step
+                    ? types::AnimationInterpolation::Step
+                    : sampler.interpolation == fastgltf::AnimationInterpolation::CubicSpline
+                    ? types::AnimationInterpolation::CubicSpline
+                    : types::AnimationInterpolation::Linear;
+                data.times = readScalarAccessor(asset, sampler.inputAccessor, bufferViews);
+
+                const auto &output = asset.accessors.at(sampler.outputAccessor);
+                if (channel.path == fastgltf::AnimationPath::Rotation) {
+                    data.property = types::AnimationProperty::Rotation;
+                    if (output.type != fastgltf::AccessorType::Vec4)
+                        throw std::runtime_error("glTF rotation output must be VEC4");
+                    data.values.reserve(output.count);
+                    fastgltf::iterateAccessor<glm::vec4>(asset, output,
+                        [&](const glm::vec4 value) { data.values.push_back(value); }, bufferViews);
+                } else {
+                    data.property = channel.path == fastgltf::AnimationPath::Translation
+                        ? types::AnimationProperty::Translation
+                        : types::AnimationProperty::Scale;
+                    if (output.type != fastgltf::AccessorType::Vec3)
+                        throw std::runtime_error("glTF translation and scale output must be VEC3");
+                    data.values.reserve(output.count);
+                    fastgltf::iterateAccessor<glm::vec3>(asset, output,
+                        [&](const glm::vec3 value) { data.values.emplace_back(value, 0.0f); }, bufferViews);
+                }
+
+                const size_t perKey = data.interpolation == types::AnimationInterpolation::CubicSpline ? 3 : 1;
+                if (data.times.empty() || data.values.size() != data.times.size() * perKey)
+                    throw std::runtime_error("glTF animation '" + clip.name +
+                                             "' has a sampler whose input and output counts disagree");
+                for (size_t key = 0; key < data.times.size(); ++key) {
+                    if (!std::isfinite(data.times[key]) || (key > 0 && data.times[key] < data.times[key - 1]))
+                        throw std::runtime_error("glTF animation '" + clip.name +
+                                                 "' has keyframe times out of order");
+                }
+                clip.duration = std::max(clip.duration, data.times.back());
+
+                if (!restRecorded[*channel.nodeIndex]) {
+                    restRecorded[*channel.nodeIndex] = true;
+                    const NodeRest rest = nodeRest(asset.nodes[*channel.nodeIndex]);
+                    const auto parent = hierarchy.parent[*channel.nodeIndex];
+                    clip.rest.push_back({
+                        .target = data.target,
+                        .translation = rest.translation,
+                        .rotation = rest.rotation,
+                        .scale = rest.scale,
+                        .parentRotation = parent ? rotationOf(hierarchy.global[*parent])
+                                                 : glm::quat{1.0f, 0.0f, 0.0f, 0.0f},
+                    });
+                }
+                clip.channels.push_back(std::move(data));
+            }
+            return clip;
+        }
     }
 
     types::VisualAssetBundle GltfImporter::load(const std::filesystem::path &path,
@@ -804,8 +1130,7 @@ namespace york::assets {
             throw std::runtime_error("failed to open glTF file '" + path.string() + "'");
 
         // Enable every extension implemented by fastgltf. The importer consumes
-        // the geometry/material subset represented by VisualAssetBundle and leaves
-        // animation tracks out of the static rendering result.
+        // geometry, materials, skins and node TRS animation.
         constexpr auto allKnownExtensions = static_cast<fastgltf::Extensions>(
             std::numeric_limits<std::underlying_type_t<fastgltf::Extensions>>::max());
         fastgltf::Parser parser{allKnownExtensions};
@@ -969,6 +1294,20 @@ namespace york::assets {
             return *meshIndices[sourceIndex];
         };
 
+        // Skins come first so mesh nodes can refer to them while visited.
+        // Skins and clips are kept in document order: the engine addresses
+        // clips by name or by that index.
+        if (!document.skins.empty() || !document.animations.empty()) {
+            const NodeHierarchy hierarchy = nodeHierarchy(document);
+            sceneData.skins.reserve(document.skins.size());
+            for (size_t index = 0; index < document.skins.size(); ++index)
+                sceneData.skins.push_back(readSkin(document, document.skins[index], index, hierarchy, bufferViews));
+            sceneData.animations.reserve(document.animations.size());
+            for (size_t index = 0; index < document.animations.size(); ++index)
+                sceneData.animations.push_back(readAnimation(document, document.animations[index], index,
+                                                             hierarchy, bufferViews));
+        }
+
         std::vector<bool> hasParent(document.nodes.size(), false);
         for (const auto &node : document.nodes)
             for (const size_t child : node.children)
@@ -994,10 +1333,17 @@ namespace york::assets {
                         : instanceTransform(document, node, instance, bufferViews);
                     const std::string nodeName = fallbackName(
                         node.name, "node_" + std::to_string(nodeIndex));
+                    std::optional<uint32_t> skinIndex;
+                    if (node.skinIndex) {
+                        if (*node.skinIndex >= sceneData.skins.size())
+                            throw std::runtime_error("glTF node refers to an invalid skin");
+                        skinIndex = narrowIndex(*node.skinIndex, "skin");
+                    }
                     sceneData.objects.push_back({
                         .meshIndex = meshIndex,
                         .worldTransform = worldTransform * instanceMatrix,
                         .name = count > 1 ? nodeName + "_" + std::to_string(instance) : nodeName,
+                        .skinIndex = skinIndex,
                     });
                 }
             }
@@ -1011,8 +1357,7 @@ namespace york::assets {
                     document.cameras[*node.cameraIndex], worldTransform, aspectRatio));
             }
 
-            // Skinning and morph weights are intentionally omitted from this
-            // static VisualAssetBundle contract. Their base geometry still imports.
+            // Morph weights are not imported; their base geometry still is.
             for (const size_t child : node.children)
                 self(self, child, worldTransform);
         };

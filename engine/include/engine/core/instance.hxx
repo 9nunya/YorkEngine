@@ -26,6 +26,8 @@ namespace york::engine {
         Observer,
         Camera,
         Light,
+        Sound,
+        Model,
         World,
         Service,
         Nothing,
@@ -66,6 +68,11 @@ namespace york::engine {
         // Moves an existing child directly from its old parent, firing one
         // AncestryChanged event with the old and new parents.
         void reparentChild(Instance &child);
+        // Moves an existing child to `index` among its siblings (clamped).
+        // Order is authored data (Explorer order, scene files); no events fire
+        // because nothing about ancestry changes.
+        void moveChild(Instance &child, std::size_t index);
+        [[nodiscard]] std::size_t childIndex(const Instance &child) const;
         // Detaches and returns ownership without destroying the child.
         [[nodiscard]] std::unique_ptr<Instance> removeChild(Instance &child);
         void clearChildren();

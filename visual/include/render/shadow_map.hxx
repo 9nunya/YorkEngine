@@ -8,7 +8,8 @@ namespace york::render {
     // fragment shader samples stored depth and performs explicit comparisons.
     class ShadowMap {
     public:
-        ShadowMap(Device &device, vk::Format depthFormat);
+        // size: atlas edge (0 = default 4096). YORK_SHADOW_SIZE overrides.
+        ShadowMap(Device &device, vk::Format depthFormat, uint32_t size = 0);
         ShadowMap(const ShadowMap &) = delete;
         ShadowMap &operator=(const ShadowMap &) = delete;
         ShadowMap(ShadowMap &&) = delete;
@@ -24,7 +25,9 @@ namespace york::render {
             { return {extent_, extent_}; }
 
     private:
-        static constexpr uint32_t extent_ = 2048;
+        // Four 2048 cascades in a 2x2 atlas.
+        // Atlas edge (four cascades as quadrants). YORK_SHADOW_SIZE overrides.
+        uint32_t extent_{4096};
 
         Device &device_;
         vk::Format format_;

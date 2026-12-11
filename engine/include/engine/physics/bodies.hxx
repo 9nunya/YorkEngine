@@ -47,8 +47,35 @@ namespace york::engine::physics {
     struct CollisionFilter {
         std::uint32_t category{1};
         std::uint32_t mask{~std::uint32_t{0}};
+        // Two colliders that share the same non-zero group never collide. Used
+        // to let one figure's own parts overlap freely while still colliding
+        // with everything else. Zero (the default) collides normally.
+        std::uint32_t group{0};
+        // Opt-in to selective self-collision within a group: when both colliders
+        // of a same-group pair set this, the group no longer blocks them and the
+        // category/mask decide instead (a figure whose non-adjacent parts, e.g.
+        // an arm and the chest, should still collide). Default false preserves
+        // the plain "same group never collides" behaviour.
+        bool selfCollide{false};
         bool sensor{false};
     };
+
+    // Whether two colliders' filters let them touch. A self-colliding
+    // figure's category/mask bits describe its own bones (which of them
+    // overlap at a joint), so they only apply within its group: two
+    // different self-colliding figures always collide with each other.
+    // Applying them across figures let one figure's torso pass through
+    // another's (torso bones exempt each other) while their arms still
+    // collided, so arms got trapped inside the other body.
+    [[nodiscard]] inline bool filtersCollide(const CollisionFilter &a, const CollisionFilter &b) {
+        const bool sameGroup = a.group != 0 && a.group == b.group;
+        const bool bothSelf = a.selfCollide && b.selfCollide;
+        if (sameGroup && !bothSelf)
+            return false;
+        if (bothSelf && !sameGroup && a.group != 0 && b.group != 0)
+            return true;
+        return (a.category & b.mask) != 0 && (b.category & a.mask) != 0;
+    }
 
     struct Collider {
         CollisionGeometry geometry{Shapes::Box{}};
@@ -91,6 +118,9 @@ namespace york::engine::physics {
         // Sleeping bodies retain their pose and are woken by contact or an edit.
         bool sleeping{false};
         float sleepTime{0.0f};
+        // Solver scratch: this body's position in the solver's body list for
+        // the current fixed tick, so island building needs no hash lookups.
+        std::uint32_t solverIndex{0};
     };
 
     // Throws std::invalid_argument for invalid or degenerate geometry and settings.

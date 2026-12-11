@@ -7,6 +7,9 @@ namespace york::render {
     class Swapchain {
     public:
         Swapchain(Device &device);
+        // Whether the window images can be copied from (screen effects read
+        // the finished scene back out of them).
+        [[nodiscard]] bool supportsTransferSource() const noexcept { return transferSource_; }
         ~Swapchain();
 
         Swapchain(const Swapchain &) = delete;
@@ -51,6 +54,7 @@ namespace york::render {
         vk::raii::SwapchainKHR swapchain_{nullptr};
         std::vector<vk::Image> swapchainImages_;
         std::vector<vk::raii::ImageView> imageViews_;
+        bool transferSource_{false};
     };
 }
 

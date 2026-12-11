@@ -145,6 +145,20 @@ int main() {
         check(moved.id == asset.id && moved.source == "assets/source/moved.png", "asset ID changed after rename");
         write(createdPath / "assets/source/moved.png", "changed content");
         check(assets.scan().front().contentHash != asset.contentHash, "asset content hash did not change");
+
+        const auto authoredDirectory = createdPath / "assets/source/animations";
+        fs::create_directories(authoredDirectory);
+        const auto authoredPath = authoredDirectory / "wave.yorkanim";
+        write(authoredPath, R"({"schemaVersion":1,"name":"Wave","duration":0.5,"channels":[{"target":"Hips","property":"translation","interpolation":"linear","times":[0],"values":[[0,0,0,0]]}],"rest":[]})");
+        const auto authored = assets.registerSource("assets/source/animations/wave.yorkanim");
+        check(authored.type == "animation", "authored clips are not indexed as animation assets");
+        assets.inspect(authored);
+        check(assets.scan().size() == 2, "authored clip was not included in an asset scan");
+        write(authoredPath, "not an animation");
+        bool invalidAnimation = false;
+        try { assets.inspect(authored); } catch (const std::runtime_error &) { invalidAnimation = true; }
+        check(invalidAnimation, "corrupt authored clip was accepted");
+
         fs::copy_file(createdPath / "assets/source/moved.png", createdPath / "assets/source/copy.png");
         fs::copy_file(createdPath / "assets/source/moved.png.yorkasset", createdPath / "assets/source/copy.png.yorkasset");
         bool duplicate = false;

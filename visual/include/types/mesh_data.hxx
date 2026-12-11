@@ -5,6 +5,7 @@
 #include <optional>
 #include <vector>
 
+#include "types/animation_data.hxx"
 #include "types/vertex.hxx"
 
 namespace york::types {
@@ -22,6 +23,15 @@ namespace york::types {
         std::vector<Vertex> vertices;
         std::vector<uint32_t> indices;
         std::vector<MeshPrimitiveData> primitives;
+        // Empty for a static mesh; otherwise one entry per vertex. Kept out
+        // of Vertex so static meshes and the GPU vertex layout are unchanged.
+        std::vector<SkinVertex> skin;
+        // Keep open borders fixed in every LOD level. Needed where meshes tile
+        // (terrain chunks: a border that moved would open a crack). Others
+        // (scanned props, whose open borders and seams otherwise stop the
+        // simplifier dead) may free them when a locked level fails, and get
+        // a deeper far level.
+        bool lockLodBorders{false};
     };
 }
 

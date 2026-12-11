@@ -22,7 +22,12 @@ target_compile_definitions(YorkVisualEngine
     VULKAN_HPP_ENABLE_DYNAMIC_LOADER_TOOL=0
     VULKAN_HPP_NO_CONSTRUCTORS
     GLFW_INCLUDE_VULKAN
+    # Vulkan only: without this glfw3.h also pulls in <GL/gl.h>, an extra
+    # development package on Linux that nothing here uses.
+    GLFW_INCLUDE_NONE
     VK_ENABLE_BETA_EXTENSIONS
+    # Windows: keep <windows.h> from defining min/max macros over std::min/max.
+    $<$<PLATFORM_ID:Windows>:NOMINMAX>
   PRIVATE
     YORK_SOURCE_ROOT="${CMAKE_CURRENT_SOURCE_DIR}")
 target_link_libraries(YorkVisualEngine
@@ -61,6 +66,11 @@ if(BUILD_TESTING)
   add_test(NAME GltfFeatureCompatibilityTest
     COMMAND GltfImporterTest features "${CMAKE_CURRENT_SOURCE_DIR}/assets/camera.gltf")
 
+  add_executable(MeshLodTest tests/mesh_lod_test.cxx src/types/mesh_lod.cxx)
+  target_include_directories(MeshLodTest PRIVATE include)
+  target_link_libraries(MeshLodTest PRIVATE glm::glm meshoptimizer)
+  add_test(NAME MeshLodTest COMMAND MeshLodTest)
+
   add_executable(ObjImporterTest tests/obj_importer_test.cxx)
   target_link_libraries(ObjImporterTest PRIVATE YorkVisualEngine)
   add_test(NAME ObjImporterTest
@@ -71,6 +81,11 @@ if(BUILD_TESTING)
   target_link_libraries(ViewportTargetTest PRIVATE YorkVisualEngine)
   add_test(NAME ViewportTargetTest COMMAND ViewportTargetTest)
   set_tests_properties(ViewportTargetTest PROPERTIES SKIP_RETURN_CODE 77)
+
+  add_executable(AtmosphereTest tests/atmosphere_test.cxx)
+  target_link_libraries(AtmosphereTest PRIVATE YorkVisualEngine)
+  add_test(NAME AtmosphereTest COMMAND AtmosphereTest)
+  set_tests_properties(AtmosphereTest PROPERTIES SKIP_RETURN_CODE 77)
 
   add_executable(ShaderCompileTest tests/shader_compile_test.cxx)
   target_link_libraries(ShaderCompileTest PRIVATE YorkVisualEngine)

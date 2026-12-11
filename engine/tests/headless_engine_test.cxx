@@ -1,0 +1,76 @@
+#include <iostream>
+#include <stdexcept>
+#include <string>
+
+#include "engine/core/engine.hxx"
+#include "engine/core/positional_instance.hxx"
+#include "engine/core/world/world.hxx"
+#include "engine/reflection/reflection.hxx"
+#include "engine/render/graphics_service.hxx"
+#include "engine/scripting/luau_runtime.hxx"
+#include "engine/window/window_service.hxx"
+
+// A headless Engine (a dedicated server) has no window, GPU or input, yet its
+// World still simulates and its Luau still runs. This is the proof: it never
+// touches Vulkan or GLFW, so it also runs on a machine with no display.
+namespace {
+    void check(const bool value, const std::string &message) {
+        if (!value) throw std::runtime_error(message);
+    }
+}
+
+int main() {
+    try {
+        using namespace york::engine;
+        Engine engine{EngineConfig{.windowVisible = false, .headless = true, .headlessTickRate = 240.0}};
+        engine.initialize();
+        check(engine.isHeadless(), "not headless");
+
+        bool threw = false;
+        try { (void) engine.window(); } catch (const std::logic_error &) { threw = true; }
+        check(threw, "window() should throw on a headless engine");
+        check(engine.getService<WindowService>() == nullptr, "headless engine has a WindowService");
+        check(engine.getService<GraphicsService>() != nullptr, "graphics service missing");
+
+        // Luau: client-only globals are absent, shared ones are present.
+        const std::string error = engine.scripting().execute(
+            "assert(game.WindowService == nil, 'WindowService leaked')\n"
+            "assert(game.InputService == nil, 'InputService leaked')\n"
+            "assert(game.UiService == nil, 'UiService leaked')\n"
+            "assert(game.Graphics ~= nil, 'Graphics missing')\n", "headless_globals");
+        check(error.empty(), "luau: " + error);
+
+        // Physics: a ball dropped onto a static floor falls and comes to rest on it.
+        const auto &registry = reflection::Registry::instance();
+        const auto context = engine.propertyContext();
+        const auto make = [&](const char *cls, const char *mode, const glm::vec3 position) {
+            auto instance = registry.create(cls);
+            registry.property(*instance, "BodyMode")->set(*instance, std::string{mode}, context);
+            registry.property(*instance, "Position")->set(*instance, position, context);
+            auto *raw = static_cast<PositionalInstance *>(instance.get());
+            engine.world().addChild(std::move(instance));
+            return raw;
+        };
+        make("Part", "Static", {0.0f, 0.0f, 0.0f});
+        auto *ball = make("Part", "Dynamic", {0.0f, 6.0f, 0.0f});
+        for (int i = 0; i < 240; ++i)
+            engine.step(1.0f / 60.0f);
+        const float y = ball->worldPFrame().position.y;
+        std::cout << "ball y after 4 s: " << y << '\n';
+        check(y < 5.0f, "the ball did not fall");
+        check(y > -1.0f, "the ball fell through the floor");
+
+        // run() paces itself and obeys the frame limit.
+        engine.setFrameLimit(10);
+        engine.run();
+        // requestQuit ends an unbounded run.
+        engine.setFrameLimit(0);
+        engine.requestQuit();
+        engine.run();
+    } catch (const std::exception &error) {
+        std::cerr << error.what() << '\n';
+        return 1;
+    }
+    std::cout << "headless engine ok\n";
+    return 0;
+}

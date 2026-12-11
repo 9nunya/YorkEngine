@@ -20,15 +20,12 @@ namespace york::engine::scripting::detail {
             if (!std::isfinite(color.x) || !std::isfinite(color.y) || !std::isfinite(color.z) ||
                 color.x < 0 || color.x > 1 || color.y < 0 || color.y > 1 || color.z < 0 || color.z > 1)
                 luaL_error(state, "Color3 components must be finite and in [0, 1]");
-            void *storage = lua_newuserdata(state, sizeof(glm::vec3));
-            new (storage) glm::vec3{color};
-            luaL_getmetatable(state, colorMeta);
-            lua_setmetatable(state, -2);
+            pushColor(state, color);
             return 1;
         }
 
         int colorIndex(lua_State *state) {
-            const auto &color = *static_cast<glm::vec3 *>(luaL_checkudata(state, 1, colorMeta));
+            const glm::vec3 color = checkColor(state, 1);
             const std::string_view key{luaL_checkstring(state, 2)};
             if (key == "R") lua_pushnumber(state, color.x);
             else if (key == "G") lua_pushnumber(state, color.y);
@@ -45,11 +42,20 @@ namespace york::engine::scripting::detail {
             return result;
         }
 
+        template <typename T>
+        T &checkTagged(lua_State *state, int index, int tag, const char *name) {
+            void *value = lua_touserdatatagged(state, index, tag);
+            if (!value) luaL_typeerrorL(state, index, name);
+            return *static_cast<T *>(value);
+        }
+
+        template <typename T>
+        void pushTagged(lua_State *state, int tag, const T &value) {
+            new (lua_newuserdatataggedwithmetatable(state, sizeof(T), tag)) T{value};
+        }
+
         void pushQuaternion(lua_State *state, glm::quat value) {
-            void *storage = lua_newuserdata(state, sizeof(glm::quat));
-            new (storage) glm::quat{value};
-            luaL_getmetatable(state, quaternionMeta);
-            lua_setmetatable(state, -2);
+            pushTagged(state, QuaternionUserdata, value);
         }
 
         void pushVector(lua_State *state, glm::vec3 value) {
@@ -164,7 +170,7 @@ namespace york::engine::scripting::detail {
             return 1;
         }
 
-        void installType(lua_State *state, const char *metatable, lua_CFunction index,
+        void installType(lua_State *state, const char *metatable, int tag, lua_CFunction index,
                          const char *global, lua_CFunction constructor) {
             luaL_newmetatable(state, metatable);
             lua_pushcfunction(state, index, nullptr);
@@ -172,7 +178,7 @@ namespace york::engine::scripting::detail {
             lua_pushstring(state, "locked");
             lua_setfield(state, -2, "__metatable");
             lua_setreadonly(state, -1, true);
-            lua_pop(state, 1);
+            lua_setuserdatametatable(state, tag);
             lua_newtable(state);
             lua_pushcfunction(state, constructor, nullptr);
             lua_setfield(state, -2, "new");
@@ -181,35 +187,33 @@ namespace york::engine::scripting::detail {
     }
 
     glm::vec3 checkColor(lua_State *state, int index) {
-        return *static_cast<glm::vec3 *>(luaL_checkudata(state, index, colorMeta));
+        return checkTagged<glm::vec3>(state, index, Color3Userdata, colorMeta);
     }
 
     void pushColor(lua_State *state, glm::vec3 color) {
-        void *storage = lua_newuserdata(state, sizeof(glm::vec3));
-        new (storage) glm::vec3{color};
-        luaL_getmetatable(state, colorMeta);
-        lua_setmetatable(state, -2);
+        pushTagged(state, Color3Userdata, color);
     }
 
     PFrame checkPFrame(lua_State *state, int index) {
-        return *static_cast<PFrame *>(luaL_checkudata(state, index, frameMeta));
+        return checkTagged<PFrame>(state, index, PFrameUserdata, frameMeta);
     }
 
     glm::quat checkQuaternion(lua_State *state, int index) {
-        return *static_cast<glm::quat *>(luaL_checkudata(state, index, quaternionMeta));
+        return checkTagged<glm::quat>(state, index, QuaternionUserdata, quaternionMeta);
     }
 
     void pushPFrame(lua_State *state, PFrame frame) {
-        void *storage = lua_newuserdata(state, sizeof(PFrame));
-        new (storage) PFrame{frame};
-        luaL_getmetatable(state, frameMeta);
-        lua_setmetatable(state, -2);
+        pushTagged(state, PFrameUserdata, frame);
+    }
+
+    void pushRotation(lua_State *state, const glm::quat rotation) {
+        pushQuaternion(state, rotation);
     }
 
     void installValues(lua_State *state) {
-        installType(state, quaternionMeta, quaternionIndex, "Quaternion", quaternionNew);
-        installType(state, frameMeta, frameIndex, "PFrame", frameNew);
-        installType(state, colorMeta, colorIndex, "Color3", colorNew);
+        installType(state, quaternionMeta, QuaternionUserdata, quaternionIndex, "Quaternion", quaternionNew);
+        installType(state, frameMeta, PFrameUserdata, frameIndex, "PFrame", frameNew);
+        installType(state, colorMeta, Color3Userdata, colorIndex, "Color3", colorNew);
 
         lua_getglobal(state, "Quaternion");
         lua_pushcfunction(state, quaternionFromEuler, "Quaternion.fromEuler");

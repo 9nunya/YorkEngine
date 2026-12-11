@@ -24,6 +24,8 @@ namespace york::render {
     struct SceneAssetHandles {
         std::vector<MeshId> meshes;
         std::vector<MaterialId> materials;
+        // Identifies the load, for releasing everything it made at once.
+        uint64_t bundle{};
     };
 
     // Owns uploaded visual resources. It contains no scene graph, object
@@ -38,6 +40,16 @@ namespace york::render {
         void initialize();
         [[nodiscard]] SceneAssetHandles loadSceneData(const types::VisualAssetBundle &data);
         void clear();
+        // The caller guarantees no frame in flight still draws it.
+        void releaseMesh(MeshId id) { meshes_.erase(id); }
+        // Frees every mesh, material, texture and sampler one load made
+        // (its handles). Same guarantee: nothing in flight uses them.
+        void releaseSceneData(const SceneAssetHandles &handles);
+        // Exchanges what two material slots hold (descriptor set, parameter
+        // buffer, data) while both ids keep their numbers. Streaming loads a
+        // new tier into a fresh slot, swaps it under the id parts already
+        // reference, then releases the old tier through the slot it landed in.
+        void swapMaterialResources(MaterialId a, MaterialId b);
 
         [[nodiscard]] const types::Mesh &mesh(MeshId id) const;
         [[nodiscard]] const types::SceneMaterialData &material(MaterialId id) const;
@@ -75,6 +87,14 @@ namespace york::render {
         vk::raii::DeviceMemory fallbackParameterMemory_{nullptr};
         vk::raii::Buffer fallbackParameterBuffer_{nullptr};
         vk::raii::DescriptorSet fallbackDescriptorSet_{nullptr};
+        // What each load created beyond meshes and materials.
+        struct BundleResources {
+            std::vector<size_t> images;
+            std::vector<size_t> samplers;
+            std::vector<size_t> pools;
+        };
+        std::map<uint64_t, BundleResources> bundles_;
+        uint64_t nextBundle_{1};
         uint64_t nextMeshId_{1};
         uint64_t nextMaterialId_{1};
     };

@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <filesystem>
 
+#include "render/render_frame.hxx"
 #include "render/shader.hxx"
 #include "types/fragment_material_params.hxx"
 #include "util/logger.hxx"
@@ -79,6 +80,9 @@ namespace york::render {
                     {.semantic = VertexAttributeSemantic::Uv1, .location = 4,
                      .format = vk::Format::eR32G32Sfloat,
                      .offset = offsetof(types::Vertex, uv1)},
+                    {.semantic = VertexAttributeSemantic::Color, .location = 9,
+                     .format = vk::Format::eR32G32B32A32Sfloat,
+                     .offset = offsetof(types::Vertex, color)},
                 },
             };
         }
@@ -113,10 +117,12 @@ namespace york::render {
 
         vk::PipelineVertexInputStateCreateInfo makeVertexInputState(
             const std::vector<ShaderVertexAttribute> &attributes,
-            const vk::VertexInputBindingDescription &binding,
+            const std::vector<vk::VertexInputBindingDescription> &bindings,
+            const bool instanced,
+            const bool grassClumps,
             std::vector<vk::VertexInputAttributeDescription> &outAttributes) {
             outAttributes.clear();
-            outAttributes.reserve(attributes.size());
+            outAttributes.reserve(attributes.size() + 4);
             for (const auto &attribute : attributes)
                 outAttributes.push_back(vk::VertexInputAttributeDescription{
                     .location = attribute.location,
@@ -124,9 +130,24 @@ namespace york::render {
                     .format = attribute.format,
                     .offset = attribute.offset,
                 });
+            if (instanced && grassClumps) {
+                outAttributes.push_back({.location = 5, .binding = 1, .format = vk::Format::eR32G32B32A32Sfloat,
+                                         .offset = offsetof(GrassClump, positionYaw)});
+                outAttributes.push_back({.location = 6, .binding = 1, .format = vk::Format::eR32G32B32Sfloat,
+                                         .offset = offsetof(GrassClump, spread)});
+                outAttributes.push_back({.location = 7, .binding = 1, .format = vk::Format::eR32Uint,
+                                         .offset = offsetof(GrassClump, tint)});
+            } else if (instanced)
+                for (uint32_t column = 0; column < 4; ++column)
+                    outAttributes.push_back(vk::VertexInputAttributeDescription{
+                        .location = 5 + column,
+                        .binding = 1,
+                        .format = vk::Format::eR32G32B32A32Sfloat,
+                        .offset = column * static_cast<uint32_t>(sizeof(glm::vec4)),
+                    });
             return vk::PipelineVertexInputStateCreateInfo{
-                .vertexBindingDescriptionCount = 1,
-                .pVertexBindingDescriptions = &binding,
+                .vertexBindingDescriptionCount = static_cast<uint32_t>(bindings.size()),
+                .pVertexBindingDescriptions = bindings.data(),
                 .vertexAttributeDescriptionCount = static_cast<uint32_t>(outAttributes.size()),
                 .pVertexAttributeDescriptions = outAttributes.data(),
             };
@@ -170,6 +191,55 @@ namespace york::render {
         createShadowPipeline();
         createGraphicsPipeline(false);
         createGraphicsPipeline(true);
+    }
+
+    std::span<const ShaderMeta> RenderPipeline::engineShaders() {
+        static const std::array<ShaderMeta, 43> shaders{{
+            {ShaderStage::Vertex, "standard.vert"},
+            {ShaderStage::Fragment, "standard.frag"},
+            {ShaderStage::Fragment, "grass.frag"},
+            {ShaderStage::Vertex, "grass.vert"},
+            {ShaderStage::Vertex, "grass_shadow.vert"},
+            {ShaderStage::Vertex, "shadow.vert"},
+            {ShaderStage::Fragment, "shadow.frag"},
+            {ShaderStage::Vertex, "vignette.vert"},
+            {ShaderStage::Fragment, "vignette.frag"},
+            {ShaderStage::Vertex, "ui.vert"},
+            {ShaderStage::Fragment, "ui.frag"},
+            {ShaderStage::Vertex, "fullscreen.vert"},
+            {ShaderStage::Fragment, "bloom_down.frag"},
+            {ShaderStage::Fragment, "bloom_up.frag"},
+            {ShaderStage::Fragment, "luminance.frag"},
+            {ShaderStage::Fragment, "tonemap.frag"},
+            {ShaderStage::Fragment, "sky_map.frag"},
+            {ShaderStage::Fragment, "clouds.frag"},
+            {ShaderStage::Fragment, "sky.frag"},
+            {ShaderStage::Fragment, "volumetric.frag"},
+            {ShaderStage::Fragment, "volumetric_apply.frag"},
+            {ShaderStage::Vertex, "standard_instanced.vert"},
+            {ShaderStage::Vertex, "shadow_instanced.vert"},
+            {ShaderStage::Fragment, "sun_rays_mask.frag"},
+            {ShaderStage::Fragment, "sun_rays_blur.frag"},
+            {ShaderStage::Fragment, "sun_rays_apply.frag"},
+            {ShaderStage::Fragment, "dof_coc.frag"},
+            {ShaderStage::Fragment, "dof_blur.frag"},
+            {ShaderStage::Fragment, "dof_apply.frag"},
+            {ShaderStage::Fragment, "motion_blur.frag"},
+            {ShaderStage::Fragment, "gtao.frag"},
+            {ShaderStage::Fragment, "ao_apply.frag"},
+            {ShaderStage::Fragment, "aa.frag"},
+            {ShaderStage::Fragment, "aa_present.frag"},
+            {ShaderStage::Fragment, "ssr.frag"},
+            {ShaderStage::Vertex, "fluid_splat.vert"},
+            {ShaderStage::Fragment, "fluid_depth.frag"},
+            {ShaderStage::Fragment, "fluid_thickness.frag"},
+            {ShaderStage::Fragment, "fluid_smooth.frag"},
+            {ShaderStage::Fragment, "fluid_composite.frag"},
+            {ShaderStage::Vertex, "fluid_stain.vert"},
+            {ShaderStage::Fragment, "fluid_stain.frag"},
+            {ShaderStage::Fragment, "fluid_stain_composite.frag"},
+        }};
+        return shaders;
     }
 
     bool RenderPipeline::didCompileShader(std::string_view name) {
@@ -226,6 +296,13 @@ namespace york::render {
         for (const auto &shadowShader : shadowProgram().shaders)
             if (std::ranges::none_of(metas, [&](const ShaderMeta &meta) { return meta.name == shadowShader.name; }))
                 metas.push_back(shadowShader);
+        // Screen-effect, post-process and UI programs are built elsewhere but
+        // loaded here, the same way as every other engine shader.
+        for (const ShaderMeta &effect : engineShaders())
+            if (std::ranges::none_of(metas, [&](const ShaderMeta &meta) { return meta.name == effect.name; }))
+                metas.push_back(effect);
+        // Games packed before the UI overlay existed carry no UI shaders.
+        const auto optional = [](const std::string_view name) { return name == "ui.vert" || name == "ui.frag"; };
 
         std::vector<CompiledShader> compiled{};
 
@@ -241,10 +318,26 @@ namespace york::render {
             // dont compile shaders we already compiled
             if (didCompileShader(shader.name)) continue;
 
+            // Packed game: SPIR-V comes straight from the game data, so there
+            // is no GLSL to read and no shaderc at runtime.
+            if (shaderProvider_) {
+                const auto words = shaderProvider_(shader.name);
+                if (!words && optional(shader.name))
+                    continue;
+                if (!words)
+                    throw std::runtime_error("shader missing from game data: " + std::string{shader.name});
+                vk::ShaderModuleCreateInfo createInfo;
+                createInfo.codeSize = words->size() * sizeof(uint32_t);
+                createInfo.pCode = words->data();
+                auto providedModule = device_.getDevice().createShaderModule(createInfo);
+                compiled.emplace_back(shader, providedModule);
+                continue;
+            }
+
             // compiling ritual bruh
             std::string shaderSource;
             try {
-                shaderSource = util::fs::read_file_string(root / shader.name);
+                shaderSource = expandIncludes(util::fs::read_file_string(root / shader.name), root);
             } catch (const std::runtime_error &error) {
                 throw std::runtime_error(
                     "could not load required shader '" + std::string{shader.name} +
@@ -270,6 +363,18 @@ namespace york::render {
         shaderMetas_ = programSpec_.shaders;
     }
 
+    bool RenderPipeline::hasShader(const std::string_view name) const {
+        return std::ranges::any_of(shaders_, [name](const CompiledShader &candidate) { return candidate.meta.name == name; });
+    }
+
+    vk::ShaderModule RenderPipeline::shaderModule(const std::string_view name) const {
+        const auto compiled = std::ranges::find_if(shaders_,
+            [name](const CompiledShader &candidate) { return candidate.meta.name == name; });
+        if (compiled == shaders_.end())
+            throw std::runtime_error("shader '" + std::string{name} + "' was not compiled");
+        return *compiled->module;
+    }
+
     void RenderPipeline::createPipelineLayout() {
         const vk::DescriptorSetLayout setLayout = *descriptorSetLayout_;
         const vk::DescriptorSetLayout materialLayout = *materialDescriptorSetLayout_;
@@ -280,7 +385,8 @@ namespace york::render {
         constexpr vk::PushConstantRange pushConstantRange{
             .stageFlags = vk::ShaderStageFlagBits::eVertex | vk::ShaderStageFlagBits::eFragment,
             .offset = 0,
-            .size = sizeof(glm::mat4) + sizeof(glm::vec4),
+            // model, tint, batch parameters (wind sway).
+            .size = sizeof(glm::mat4) + 2 * sizeof(glm::vec4),
         };
         const vk::PipelineLayoutCreateInfo createInfo{
             .setLayoutCount = static_cast<uint32_t>(setLayouts.size()),
@@ -296,7 +402,8 @@ namespace york::render {
         constexpr vk::PushConstantRange shadowPushConstantRange{
             .stageFlags = vk::ShaderStageFlagBits::eVertex,
             .offset = 0,
-            .size = sizeof(glm::mat4),
+            // model, batch parameters (wind sway), grass distance LOD.
+            .size = sizeof(glm::mat4) + 2 * sizeof(glm::vec4),
         };
         const vk::PipelineLayoutCreateInfo shadowCreateInfo{
             .setLayoutCount = static_cast<uint32_t>(shadowSetLayouts.size()),
@@ -310,8 +417,9 @@ namespace york::render {
     void RenderPipeline::createDescriptorSetLayout() {
         std::vector<vk::DescriptorSetLayoutBinding> bindings{};
         for (const auto &uniformBuffer : uniformRegistry_.getUniformBuffers()) {
-            if (uniformBuffer->meta().binding == shadowSamplerBindingInfo.binding)
-                throw std::logic_error("frame descriptor binding 1 is reserved for the shadow sampler");
+            if (uniformBuffer->meta().binding == shadowSamplerBindingInfo.binding || uniformBuffer->meta().binding == 2 ||
+                uniformBuffer->meta().binding == 3)
+                throw std::logic_error("frame descriptor bindings 1-3 are reserved for the shadow, sky and puddle maps");
             if (std::ranges::any_of(bindings, [&uniformBuffer](const auto &binding) {
                     return binding.binding == uniformBuffer->meta().binding;
                 }))
@@ -326,6 +434,22 @@ namespace york::render {
 
         // binding 1: the shadow depth map sampled by the lit fragment shader.
         bindings.push_back(shadowSamplerBindingInfo);
+        // binding 2: the sky map (Atmosphere): sky radiance and its blurred
+        // mips, for image lighting and the sky, cloud and fog passes.
+        bindings.push_back(vk::DescriptorSetLayoutBinding{
+            .binding = 2,
+            .descriptorType = vk::DescriptorType::eCombinedImageSampler,
+            .descriptorCount = 1,
+            .stageFlags = vk::ShaderStageFlagBits::eFragment,
+        });
+        // binding 3: the weather's puddle map (standing water around the
+        // camera), read by the lit fragment shader.
+        bindings.push_back(vk::DescriptorSetLayoutBinding{
+            .binding = 3,
+            .descriptorType = vk::DescriptorType::eCombinedImageSampler,
+            .descriptorCount = 1,
+            .stageFlags = vk::ShaderStageFlagBits::eFragment,
+        });
 
         const vk::DescriptorSetLayoutCreateInfo layoutInfo{
             .bindingCount = static_cast<uint32_t>(bindings.size()),
@@ -378,17 +502,29 @@ namespace york::render {
             throw std::invalid_argument("graphics program must contain at least one shader stage");
 
         std::vector<vk::VertexInputAttributeDescription> vertexAttributes;
-        constexpr vk::VertexInputBindingDescription vertexBinding{
+        std::vector<vk::VertexInputBindingDescription> vertexBindings{{
             .binding = 0,
             .stride = sizeof(types::Vertex),
             .inputRate = vk::VertexInputRate::eVertex,
-        };
+        }};
+        if (spec.instanced)
+            vertexBindings.push_back({
+                .binding = 1,
+                .stride = static_cast<uint32_t>(spec.grassClumps ? sizeof(GrassClump) : sizeof(glm::mat4)),
+                .inputRate = vk::VertexInputRate::eInstance,
+            });
         const auto vertexInputState = makeVertexInputState(
-            spec.vertexAttributes, vertexBinding, vertexAttributes);
+            spec.vertexAttributes, vertexBindings, spec.instanced, spec.grassClumps, vertexAttributes);
 
         vk::PipelineRenderingCreateInfo renderingInfo;
-        renderingInfo.colorAttachmentCount = spec.depthOnly ? 0u : 1u;
-        renderingInfo.pColorAttachmentFormats = spec.depthOnly ? nullptr : &colorFormat_;
+        // Scene programs write linear HDR; PostProcess exposes and tonemaps
+        // it. Opaque ones also write their ambient light to a second target
+        // (the opaque scene pass has both) for ambient occlusion.
+        const uint32_t colorCount = spec.depthOnly ? 0u : alphaBlend ? 1u : kOpaqueTargets;
+        static constexpr std::array<vk::Format, kOpaqueTargets> sceneFormats{kSceneColorFormat, kAmbientFormat,
+                                                                             kSurfaceFormat};
+        renderingInfo.colorAttachmentCount = colorCount;
+        renderingInfo.pColorAttachmentFormats = colorCount == 0 ? nullptr : sceneFormats.data();
         renderingInfo.depthAttachmentFormat = depthFormat_;
 
         constexpr vk::PipelineInputAssemblyStateCreateInfo inputAssemblyState{
@@ -435,9 +571,17 @@ namespace york::render {
                               vk::ColorComponentFlagBits::eB |
                               vk::ColorComponentFlagBits::eA,
         };
+        const vk::PipelineColorBlendAttachmentState plainAttachment{
+            .blendEnable = false,
+            .colorWriteMask = vk::ColorComponentFlagBits::eR | vk::ColorComponentFlagBits::eG |
+                              vk::ColorComponentFlagBits::eB | vk::ColorComponentFlagBits::eA,
+        };
+        const std::array<vk::PipelineColorBlendAttachmentState, kOpaqueTargets> colorBlendAttachments{
+            colorBlendAttachment, plainAttachment, plainAttachment,
+        };
         const vk::PipelineColorBlendStateCreateInfo colorBlendState{
-            .attachmentCount = spec.depthOnly ? 0u : 1u,
-            .pAttachments = spec.depthOnly ? nullptr : &colorBlendAttachment,
+            .attachmentCount = colorCount,
+            .pAttachments = colorCount == 0 ? nullptr : colorBlendAttachments.data(),
         };
         constexpr vk::DynamicState dynamicStates[]{
             vk::DynamicState::eViewport,
@@ -470,5 +614,56 @@ namespace york::render {
         const ShaderProgramSpec program = shadowProgram();
         shadowPipeline_ = buildGraphicsPipeline(program, *shadowPipelineLayout_, false);
         LOG_INFO("created '{}' depth-only pipeline using dynamic rendering", program.name);
+        // Instanced variants (vegetation): same programs, model per instance.
+        ShaderProgramSpec instancedShadow = program;
+        instancedShadow.name = "shadow (instanced)";
+        instancedShadow.shaders.front() = ShaderMeta{ShaderStage::Vertex, "shadow_instanced.vert"};
+        instancedShadow.instanced = true;
+        instancedShadowPipeline_ = buildGraphicsPipeline(instancedShadow, *shadowPipelineLayout_, false);
+        ShaderProgramSpec instanced = defaultProgram();
+        instanced.name = "standard (instanced)";
+        instanced.shaders.front() = ShaderMeta{ShaderStage::Vertex, "standard_instanced.vert"};
+        instanced.instanced = true;
+        instancedPipeline_ = buildGraphicsPipeline(instanced, *pipelineLayout_, false);
+        // Far trees: the instanced vertex stage with the lean grass shading
+        // (vertex-normal lighting, one shadow gather, no normal/PBR maps).
+        // grass.frag reads the same varyings and push constants.
+        ShaderProgramSpec foliage = instanced;
+        foliage.name = "foliage (instanced)";
+        for (auto &shader : foliage.shaders)
+            if (shader.stage == ShaderStage::Fragment)
+                shader = ShaderMeta{ShaderStage::Fragment, "grass.frag"};
+        foliagePipeline_ = buildGraphicsPipeline(foliage, *pipelineLayout_, false);
+        // Grass and ground foliage: compact resident clumps (GrassClump on
+        // binding 1) rebuilt, thinned and trampled in grass.vert, shaded by the
+        // lean grass.frag. The mesh only needs position, uv and normal.
+        const std::vector<ShaderVertexAttribute> grassVertex{
+            {.semantic = VertexAttributeSemantic::Position, .location = 0,
+             .format = vk::Format::eR32G32B32Sfloat, .offset = offsetof(types::Vertex, position)},
+            {.semantic = VertexAttributeSemantic::Uv, .location = 1,
+             .format = vk::Format::eR32G32Sfloat, .offset = offsetof(types::Vertex, uv)},
+            {.semantic = VertexAttributeSemantic::Normal, .location = 2,
+             .format = vk::Format::eR32G32B32Sfloat, .offset = offsetof(types::Vertex, normal)},
+        };
+        ShaderProgramSpec grass = instanced;
+        grass.name = "grass (instanced)";
+        grass.shaders = {
+            {ShaderStage::Vertex, "grass.vert"},
+            {ShaderStage::Fragment, "grass.frag"},
+        };
+        grass.vertexAttributes = grassVertex;
+        grass.grassClumps = true;
+        grassPipeline_ = buildGraphicsPipeline(grass, *pipelineLayout_, false);
+        // Its shadow: the same clumps into a cascade, cut out by shadow.frag.
+        ShaderProgramSpec grassShadow = program;
+        grassShadow.name = "grass shadow (instanced)";
+        grassShadow.shaders = {
+            {ShaderStage::Vertex, "grass_shadow.vert"},
+            {ShaderStage::Fragment, "shadow.frag"},
+        };
+        grassShadow.vertexAttributes = grassVertex;
+        grassShadow.instanced = true;
+        grassShadow.grassClumps = true;
+        grassShadowPipeline_ = buildGraphicsPipeline(grassShadow, *shadowPipelineLayout_, false);
     }
 }

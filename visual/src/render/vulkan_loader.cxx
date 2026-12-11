@@ -12,6 +12,7 @@
 #include <dlfcn.h>
 #endif
 
+#include <cstdlib>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -93,6 +94,12 @@ namespace york::render {
             return;
         }
         loaderAttempted = true;
+
+        // A built game ships its own loader and names it explicitly.
+        if (const char *bundled = std::getenv("YORK_VULKAN_LOADER"); bundled && *bundled && loadFromLibrary(bundled)) {
+            loaderResult = VK_SUCCESS;
+            return;
+        }
 
         // Volk already knows where the loader lives on every supported
         // platform, so its lookup is the first thing tried.

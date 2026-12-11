@@ -6,6 +6,7 @@
 #include <iomanip>
 #include <iterator>
 #include <map>
+#include <mutex>
 #include <random>
 #include <sstream>
 #include <stdexcept>
@@ -14,7 +15,12 @@
 #include "assets/gltf_importer.hxx"
 #include "assets/image_decode.hxx"
 #include "assets/obj_importer.hxx"
+#include "engine/animation/animation_document.hxx"
+#include "engine/animation/motion_database.hxx"
+#include "engine/audio/audio_decode.hxx"
+#include "engine/ui/font.hxx"
 #include "simdjson.h"
+#include "util/logger.hxx"
 
 namespace york::engine {
     namespace {
@@ -67,7 +73,11 @@ namespace york::engine {
             for (auto &ch : ext) if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
             if (ext == ".gltf" || ext == ".glb") return "gltf";
             if (ext == ".obj") return "obj";
+            if (ext == ".yorkanim") return "animation";
+            if (ext == ".yorkmotion") return "motion";
             if (ext == ".png" || ext == ".jpg" || ext == ".jpeg" || ext == ".bmp" || ext == ".tga") return "image";
+            if (ext == ".wav" || ext == ".ogg" || ext == ".mp3" || ext == ".flac") return "audio";
+            if (ext == ".ttf" || ext == ".otf") return "font";
             return "unknown";
         }
 
@@ -119,12 +129,50 @@ namespace york::engine {
             const auto source = checkedSource(project, relative);
             const auto sidecar = sidecarFor(source);
             if (fs::is_symlink(sidecar) || !fs::is_regular_file(sidecar))
-                throw std::runtime_error("missing or unsafe asset sidecar for: " + relative.generic_string());
+                LOG_WARN("missing or unsafe asset sidecar for: {}", relative.generic_string());
             return {readId(sidecar), relative, sourceType(source), contentHash(source)};
         }
     }
 
-    AssetDatabase::AssetDatabase(Project project) : project_{std::move(project)} { ProjectManager::validate(project_); }
+    struct AssetDatabase::Index {
+        std::mutex mutex;
+        std::map<std::string, fs::path> byId;  // asset ID -> project-relative source
+    };
+
+    AssetDatabase::AssetDatabase(Project project)
+        : project_{std::move(project)}, index_{std::make_shared<Index>()} { ProjectManager::validate(project_); }
+
+    std::optional<fs::path> AssetDatabase::locate(const std::string_view id) const {
+        const fs::path root = project_.manifest.parent_path();
+        const auto stillThere = [&](const fs::path &relative) {
+            std::error_code ec;
+            return fs::is_regular_file(root / relative, ec);
+        };
+        std::scoped_lock lock(index_->mutex);
+        if (const auto found = index_->byId.find(std::string{id}); found != index_->byId.end() && stillThere(found->second))
+            return found->second;
+        // Unknown or moved: read every sidecar again (names and IDs only; no
+        // file is hashed). Broken sidecars are skipped here; scan() reports them.
+        index_->byId.clear();
+        for (const auto &assetRoot : project_.assetRoots) {
+            std::error_code ec;
+            for (fs::recursive_directory_iterator it{project_.resolve(assetRoot), ec}, end; !ec && it != end; it.increment(ec)) {
+                const auto &entry = *it;
+                if (!entry.is_regular_file(ec) || entry.is_symlink(ec)) continue;
+                const auto filename = entry.path().string();
+                if (!filename.ends_with(suffix)) continue;
+                try {
+                    const fs::path source{filename.substr(0, filename.size() - suffix.size())};
+                    index_->byId.emplace(readId(entry.path()), source.lexically_relative(root));
+                } catch (const std::exception &) {
+                    continue;
+                }
+            }
+        }
+        const auto found = index_->byId.find(std::string{id});
+        if (found == index_->byId.end()) return std::nullopt;
+        return found->second;
+    }
 
     std::vector<AssetRecord> AssetDatabase::scan() const {
         std::map<std::string, fs::path> identities;
@@ -191,11 +239,32 @@ namespace york::engine {
         try {
             if (current.type == "gltf") (void)assets::GltfImporter{}.load(source);
             else if (current.type == "obj") (void)assets::ObjImporter{}.load(source);
-            else if (current.type == "image") {
+            else if (current.type == "animation") {
+                std::ifstream file{source, std::ios::binary};
+                const std::string data{std::istreambuf_iterator<char>{file}, {}};
+                if (!file || file.bad()) throw std::runtime_error("cannot read animation");
+                const auto clip = parseAnimationDocument(data);
+                if (clip.channels.empty()) throw std::runtime_error("animation has no keyframes");
+            } else if (current.type == "image") {
                 std::ifstream file{source, std::ios::binary};
                 std::vector<uint8_t> data{std::istreambuf_iterator<char>{file}, {}};
                 if (!file || file.bad()) throw std::runtime_error("cannot read image");
                 (void)assets::decodeImage(source.filename().string(), {}, data);
+            } else if (current.type == "audio") {
+                std::ifstream file{source, std::ios::binary};
+                const std::string data{std::istreambuf_iterator<char>{file}, {}};
+                if (!file || file.bad()) throw std::runtime_error("cannot read audio");
+                (void)audio::probe(data);
+            } else if (current.type == "motion") {
+                std::ifstream file{source, std::ios::binary};
+                const std::string data{std::istreambuf_iterator<char>{file}, {}};
+                if (!file || file.bad()) throw std::runtime_error("cannot read motion database");
+                (void)MotionDatabase::parse(data);
+            } else if (current.type == "font") {
+                std::ifstream file{source, std::ios::binary};
+                std::string data{std::istreambuf_iterator<char>{file}, {}};
+                if (!file || file.bad()) throw std::runtime_error("cannot read font");
+                (void)ui::FontFace{std::move(data)};
             } else throw std::runtime_error("unsupported asset format");
         } catch (const std::exception &error) {
             throw std::runtime_error("asset import failed for '" + asset.source.generic_string() + "': " + error.what());

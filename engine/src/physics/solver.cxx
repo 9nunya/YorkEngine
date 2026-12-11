@@ -2,6 +2,9 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdint>
+#include <functional>
+#include <utility>
 #include <unordered_map>
 #include <vector>
 
@@ -103,17 +106,59 @@ namespace york::engine::physics::detail {
             body.worldPose.position = nextCenter - body.worldPose.rotation * body.massProperties.center;
         }
 
-        bool collisionSuppressed(const RigidBody *a, const RigidBody *b,
-                                 const std::vector<SolverConstraint *> &constraints) {
-            return std::any_of(constraints.begin(), constraints.end(), [&](const auto *joint) {
-                return !joint->broken && !joint->collideConnected &&
-                       ((joint->a == a && joint->b == b) || (joint->a == b && joint->b == a));
-            });
+        using BodyPair = std::pair<const RigidBody *, const RigidBody *>;
+
+        BodyPair orderedPair(const RigidBody *a, const RigidBody *b) {
+            return std::less<const RigidBody *>{}(a, b) ? BodyPair{a, b} : BodyPair{b, a};
         }
+
+        // Body pairs joined by an intact constraint that does not collide its
+        // bodies, sorted for lookup: a scan of every constraint per candidate
+        // pair made collision filtering quadratic in joints.
+        class SuppressedPairs {
+        public:
+            explicit SuppressedPairs(const std::vector<SolverConstraint *> &constraints) {
+                pairs_.reserve(constraints.size());
+                for (const SolverConstraint *joint : constraints)
+                    if (!joint->broken && !joint->collideConnected) pairs_.push_back(orderedPair(joint->a, joint->b));
+                std::sort(pairs_.begin(), pairs_.end(), std::less<>{});
+            }
+            [[nodiscard]] bool contains(const RigidBody *a, const RigidBody *b) const {
+                return std::binary_search(pairs_.begin(), pairs_.end(), orderedPair(a, b), std::less<>{});
+            }
+        private:
+            std::vector<BodyPair> pairs_;
+        };
+
+        // The previous substep's contacts grouped by body pair (each group in
+        // cache order), so per-pair lookups need not scan the whole cache.
+        class CacheIndex {
+        public:
+            explicit CacheIndex(const ContactCache &cache) : cache_{cache} {
+                order_.resize(cache.size());
+                for (std::size_t index = 0; index < cache.size(); ++index) order_[index] = index;
+                std::stable_sort(order_.begin(), order_.end(), [&cache](std::size_t left, std::size_t right) {
+                    return key(cache[left]) < key(cache[right]);
+                });
+            }
+            // Calls visit(contact) for each cached contact between a and b, in cache order.
+            template <typename Visit>
+            void forPair(const RigidBody *a, const RigidBody *b, Visit &&visit) const {
+                const BodyPair wanted{a, b};
+                auto at = std::lower_bound(order_.begin(), order_.end(), wanted, [this](std::size_t index, const BodyPair &pair) {
+                    return key(cache_[index]) < pair;
+                });
+                for (; at != order_.end() && key(cache_[*at]) == wanted; ++at) visit(cache_[*at]);
+            }
+        private:
+            static BodyPair key(const Contact &contact) { return {contact.a, contact.b}; }
+            const ContactCache &cache_;
+            std::vector<std::size_t> order_;
+        };
 
         void preventStaticTunneling(const std::vector<SolverBody> &bodies,
                                     const std::vector<PFrame> &previousPoses,
-                                    const std::vector<SolverConstraint *> &constraints) {
+                                    const SuppressedPairs &suppressed) {
             for (std::size_t index = 0; index < bodies.size(); ++index) {
                 RigidBody &body = *bodies[index].body;
                 if (body.mode != BodyMode::Dynamic || body.sleeping || !body.continuousCollision)
@@ -131,10 +176,11 @@ namespace york::engine::physics::detail {
                 const Collider *hitCollider = nullptr;
                 for (const SolverBody &otherEntry : bodies) {
                     const RigidBody &other = *otherEntry.body;
-                    if (other.mode != BodyMode::Static || collisionSuppressed(&body, &other, constraints))
+                    if (other.mode != BodyMode::Static || suppressed.contains(&body, &other))
                         continue;
                     for (const Collider &target : other.colliders) {
                         if (sphere.filter.sensor || target.filter.sensor ||
+                            (sphere.filter.group != 0 && sphere.filter.group == target.filter.group) ||
                             !(sphere.filter.category & target.filter.mask) ||
                             !(target.filter.category & sphere.filter.mask))
                             continue;
@@ -161,19 +207,20 @@ namespace york::engine::physics::detail {
         }
 
         std::vector<Contact> findContacts(const std::vector<SolverBody> &bodies, SolverDiagnostics &diagnostics,
-                                          const std::vector<SolverConstraint *> &constraints, Workers &workers,
-                                          bool useSimd, const ContactCache &cache) {
+                                          const SuppressedPairs &suppressed, Workers &workers,
+                                          bool useSimd, const CacheIndex &cache) {
             std::vector<RigidBody *> pointers;
             pointers.reserve(bodies.size());
             for (const SolverBody &body : bodies)
                 pointers.push_back(body.body);
-            const auto candidates = candidatePairs(pointers, useSimd);
+            // Static-static pairs carry no impulse, so the solver never sees them.
+            const auto candidates = candidatePairs(pointers, useSimd, false);
             diagnostics.candidatePairs += candidates.size();
             const auto processPair = [&](std::size_t index, std::vector<Contact> &output) {
                 const auto [first, second] = candidates[index];
                 const RigidBody *a = bodies[first].body;
                 const RigidBody *b = bodies[second].body;
-                if (collisionSuppressed(a, b, constraints)) return;
+                if (suppressed.contains(a, b)) return;
                 const auto inactive = [](const RigidBody &body) {
                     return body.mode == BodyMode::Static ||
                            (body.mode == BodyMode::Dynamic && body.sleeping) ||
@@ -183,12 +230,10 @@ namespace york::engine::physics::detail {
                 bool reused = false;
                 if (inactive(*a) && inactive(*b)) {
                     // Neither pose changed, so the old manifold remains valid.
-                    for (const Contact &contact : cache) {
-                        if (contact.a == a && contact.b == b) {
-                            output.push_back(contact);
-                            reused = true;
-                        }
-                    }
+                    cache.forPair(a, b, [&](const Contact &contact) {
+                        output.push_back(contact);
+                        reused = true;
+                    });
                 }
                 // A new or teleported static body may overlap a sleeping one.
                 if (!reused)
@@ -340,37 +385,88 @@ namespace york::engine::physics::detail {
             applyContactImpulse(a, b, prepared, contact.frictionImpulse - previousFriction);
         }
 
-        std::vector<std::vector<std::size_t>> contactIslands(const std::vector<Contact> &contactsFound) {
-            std::unordered_map<RigidBody *, std::size_t> bodyIndices;
-            for (const Contact &contact : contactsFound) {
-                if (contact.a->mode == BodyMode::Dynamic)
-                    bodyIndices.try_emplace(contact.a, bodyIndices.size());
-                if (contact.b->mode == BodyMode::Dynamic)
-                    bodyIndices.try_emplace(contact.b, bodyIndices.size());
+        // Dense union-find over the solver's body list (RigidBody::solverIndex).
+        class BodySets {
+        public:
+            explicit BodySets(std::size_t count) : parent_(count) {
+                for (std::size_t index = 0; index < count; ++index) parent_[index] = static_cast<std::uint32_t>(index);
             }
-            std::vector<std::size_t> parent(bodyIndices.size());
-            for (std::size_t i = 0; i < parent.size(); ++i) parent[i] = i;
-            const auto root = [&](std::size_t index) {
-                while (parent[index] != index) index = parent[index];
-                return index;
-            };
-            for (const Contact &contact : contactsFound) {
-                if (contact.a->mode == BodyMode::Dynamic && contact.b->mode == BodyMode::Dynamic) {
-                    const auto first = root(bodyIndices.at(contact.a));
-                    const auto second = root(bodyIndices.at(contact.b));
-                    if (first != second) parent[second] = first;
-                }
+            std::uint32_t root(std::uint32_t at) {
+                while (parent_[at] != at) at = parent_[at] = parent_[parent_[at]];
+                return at;
             }
+            void join(const RigidBody *a, const RigidBody *b) {
+                const auto first = root(a->solverIndex), second = root(b->solverIndex);
+                if (first != second) parent_[second] = first;
+            }
+        private:
+            std::vector<std::uint32_t> parent_;
+        };
+
+        std::vector<std::vector<std::size_t>> contactIslands(std::size_t bodyCount, const std::vector<Contact> &contactsFound) {
+            BodySets sets{bodyCount};
+            for (const Contact &contact : contactsFound)
+                if (contact.a->mode == BodyMode::Dynamic && contact.b->mode == BodyMode::Dynamic) sets.join(contact.a, contact.b);
             std::vector<std::vector<std::size_t>> islands;
-            std::unordered_map<std::size_t, std::size_t> islandForRoot;
+            constexpr std::uint32_t none = ~std::uint32_t{0};
+            std::vector<std::uint32_t> islandForRoot(bodyCount, none);
             for (std::size_t index = 0; index < contactsFound.size(); ++index) {
                 const Contact &contact = contactsFound[index];
-                RigidBody *dynamicBody = contact.a->mode == BodyMode::Dynamic ? contact.a : contact.b;
-                const auto rootIndex = root(bodyIndices.at(dynamicBody));
-                const auto [found, inserted] = islandForRoot.try_emplace(rootIndex, islands.size());
-                if (inserted) islands.emplace_back();
-                islands[found->second].push_back(index);
+                const RigidBody *dynamicBody = contact.a->mode == BodyMode::Dynamic ? contact.a : contact.b;
+                std::uint32_t &slot = islandForRoot[sets.root(dynamicBody->solverIndex)];
+                if (slot == none) {
+                    slot = static_cast<std::uint32_t>(islands.size());
+                    islands.emplace_back();
+                }
+                islands[slot].push_back(index);
             }
+            std::stable_sort(islands.begin(), islands.end(), [](const auto &left, const auto &right) {
+                return left.size() > right.size();
+            });
+            return islands;
+        }
+
+        // Islands for the velocity solve with joints: dynamic bodies joined by a
+        // contact or a constraint share one. Each island keeps the serial order
+        // of its contacts and constraints, and islands share no dynamic body, so
+        // solving them on separate workers gives exactly the serial result.
+        // Empty when that cannot be guaranteed (a constraint touching a static or
+        // kinematic body, which more than one island could reach).
+        struct SolverIsland {
+            std::vector<std::size_t> contacts;
+            std::vector<SolverConstraint *> constraints;
+        };
+
+        std::vector<SolverIsland> solverIslands(std::size_t bodyCount, const std::vector<Contact> &contactsFound,
+                                                const std::vector<SolverConstraint *> &constraints) {
+            for (const SolverConstraint *constraint : constraints)
+                if (constraint->a->mode != BodyMode::Dynamic || constraint->b->mode != BodyMode::Dynamic) return {};
+            BodySets sets{bodyCount};
+            for (const SolverConstraint *constraint : constraints) sets.join(constraint->a, constraint->b);
+            for (const Contact &contact : contactsFound)
+                if (contact.a->mode == BodyMode::Dynamic && contact.b->mode == BodyMode::Dynamic) sets.join(contact.a, contact.b);
+            std::vector<SolverIsland> islands;
+            constexpr std::uint32_t none = ~std::uint32_t{0};
+            std::vector<std::uint32_t> islandForRoot(bodyCount, none);
+            const auto islandOf = [&](const RigidBody *body) -> SolverIsland & {
+                std::uint32_t &slot = islandForRoot[sets.root(body->solverIndex)];
+                if (slot == none) {
+                    slot = static_cast<std::uint32_t>(islands.size());
+                    islands.emplace_back();
+                }
+                return islands[slot];
+            };
+            for (std::size_t at = 0; at < contactsFound.size(); ++at) {
+                const Contact &contact = contactsFound[at];
+                islandOf(contact.a->mode == BodyMode::Dynamic ? contact.a : contact.b).contacts.push_back(at);
+            }
+            for (SolverConstraint *constraint : constraints) islandOf(constraint->a).constraints.push_back(constraint);
+            // Largest first, so the biggest island starts at once and the small
+            // ones fill in around it. Each island is solved whole by one thread,
+            // so the order changes nothing in the result.
+            std::stable_sort(islands.begin(), islands.end(), [](const SolverIsland &left, const SolverIsland &right) {
+                return left.contacts.size() + 4 * left.constraints.size() > right.contacts.size() + 4 * right.constraints.size();
+            });
             return islands;
         }
 
@@ -478,16 +574,20 @@ namespace york::engine::physics::detail {
         const bool hasCcd = std::any_of(bodies.begin(), bodies.end(), [](const SolverBody &entry) {
             return entry.body->mode == BodyMode::Dynamic && !entry.body->sleeping && entry.body->continuousCollision;
         });
+        for (std::size_t index = 0; index < bodies.size(); ++index)
+            bodies[index].body->solverIndex = static_cast<std::uint32_t>(index);
         std::vector<PFrame> previousPoses;
         if (hasCcd) previousPoses.reserve(bodies.size());
         for (const SolverBody &entry : bodies) {
             if (hasCcd) previousPoses.push_back(entry.body->worldPose);
             integrateBody(*entry.body, gravity, deltaTime);
         }
-        if (hasCcd) preventStaticTunneling(bodies, previousPoses, constraints);
+        const SuppressedPairs suppressed{constraints};
+        if (hasCcd) preventStaticTunneling(bodies, previousPoses, suppressed);
 
         const auto collisionStart = std::chrono::steady_clock::now();
-        std::vector<Contact> contactsFound = findContacts(bodies, diagnostics, constraints, workers, useSimd, cache);
+        const CacheIndex cacheIndex{cache};
+        std::vector<Contact> contactsFound = findContacts(bodies, diagnostics, suppressed, workers, useSimd, cacheIndex);
         const auto solveStart = std::chrono::steady_clock::now();
         diagnostics.collisionMilliseconds += std::chrono::duration<double, std::milli>(solveStart - collisionStart).count();
         diagnostics.contactPoints += contactsFound.size();
@@ -508,11 +608,12 @@ namespace york::engine::physics::detail {
                     continue;
                 // Only sleeping contacts need this lookup. Scanning the cache for
                 // every active contact made waking a stack quadratic per substep.
-                const bool newPair = !active(*contact.a) && !active(*contact.b) &&
-                    std::none_of(cache.begin(), cache.end(), [&](const Contact &old) {
-                        return old.a == contact.a && old.b == contact.b &&
-                               old.colliderA == contact.colliderA && old.colliderB == contact.colliderB;
+                bool newPair = !active(*contact.a) && !active(*contact.b);
+                if (newPair) {
+                    cacheIndex.forPair(contact.a, contact.b, [&](const Contact &old) {
+                        if (old.colliderA == contact.colliderA && old.colliderB == contact.colliderB) newPair = false;
                     });
+                }
                 if (contact.a->sleeping && (active(*contact.b) || newPair)) {
                     contact.a->sleeping = false;
                     contact.a->sleepTime = 0.0f;
@@ -545,10 +646,13 @@ namespace york::engine::physics::detail {
             constraint->motorImpulse = 0.0f;
             constraint->forceApplied = false;
         }
+        const auto prepareAll = [deltaTime](SolverConstraint *const *begin, SolverConstraint *const *end) {
+            for (; begin != end; ++begin) prepareConstraint(**begin, deltaTime);
+        };
         // Separate islands have no shared dynamic bodies. Static/kinematic
         // bodies are read-only in the velocity solver and can be shared safely.
         if (workers.count() > 1 && constraints.empty() && contactsFound.size() >= 32) {
-            const auto islands = contactIslands(contactsFound);
+            const auto islands = contactIslands(bodies.size(), contactsFound);
             if (islands.size() > 1) {
                 workers.parallelFor(islands.size(), [&](std::size_t begin, std::size_t end) {
                     for (std::size_t island = begin; island < end; ++island)
@@ -562,11 +666,30 @@ namespace york::engine::physics::detail {
                         solveContactVelocity(contactsFound[index], prepared[index], targets[index]);
             }
         } else {
-            for (unsigned iteration = 0; iteration < iterations; ++iteration) {
-                for (std::size_t index = 0; index < contactsFound.size(); ++index)
-                    solveContactVelocity(contactsFound[index], prepared[index], targets[index]);
-                for (SolverConstraint *constraint : constraints)
-                    solveConstraint(*constraint, deltaTime);
+            // Ragdolls: each figure (with whatever it is touching) is an island.
+            const auto islands = workers.count() > 1 && !constraints.empty()
+                ? solverIslands(bodies.size(), contactsFound, constraints) : std::vector<SolverIsland>{};
+            if (islands.size() > 1) {
+                workers.parallelFor(islands.size(), [&](std::size_t begin, std::size_t end) {
+                    for (std::size_t island = begin; island < end; ++island) {
+                        const SolverIsland &group = islands[island];
+                        prepareAll(group.constraints.data(), group.constraints.data() + group.constraints.size());
+                        for (unsigned iteration = 0; iteration < iterations; ++iteration) {
+                            for (const std::size_t index : group.contacts)
+                                solveContactVelocity(contactsFound[index], prepared[index], targets[index]);
+                            for (SolverConstraint *constraint : group.constraints)
+                                solveConstraint(*constraint, deltaTime);
+                        }
+                    }
+                });
+            } else {
+                prepareAll(constraints.data(), constraints.data() + constraints.size());
+                for (unsigned iteration = 0; iteration < iterations; ++iteration) {
+                    for (std::size_t index = 0; index < contactsFound.size(); ++index)
+                        solveContactVelocity(contactsFound[index], prepared[index], targets[index]);
+                    for (SolverConstraint *constraint : constraints)
+                        solveConstraint(*constraint, deltaTime);
+                }
             }
         }
         correctPositions(contactsFound);

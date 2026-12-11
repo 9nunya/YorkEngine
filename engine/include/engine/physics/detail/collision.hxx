@@ -34,7 +34,7 @@ namespace york::engine::physics::detail {
     [[nodiscard]] bool overlaps(const Aabb &a, const Aabb &b);
     // Candidate pairs index the input body array and are returned in stable order.
     [[nodiscard]] std::vector<std::pair<std::size_t, std::size_t>>
-    candidatePairs(const std::vector<RigidBody *> &bodies, bool useSimd = false);
+    candidatePairs(const std::vector<RigidBody *> &bodies, bool useSimd = false, bool includeStaticPairs = true);
     [[nodiscard]] bool simdBroadphaseAvailable() noexcept;
 
     struct ShapeContact {

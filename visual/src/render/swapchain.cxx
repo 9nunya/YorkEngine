@@ -2,6 +2,7 @@
 #include "util/logger.hxx"
 
 #include <algorithm>
+#include <cstdlib>
 #include <stdexcept>
 #include <vector>
 
@@ -92,9 +93,21 @@ namespace york::render {
 
     vk::PresentModeKHR Swapchain::choosePresentMode(
         std::vector<vk::PresentModeKHR> const &availablePresentModes) {
-        return std::ranges::find(availablePresentModes, vk::PresentModeKHR::eMailbox) != availablePresentModes.end()
-                   ? vk::PresentModeKHR::eMailbox
-                   : vk::PresentModeKHR::eFifo;
+        const auto offered = [&](const vk::PresentModeKHR mode) {
+            return std::ranges::find(availablePresentModes, mode) != availablePresentModes.end();
+        };
+        // YORK_UNCAPPED=1 is for measuring frame cost: IMMEDIATE never waits
+        // for the display, so the frame rate reports what the frame costs
+        // rather than the panel's refresh (it may tear). Otherwise MAILBOX
+        // (no tearing, still renders past the refresh) and FIFO as the
+        // always-available fallback, which caps at the refresh rate.
+        vk::PresentModeKHR chosen = vk::PresentModeKHR::eFifo;
+        if (std::getenv("YORK_UNCAPPED") != nullptr && offered(vk::PresentModeKHR::eImmediate))
+            chosen = vk::PresentModeKHR::eImmediate;
+        else if (offered(vk::PresentModeKHR::eMailbox))
+            chosen = vk::PresentModeKHR::eMailbox;
+        LOG_INFO("present mode: {}", vk::to_string(chosen));
+        return chosen;
     }
 
     void Swapchain::createSwapchain() {
@@ -102,6 +115,9 @@ namespace york::render {
         const auto surfaceFormat = chooseSurfaceFormat(
             device_.getPhysicalDevice().getSurfaceFormatsKHR(device_.getSurface()), colorFormat_);
         const auto presentModes = device_.getPhysicalDevice().getSurfacePresentModesKHR(device_.getSurface());
+        // Copyable when the surface allows it, so the screen effects can
+        // blur the finished scene; they go without the blur otherwise.
+        transferSource_ = static_cast<bool>(surfaceCapabilities.supportedUsageFlags & vk::ImageUsageFlagBits::eTransferSrc);
         vk::SwapchainCreateInfoKHR createInfo{
             .surface = device_.getSurface(),
             .minImageCount = minImageCount_,
@@ -109,7 +125,9 @@ namespace york::render {
             .imageColorSpace = surfaceFormat.colorSpace,
             .imageExtent = extent_,
             .imageArrayLayers = 1,
-            .imageUsage = vk::ImageUsageFlagBits::eColorAttachment,
+            .imageUsage = transferSource_
+                ? vk::ImageUsageFlagBits::eColorAttachment | vk::ImageUsageFlagBits::eTransferSrc
+                : vk::ImageUsageFlagBits::eColorAttachment,
             .imageSharingMode = vk::SharingMode::eExclusive,
             .preTransform = surfaceCapabilities.currentTransform,
             .compositeAlpha = vk::CompositeAlphaFlagBitsKHR::eOpaque,

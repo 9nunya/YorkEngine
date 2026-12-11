@@ -16,6 +16,7 @@ namespace york::render {
         Uv,
         Uv1,
         Tangent,
+        Color,
     };
 
     struct ShaderVertexAttribute {
@@ -42,6 +43,13 @@ namespace york::render {
         float depthBiasConstantFactor{2.0f};
         float depthBiasSlopeFactor{2.0f};
         vk::CullModeFlags cullMode{vk::CullModeFlagBits::eNone};
+        // Adds binding 1: one mat4 model matrix per instance, at locations
+        // 5-8 (InstanceBatch draws).
+        bool instanced{false};
+        // With `instanced`: binding 1 holds render::GrassClump (32 bytes) at
+        // locations 5 (vec4 root + yaw), 6 (vec3 spread, height, rank) and 7
+        // (uint tint) instead of a matrix.
+        bool grassClumps{false};
     };
 }
 

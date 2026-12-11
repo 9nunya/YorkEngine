@@ -1,11 +1,19 @@
 #include <algorithm>
 #include <chrono>
+#include <cmath>
+#include <cstdint>
 #include <iomanip>
 #include <iostream>
 #include <memory>
+#include <string>
 #include <string_view>
+#include <vector>
 
 #include "engine/core/world/world.hxx"
+#include "engine/physics/instances/attachment.hxx"
+#include "engine/physics/instances/constraints/ball_socket_constraint.hxx"
+#include "engine/physics/instances/constraints/motor_constraint.hxx"
+#include "engine/physics/instances/constraints/spring_constraint.hxx"
 #include "engine/physics/simulation.hxx"
 #include "engine/render/part_instance.hxx"
 #include "engine/render/visual_scene.hxx"
@@ -89,6 +97,145 @@ namespace {
         measure("player-impact", ticksPerSecond, true);
     }
 
+    // Active-ragdoll stress: generic 16-link figures (ball sockets with limits,
+    // a driven motor per joint, no-collide markers between near limbs) packed
+    // close enough to tangle, with every motor target rewritten every tick the
+    // way an animation layer would. Engine defaults: 300 Hz, 8 substeps, 16
+    // iterations. Prints the cost per tick and a hash of every link's pose
+    // (equal hashes: bit-identical simulation).
+    void runFigures(int count, unsigned workers, int ticks) {
+        World world;
+        VisualScene visual{world};
+        physics::Simulation simulation{world, {.workerCount = workers}};
+        auto floor = std::make_unique<Part>(Part::Shape::Box, glm::vec3{60.0f, 1.0f, 60.0f});
+        floor->setPosition({0.0f, -0.5f, 0.0f});
+        world.addChild(std::move(floor));
+
+        struct Link { const char *name; Part::Shape shape; glm::vec3 size; glm::vec3 position; float mass; int parent; glm::vec3 joint; };
+        // Parent indices refer to earlier links; joint is the world-space pivot at the origin figure.
+        const Link links[] = {
+            {"pelvis", Part::Shape::Box, {0.34f, 0.2f, 0.22f}, {0, 1.0f, 0}, 11, -1, {}},
+            {"spine", Part::Shape::Box, {0.3f, 0.2f, 0.2f}, {0, 1.22f, 0}, 9, 0, {0, 1.11f, 0}},
+            {"chest", Part::Shape::Box, {0.38f, 0.26f, 0.22f}, {0, 1.47f, 0}, 14, 1, {0, 1.33f, 0}},
+            {"head", Part::Shape::Ball, {0.24f, 0.24f, 0.24f}, {0, 1.76f, 0}, 5, 2, {0, 1.62f, 0}},
+            {"upperArm.L", Part::Shape::Capsule, {0.1f, 0.18f, 0.1f}, {0.27f, 1.43f, 0}, 2.2f, 2, {0.27f, 1.57f, 0}},
+            {"lowerArm.L", Part::Shape::Capsule, {0.09f, 0.18f, 0.09f}, {0.27f, 1.15f, 0}, 1.4f, 4, {0.27f, 1.29f, 0}},
+            {"hand.L", Part::Shape::Box, {0.08f, 0.14f, 0.05f}, {0.27f, 0.94f, 0}, 0.5f, 5, {0.27f, 1.01f, 0}},
+            {"upperArm.R", Part::Shape::Capsule, {0.1f, 0.18f, 0.1f}, {-0.27f, 1.43f, 0}, 2.2f, 2, {-0.27f, 1.57f, 0}},
+            {"lowerArm.R", Part::Shape::Capsule, {0.09f, 0.18f, 0.09f}, {-0.27f, 1.15f, 0}, 1.4f, 7, {-0.27f, 1.29f, 0}},
+            {"hand.R", Part::Shape::Box, {0.08f, 0.14f, 0.05f}, {-0.27f, 0.94f, 0}, 0.5f, 8, {-0.27f, 1.01f, 0}},
+            {"thigh.L", Part::Shape::Capsule, {0.14f, 0.28f, 0.14f}, {0.1f, 0.7f, 0}, 8, 0, {0.1f, 0.9f, 0}},
+            {"shin.L", Part::Shape::Capsule, {0.11f, 0.28f, 0.11f}, {0.1f, 0.3f, 0}, 4, 10, {0.1f, 0.5f, 0}},
+            {"foot.L", Part::Shape::Box, {0.1f, 0.06f, 0.24f}, {0.1f, 0.04f, 0.05f}, 1, 11, {0.1f, 0.08f, 0}},
+            {"thigh.R", Part::Shape::Capsule, {0.14f, 0.28f, 0.14f}, {-0.1f, 0.7f, 0}, 8, 0, {-0.1f, 0.9f, 0}},
+            {"shin.R", Part::Shape::Capsule, {0.11f, 0.28f, 0.11f}, {-0.1f, 0.3f, 0}, 4, 13, {-0.1f, 0.5f, 0}},
+            {"foot.R", Part::Shape::Box, {0.1f, 0.06f, 0.24f}, {-0.1f, 0.04f, 0.05f}, 1, 14, {-0.1f, 0.08f, 0}},
+        };
+        constexpr int linkCount = static_cast<int>(sizeof links / sizeof links[0]);
+        // Limb pairs close enough to touch that must not collide.
+        const std::pair<int, int> markers[] = {
+            {0, 2}, {1, 3}, {10, 13}, {11, 14}, {4, 1}, {7, 1}, {10, 1}, {13, 1}, {5, 0}, {8, 0}};
+
+        std::vector<Part *> parts;
+        std::vector<MotorConstraint *> motors;
+        std::vector<float> phases;
+        const int columns = std::max(1, static_cast<int>(std::ceil(std::sqrt(static_cast<float>(count)))));
+        for (int figure = 0; figure < count; ++figure) {
+            const glm::vec3 origin{(figure % columns - columns * 0.5f) * 0.75f, 0.02f,
+                                   (figure / columns - columns * 0.5f) * 0.75f};
+            const glm::quat facing = glm::angleAxis(0.7f * static_cast<float>(figure), glm::vec3{0, 1, 0});
+            std::vector<Part *> own;
+            for (int index = 0; index < linkCount; ++index) {
+                const Link &link = links[index];
+                auto part = std::make_unique<Part>(link.shape, link.size, link.name);
+                part->setBodyMode(physics::BodyMode::Dynamic);
+                part->setMass(link.mass);
+                part->setPosition(origin + facing * link.position);
+                part->setRotation(facing);
+                own.push_back(part.get());
+                parts.push_back(part.get());
+                world.addChild(std::move(part));
+            }
+            const auto attach = [](Part *part, glm::vec3 worldPoint) {
+                auto attachment = std::make_unique<Attachment>();
+                attachment->setPosition(glm::conjugate(part->worldPFrame().rotation) *
+                                        (worldPoint - part->worldPosition()));
+                auto *raw = attachment.get();
+                part->addChild(std::move(attachment));
+                return raw;
+            };
+            for (int index = 1; index < linkCount; ++index) {
+                const Link &link = links[index];
+                const glm::vec3 pivot = origin + facing * link.joint;
+                Attachment *a = attach(own[link.parent], pivot);
+                Attachment *b = attach(own[index], pivot);
+                auto socket = std::make_unique<BallSocketConstraint>();
+                socket->setAttachments(a, b);
+                socket->setLimits(true, 1.2f, -0.6f, 0.6f);
+                world.addChild(std::move(socket));
+                auto motor = std::make_unique<MotorConstraint>();
+                motor->setAttachments(a, b);
+                motor->setResponse(600.0f, 30.0f);
+                motor->setLimits(3000.0f, 400.0f);
+                motors.push_back(motor.get());
+                phases.push_back(0.37f * static_cast<float>(figure) + 0.9f * static_cast<float>(index));
+                world.addChild(std::move(motor));
+            }
+            for (const auto &[first, second] : markers) {
+                const glm::vec3 middle = 0.5f * (own[first]->worldPosition() + own[second]->worldPosition());
+                auto spring = std::make_unique<SpringConstraint>();
+                spring->setAttachments(attach(own[first], middle), attach(own[second], middle));
+                spring->setSpring(0.0f, 0.0f, 0.0f, 0.0f);
+                world.addChild(std::move(spring));
+            }
+        }
+
+        std::vector<double> times;
+        times.reserve(static_cast<std::size_t>(ticks));
+        double physicsTotal = 0.0, collision = 0.0, solver = 0.0, scripted = 0.0;
+        std::size_t contacts = 0;
+        const float step = simulation.settings().fixedTimeStep;
+        for (int tick = 0; tick < ticks; ++tick) {
+            const auto start = std::chrono::steady_clock::now();
+            // The animation layer: every motor gets a new target every tick.
+            const float time = static_cast<float>(tick) * step;
+            for (std::size_t index = 0; index < motors.size(); ++index) {
+                const float angle = 0.5f * std::sin(2.3f * time + phases[index]);
+                motors[index]->setTarget(PFrame{.rotation = glm::angleAxis(angle, glm::normalize(glm::vec3{1, 0.3f, 0.2f}))});
+            }
+            const auto stepped = std::chrono::steady_clock::now();
+            simulation.step();
+            const auto end = std::chrono::steady_clock::now();
+            times.push_back(std::chrono::duration<double, std::milli>(end - start).count());
+            scripted += std::chrono::duration<double, std::milli>(stepped - start).count();
+            physicsTotal += simulation.diagnostics().simulationMilliseconds;
+            collision += simulation.diagnostics().collisionMilliseconds;
+            solver += simulation.diagnostics().solverMilliseconds;
+            contacts += simulation.diagnostics().contactPoints;
+        }
+        std::uint64_t hash = 1469598103934665603ull;
+        for (Part *part : parts) {
+            const PFrame pose = part->worldPFrame();
+            const float values[7]{pose.position.x, pose.position.y, pose.position.z,
+                                  pose.rotation.w, pose.rotation.x, pose.rotation.y, pose.rotation.z};
+            const auto *bytes = reinterpret_cast<const unsigned char *>(values);
+            for (std::size_t index = 0; index < sizeof values; ++index) hash = (hash ^ bytes[index]) * 1099511628211ull;
+        }
+        double sum = 0.0;
+        for (double time : times) sum += time;
+        std::sort(times.begin(), times.end());
+        const double perTick = 1.0 / ticks;
+        std::cout << "figures=" << count << " bodies=" << simulation.bodyCount()
+                  << " constraints=" << simulation.diagnostics().activeConstraints << " workers=" << workers
+                  << " mean=" << sum * perTick << " p95=" << times[static_cast<std::size_t>(ticks * 0.95) - 1]
+                  << " max=" << times.back() << " ms/tick (targets=" << scripted * perTick
+                  << " sim=" << physicsTotal * perTick << " collision=" << collision * perTick
+                  << " solver=" << solver * perTick << ") contacts/substep="
+                  << contacts * perTick / simulation.settings().substeps
+                  << " realtime=" << (1000.0 * step) / (sum * perTick) << "x"
+                  << " hash=" << std::hex << hash << std::dec << '\n';
+    }
+
     Measurement run(bool stacked, unsigned workers, bool simd, bool at300Hz, bool settled) {
         World world;
         VisualScene visual{world};
@@ -153,6 +300,14 @@ namespace {
 
 int main(int argc, char **argv) {
     std::cout << std::fixed << std::setprecision(3);
+    if (argc > 1 && std::string_view{argv[1]} == "figures") {
+        // PhysicsBenchmark figures [count=4] [workers=1] [ticks=900]
+        const int count = argc > 2 ? std::stoi(argv[2]) : 4;
+        const unsigned workers = argc > 3 ? static_cast<unsigned>(std::stoul(argv[3])) : 1u;
+        const int ticks = argc > 4 ? std::stoi(argv[4]) : 900;
+        runFigures(count, workers, ticks);
+        return 0;
+    }
     if (argc > 1 && std::string_view{argv[1]} == "impact") {
         for (bool at300Hz : {false, true}) {
             runShowcaseImpact(1, at300Hz);

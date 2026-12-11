@@ -97,7 +97,7 @@ namespace york::engine {
             const std::string key{field.key};
             if (!keys.insert(key).second) invalid(manifest, "duplicate field: " + key);
             if (key != "schemaVersion" && key != "name" && key != "engineVersion" &&
-                key != "entryScript" && key != "startupScene" && key != "assetRoots" && key != "build")
+                key != "entryScript" && key != "startupScene" && key != "assetRoots" && key != "build" && key != "net")
                 invalid(manifest, "unknown field: " + key);
         }
         std::uint64_t version{};
@@ -128,6 +128,17 @@ namespace york::engine {
             const std::string key{field.key};
             if (!buildKeys.insert(key).second) invalid(manifest, "duplicate build field: " + key);
             if (key != "target" && key != "configuration") invalid(manifest, "unknown build field: " + key);
+        }
+        simdjson::dom::object net;
+        if (const auto netField = object["net"]; netField.error() != simdjson::NO_SUCH_FIELD) {
+            if (netField.get(net)) invalid(manifest, "expected object for 'net'");
+            for (auto field : net) {
+                const std::string key{field.key};
+                if (key != "strict") invalid(manifest, "unknown net field: " + key);
+                bool strict = true;
+                if (field.value.get(strict)) invalid(manifest, "net.strict must be true or false");
+                result.strictNet = strict;
+            }
         }
         result.build.target = requiredString(build, "target", manifest);
         result.build.configuration = requiredString(build, "configuration", manifest);
@@ -178,7 +189,9 @@ namespace york::engine {
             content += jsonString(project.assetRoots[i].generic_string());
         }
         content += "],\n  \"build\": {\"target\": " + jsonString(project.build.target) +
-            ", \"configuration\": " + jsonString(project.build.configuration) + "}\n}\n";
+            ", \"configuration\": " + jsonString(project.build.configuration) + "}";
+        if (!project.strictNet) content += ",\n  \"net\": {\"strict\": false}";
+        content += "\n}\n";
 
         // Stage next to the manifest and rename only after a successful write;
         // a failed save must not truncate the original project file.

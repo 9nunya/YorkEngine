@@ -1,6 +1,11 @@
 #ifndef YORK_VISUAL_ENGINE_HXX
 #define YORK_VISUAL_ENGINE_HXX
 
+#include <functional>
+#include <span>
+#include <optional>
+#include <vector>
+
 #include "platform/window.hxx"
 #include "render/render_frame.hxx"
 #include "render/render_pipeline.hxx"
@@ -10,6 +15,20 @@
 #include "types/scene_data.hxx"
 
 namespace york::render {
+    // Borrowed Vulkan handles for a UI renderer that records into the window
+    // pass (Dear ImGui's Vulkan backend). Valid until the VisualEngine dies.
+    struct GpuHandles {
+        uint32_t apiVersion{};
+        vk::Instance instance;
+        vk::PhysicalDevice physicalDevice;
+        vk::Device device;
+        uint32_t graphicsQueueFamily{};
+        vk::Queue graphicsQueue;
+        uint32_t swapchainImageCount{};
+        vk::Format windowColorFormat{};
+        PFN_vkGetInstanceProcAddr getInstanceProcAddr{};
+    };
+
     // Owns the GPU rendering runtime and uploaded visual assets. The host owns
     // the window and supplies a borrowed frame snapshot each call.
     class VisualEngine {
@@ -22,8 +41,18 @@ namespace york::render {
 
         void setForwardShaderProgram(const ShaderProgramSpec &spec);
         void setShaderDirectory(std::filesystem::path directory);
+        // Packed game: compiled SPIR-V by shader name (see RenderPipeline).
+        void setShaderProvider(std::function<std::optional<std::vector<uint32_t>>(std::string_view)> provider);
         void initialize();
         [[nodiscard]] SceneAssetHandles loadSceneData(const types::VisualAssetBundle &data);
+        // Frees meshes once no frame in flight can still draw them (a few
+        // renderFrame calls later). Their ids must not be drawn again.
+        void releaseMeshes(std::span<const MeshId> meshes);
+        // Frees everything one loadSceneData call made, the same way.
+        void releaseSceneData(SceneAssetHandles handles);
+        // See VisualAssets::swapMaterialResources. Call with the same lock
+        // that serialises loadSceneData against renderFrame.
+        void swapMaterialResources(MaterialId a, MaterialId b) { assets_.swapMaterialResources(a, b); }
         void renderFrame(const RenderFrame &frame);
 
         // Render-to-texture for hosts that composite the scene themselves (the
@@ -31,11 +60,20 @@ namespace york::render {
         // window. See Renderer::setViewportExtent.
         void setViewportExtent(std::optional<vk::Extent2D> extent);
         [[nodiscard]] std::optional<vk::Extent2D> getViewportExtent() const;
+        // Internal render resolution for the window path (see
+        // Renderer::setRenderScale). 1.0 = native; lower trades sharpness for a
+        // large fill-bound GPU saving. YORK_RENDER_SCALE overrides it.
+        void setRenderScale(float scale);
+        // Shadow atlas edge, before initialize() (0 = default 4096).
+        void setShadowMapSize(uint32_t size);
         // Records the host's UI into the window pass in offscreen mode.
         void setOverlay(OverlayRecorder recorder);
         [[nodiscard]] CapturedImage captureViewport();
         // Colour format of the window pass; overlay pipelines are built for it.
         [[nodiscard]] vk::Format getWindowColorFormat() const;
+        [[nodiscard]] GpuHandles gpuHandles() const;
+        // For hosts tearing down GPU objects they created against gpuHandles().
+        void waitIdle() const;
 
     private:
         platform::Window &window_;
@@ -45,6 +83,10 @@ namespace york::render {
         Swapchain swapchain_;
         VisualAssets assets_;
         Renderer renderer_;
+        // Meshes to free, with the frame count at which that is safe.
+        std::vector<std::pair<MeshId, uint64_t>> retiredMeshes_;
+        std::vector<std::pair<SceneAssetHandles, uint64_t>> retiredBundles_;
+        uint64_t frameCount_{};
         bool initializationAttempted_{false};
         bool initialized_{false};
     };

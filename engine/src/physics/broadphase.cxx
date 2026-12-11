@@ -1,12 +1,16 @@
 #include "engine/physics/detail/collision.hxx"
 
 #include <algorithm>
+#include <cmath>
 #include <limits>
 #include <type_traits>
 
-#if defined(YORK_PHYSICS_SIMD) && (defined(__ARM_NEON) || defined(__ARM_NEON__))
+#if defined(YORK_PHYSICS_SIMD) && (defined(__ARM_NEON) || defined(__ARM_NEON__) || defined(_M_ARM64))
 #include <arm_neon.h>
 #define YORK_PHYSICS_NEON 1
+#elif defined(YORK_PHYSICS_SIMD) && (defined(__SSE2__) || defined(_M_X64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2))
+#include <emmintrin.h>
+#define YORK_PHYSICS_SSE2 1
 #endif
 
 namespace york::engine::physics::detail {
@@ -44,7 +48,7 @@ namespace york::engine::physics::detail {
     }
 
     bool simdBroadphaseAvailable() noexcept {
-#if defined(YORK_PHYSICS_NEON)
+#if defined(YORK_PHYSICS_NEON) || defined(YORK_PHYSICS_SSE2)
         return true;
 #else
         return false;
@@ -52,8 +56,12 @@ namespace york::engine::physics::detail {
     }
 
     std::vector<std::pair<std::size_t, std::size_t>> candidatePairs(const std::vector<RigidBody *> &bodies,
-                                                                    bool useSimd) {
-        struct Proxy { Aabb bounds; std::size_t index; };
+                                                                    bool useSimd, bool includeStaticPairs) {
+        // `fixed`: a Static body. Two of those never need a contact, and a
+        // world full of static props (rocks, tree limbs that overlap their own
+        // tree) would otherwise emit a huge pair list every tick only to drop
+        // it again, so static-static pairs are never emitted at all.
+        struct Proxy { Aabb bounds; std::size_t index; bool fixed; };
         std::vector<Proxy> proxies;
         proxies.reserve(bodies.size());
         for (std::size_t index = 0; index < bodies.size(); ++index) {
@@ -66,7 +74,58 @@ namespace york::engine::physics::detail {
                 combined.minimum = glm::min(combined.minimum, next.minimum);
                 combined.maximum = glm::max(combined.maximum, next.maximum);
             }
-            proxies.push_back({combined, index});
+            proxies.push_back({combined, index, !includeStaticPairs && body.mode == BodyMode::Static});
+        }
+        const auto staticCount = static_cast<std::size_t>(
+            std::count_if(proxies.begin(), proxies.end(), [](const Proxy &proxy) { return proxy.fixed; }));
+        // Only when statics dominate: an all-dynamic pile is faster through the
+        // SIMD full sweep below.
+        if (!includeStaticPairs && staticCount > 64 && staticCount * 2 > proxies.size()) {
+            // Split sweep. Worlds here are a few hundred moving bodies among
+            // thousands of statics (props, tree limbs). Sorting and sweeping
+            // all of them every substep cost more than the solver; instead
+            // sort only the moving ones, sweep those against each other, and
+            // look each static up in that sorted list by a binary search on
+            // min.x. Same overlap test, same pair set, same final sort: the
+            // result is identical to the full sweep.
+            std::vector<Proxy> moving;
+            std::vector<Proxy> statics;
+            moving.reserve(proxies.size());
+            for (const Proxy &proxy : proxies)
+                (proxy.fixed ? statics : moving).push_back(proxy);
+            std::sort(moving.begin(), moving.end(), [](const Proxy &a, const Proxy &b) {
+                return a.bounds.minimum.x == b.bounds.minimum.x ? a.index < b.index :
+                       a.bounds.minimum.x < b.bounds.minimum.x;
+            });
+            float widest = 0.0f;
+            for (const Proxy &proxy : moving)
+                widest = std::max(widest, proxy.bounds.maximum.x - proxy.bounds.minimum.x);
+            std::vector<std::pair<std::size_t, std::size_t>> candidates;
+            const auto emit = [&](const Proxy &a, const Proxy &b) {
+                candidates.emplace_back(std::min(a.index, b.index), std::max(a.index, b.index));
+            };
+            for (std::size_t first = 0; first < moving.size(); ++first)
+                for (std::size_t second = first + 1; second < moving.size(); ++second) {
+                    if (moving[second].bounds.minimum.x > moving[first].bounds.maximum.x)
+                        break;
+                    if (overlaps(moving[first].bounds, moving[second].bounds))
+                        emit(moving[first], moving[second]);
+                }
+            if (!moving.empty()) {
+                for (const Proxy &fixed : statics) {
+                    // Any moving box starting left of this is at most `widest`
+                    // wide; the slack covers float rounding in min + width.
+                    const float from = fixed.bounds.minimum.x - widest -
+                                       1.0e-4f * (1.0f + std::abs(fixed.bounds.minimum.x) + widest);
+                    auto it = std::lower_bound(moving.begin(), moving.end(), from,
+                        [](const Proxy &proxy, const float x) { return proxy.bounds.minimum.x < x; });
+                    for (; it != moving.end() && it->bounds.minimum.x <= fixed.bounds.maximum.x; ++it)
+                        if (overlaps(it->bounds, fixed.bounds))
+                            emit(*it, fixed);
+                }
+            }
+            std::sort(candidates.begin(), candidates.end());
+            return candidates;
         }
         std::sort(proxies.begin(), proxies.end(), [](const Proxy &a, const Proxy &b) {
             return a.bounds.minimum.x == b.bounds.minimum.x ? a.index < b.index :
@@ -75,6 +134,7 @@ namespace york::engine::physics::detail {
         std::vector<std::pair<std::size_t, std::size_t>> candidates;
         for (std::size_t first = 0; first < proxies.size(); ++first) {
             std::size_t second = first + 1;
+            const bool fixedFirst = proxies[first].fixed;
 #if defined(YORK_PHYSICS_NEON)
             if (useSimd) {
                 // Compare four independent AABBs per lane. Preserve scalar pair order.
@@ -94,7 +154,32 @@ namespace york::engine::physics::detail {
                     std::uint32_t lanes[4];
                     vst1q_u32(lanes, matches);
                     for (int lane = 0; lane < 4; ++lane)
-                        if (lanes[lane] && proxies[second + lane].bounds.maximum.x >= box.minimum.x)
+                        if (lanes[lane] && proxies[second + lane].bounds.maximum.x >= box.minimum.x &&
+                            !(fixedFirst && proxies[second + lane].fixed))
+                            candidates.emplace_back(std::min(proxies[first].index, proxies[second + lane].index),
+                                                    std::max(proxies[first].index, proxies[second + lane].index));
+                }
+            }
+#elif defined(YORK_PHYSICS_SSE2)
+            if (useSimd) {
+                // The NEON kernel above, lane for lane: same tests, same pair order.
+                for (; second + 4 <= proxies.size() &&
+                       proxies[second + 3].bounds.minimum.x <= proxies[first].bounds.maximum.x; second += 4) {
+                    alignas(16) float minY[4], maxY[4], minZ[4], maxZ[4];
+                    for (int lane = 0; lane < 4; ++lane) {
+                        const Aabb &box = proxies[second + lane].bounds;
+                        minY[lane] = box.minimum.y; maxY[lane] = box.maximum.y;
+                        minZ[lane] = box.minimum.z; maxZ[lane] = box.maximum.z;
+                    }
+                    const Aabb &box = proxies[first].bounds;
+                    __m128 matches = _mm_cmple_ps(_mm_load_ps(minY), _mm_set1_ps(box.maximum.y));
+                    matches = _mm_and_ps(matches, _mm_cmpge_ps(_mm_load_ps(maxY), _mm_set1_ps(box.minimum.y)));
+                    matches = _mm_and_ps(matches, _mm_cmple_ps(_mm_load_ps(minZ), _mm_set1_ps(box.maximum.z)));
+                    matches = _mm_and_ps(matches, _mm_cmpge_ps(_mm_load_ps(maxZ), _mm_set1_ps(box.minimum.z)));
+                    const int lanes = _mm_movemask_ps(matches);
+                    for (int lane = 0; lane < 4; ++lane)
+                        if ((lanes & (1 << lane)) && proxies[second + lane].bounds.maximum.x >= box.minimum.x &&
+                            !(fixedFirst && proxies[second + lane].fixed))
                             candidates.emplace_back(std::min(proxies[first].index, proxies[second + lane].index),
                                                     std::max(proxies[first].index, proxies[second + lane].index));
                 }
@@ -105,7 +190,7 @@ namespace york::engine::physics::detail {
             for (; second < proxies.size(); ++second) {
                 if (proxies[second].bounds.minimum.x > proxies[first].bounds.maximum.x)
                     break;
-                if (overlaps(proxies[first].bounds, proxies[second].bounds))
+                if (!(fixedFirst && proxies[second].fixed) && overlaps(proxies[first].bounds, proxies[second].bounds))
                     candidates.emplace_back(std::min(proxies[first].index, proxies[second].index),
                                             std::max(proxies[first].index, proxies[second].index));
             }

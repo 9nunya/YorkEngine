@@ -2,6 +2,8 @@
 #define YORK_SHADER_HXX
 
 #include <cstdint>
+#include <filesystem>
+#include <string>
 #include <string_view>
 #include <vector>
 
@@ -53,6 +55,12 @@ namespace york::render {
     private:
         shaderc_compiler_t compiler_{nullptr};
     };
+
+    // Replaces every `#include "name"` line with that file from `directory`
+    // (recursively, each file at most once per shader), keeping #line so
+    // compiler messages still name the right line. Shared GLSL such as the
+    // frame uniform block lives in one file this way.
+    [[nodiscard]] std::string expandIncludes(std::string_view glsl, const std::filesystem::path &directory);
 }
 
 #endif //YORK_SHADER_HXX

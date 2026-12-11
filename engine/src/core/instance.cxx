@@ -113,6 +113,25 @@ namespace york::engine {
         return *added;
     }
 
+    void Instance::moveChild(Instance &child, const std::size_t index) {
+        const auto found = std::ranges::find_if(children_, [&child](const auto &entry) {
+            return entry.get() == &child;
+        });
+        if (found == children_.end())
+            throw std::logic_error("moveChild: not a child of this Instance");
+        auto ownership = std::move(*found);
+        children_.erase(found);
+        const std::size_t target = std::min(index, children_.size());
+        children_.insert(children_.begin() + static_cast<std::ptrdiff_t>(target), std::move(ownership));
+    }
+
+    std::size_t Instance::childIndex(const Instance &child) const {
+        for (std::size_t i = 0; i < children_.size(); ++i)
+            if (children_[i].get() == &child)
+                return i;
+        throw std::logic_error("childIndex: not a child of this Instance");
+    }
+
     void Instance::reparentChild(Instance &child) {
         if (&child == this || child.isAncestorOf(*this))
             throw std::logic_error("reparenting this Instance would create a cycle");

@@ -25,9 +25,14 @@ namespace york::types {
         float alphaCutoff{0.5f};
         uint32_t alphaMode{};
         uint32_t doubleSided{};
+        // 0 lit, 1 unlit, 2 lit foliage (light passes through), 3 skin
+        // (subsurface scattering; occlusion map G is its translucency),
+        // 4 terrain layers (the UV transforms hold the layer table).
         uint32_t unlit{};
         glm::uvec4 textureTexCoordSets0{}; // base color, metal/rough, normal, occlusion
-        glm::uvec4 textureTexCoordSets1{}; // emissive in x
+        // x: emissive tex coord set; y: metres per repeat (float bits, 0 =
+        // mesh UVs); z: porosity (float bits); w: weather flags.
+        glm::uvec4 textureTexCoordSets1{};
         TextureUvTransformParams baseColorTransform{};
         TextureUvTransformParams metallicRoughnessTransform{};
         TextureUvTransformParams normalTransform{};

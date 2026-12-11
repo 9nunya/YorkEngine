@@ -33,18 +33,19 @@ namespace york::input {
         if (const auto button = gamepadButtonForKey(key))
             return gamepad_.isButtonDown(*button);
         if (isMouseKeyCode(key))
-            return keyboardMouse_.isMouseButtonDown(glfwMouseButton(key));
+            return !mouseSuspended_ && !pointerSunk_ && keyboardMouse_.isMouseButtonDown(glfwMouseButton(key));
         const int native = glfwKey(key);
-        return native >= 0 && keyboardMouse_.isKeyDown(native);
+        return !keyboardSuspended_ && native >= 0 && keyboardMouse_.isKeyDown(native);
     }
 
     bool WindowInputDevice::wasKeyPressed(const KeyCode key) const {
         if (const auto button = gamepadButtonForKey(key))
             return gamepad_.wasButtonPressed(*button);
         if (isMouseKeyCode(key))
-            return keyboardMouse_.wasMouseButtonPressed(glfwMouseButton(key));
+            return !mouseSuspended_ && !pointerSunk_ &&
+                   keyboardMouse_.wasMouseButtonPressed(glfwMouseButton(key));
         const int native = glfwKey(key);
-        return native >= 0 && keyboardMouse_.wasKeyPressed(native);
+        return !keyboardSuspended_ && native >= 0 && keyboardMouse_.wasKeyPressed(native);
     }
 
     float WindowInputDevice::gamepadAxis(const GamepadAxis axis) const {
@@ -52,11 +53,27 @@ namespace york::input {
     }
 
     glm::vec2 WindowInputDevice::consumeMouseDelta() {
-        return keyboardMouse_.consumeMouseDelta();
+        const glm::vec2 delta = keyboardMouse_.consumeMouseDelta();
+        return mouseSuspended_ ? glm::vec2{0.0f} : delta;
     }
 
     glm::vec2 WindowInputDevice::consumeScrollDelta() {
-        return keyboardMouse_.consumeScrollDelta();
+        const glm::vec2 delta = keyboardMouse_.consumeScrollDelta();
+        if (mouseSuspended_)
+            return glm::vec2{0.0f};
+        if (pointerSunk_) {
+            uiScroll_ += delta;
+            return glm::vec2{0.0f};
+        }
+        return delta;
+    }
+
+    glm::vec2 WindowInputDevice::takeUiScroll() {
+        glm::vec2 scroll = uiScroll_;
+        uiScroll_ = {};
+        if (pointerSunk_ && !mouseSuspended_)
+            scroll += keyboardMouse_.consumeScrollDelta();
+        return scroll;
     }
 
     glm::vec2 WindowInputDevice::mousePosition() const {

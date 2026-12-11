@@ -1,6 +1,7 @@
 #ifndef YORK_TEXTURE_DATA_HXX
 #define YORK_TEXTURE_DATA_HXX
 
+#include <array>
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -98,6 +99,26 @@ namespace york::types {
         float alphaCutoff{0.5f};
         bool unlit{};
         bool doubleSided{};
+        // Thin plant matter that light passes through (lit from behind it
+        // glows). Alpha-masked double-sided materials count as foliage too.
+        bool foliage{};
+        // Metres one repeat of the maps covers. 0 uses the mesh's own UVs;
+        // above 0 the maps are laid in metres along each face (a 40 m road
+        // repeats its asphalt every few metres instead of stretching one tile).
+        float worldTileSize{0.0f};
+        // 0..1: how much darker and glossier the surface turns when rain
+        // soaks it (concrete and wood drink water; metal and glass do not).
+        float porosity{0.5f};
+        // Never wetted or puddled by the weather (signs, lamps, skin indoors).
+        bool weatherproof{};
+        // Metres of relief the height field in the normal map's alpha channel
+        // spans, for parallax occlusion mapping. 0 leaves the surface flat
+        // (and the alpha channel unread).
+        float parallaxScale{0.0f};
+        // A Terrain's layered ground (engine TerrainSurface): the three maps
+        // are layer atlases and this table, which replaces the five UV
+        // transforms in the shader's parameters, describes the layers.
+        std::optional<std::array<glm::vec4, 10>> terrainLayers;
     };
 }
 

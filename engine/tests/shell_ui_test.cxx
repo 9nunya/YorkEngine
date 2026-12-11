@@ -1,0 +1,52 @@
+// The engine's own interfaces: the F9 panel, forced vs optional, notices, and that they
+// live outside the World where a game cannot reach them. CPU only (no GPU).
+#include <iostream>
+#include <stdexcept>
+
+#include "engine/core/world/world.hxx"
+#include "engine/ui/shell_service.hxx"
+
+namespace {
+    void check(const bool ok, const char *what) { if (!ok) throw std::runtime_error(what); }
+}
+
+int main() {
+    try {
+        using namespace york::engine;
+        World world;
+        UiService ui{world};
+        DebugLog log;
+        ShellService shell{ui, log, nullptr};
+        ui.setSurface({1280.0f, 720.0f}, 1.0f);
+        const auto quads = [&] { ui.update(0.016f, {}); return ui.buildDrawData().vertices.size(); };
+
+        check(world.descendants().empty(), "the shell's screens leaked into the World");
+        const std::size_t closed = quads();
+        check(closed == 0, "nothing should draw before anything is shown");
+
+        log.add(LogLevel::Output, "hello from a game");
+        log.add(LogLevel::Warning, "careful");
+        log.add(LogLevel::Error, "boom");
+        shell.update(0.016f, {}, true);   // F9
+        check(shell.debugPanelOpen(), "F9 did not open the panel");
+        shell.update(0.016f, {}, false);
+        const std::size_t open = quads();
+        check(open > 0, "the open panel drew nothing");
+        shell.update(0.016f, {}, true);
+        check(!shell.debugPanelOpen() && quads() == 0, "F9 did not close the panel");
+
+        check(!shell.setEnabled(ShellUi::DebugPanel, false), "the debug panel must not be switchable off");
+        check(shell.isEnabled(ShellUi::DebugPanel) && shell.isForced(ShellUi::DebugPanel), "the debug panel is not forced");
+        check(shell.setEnabled(ShellUi::KickNotice, false), "an optional interface could not be disabled");
+        shell.showKick("You were kicked", "behave");
+        check(quads() == 0, "a disabled kick notice still drew");
+        check(shell.setEnabled(ShellUi::KickNotice, true), "could not re-enable");
+        shell.showKick("You were kicked", "behave");
+        check(quads() > 0, "the kick notice did not draw");
+        std::cout << "shell ui ok (panel " << open << " vertices)\n";
+        return 0;
+    } catch (const std::exception &error) {
+        std::cerr << "FAILED: " << error.what() << '\n';
+        return 1;
+    }
+}

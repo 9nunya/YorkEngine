@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <cstdint>
 #include <map>
 #include <memory>
@@ -33,6 +34,7 @@ namespace york::engine::scripting::detail {
             bool waiting{};
             double due{};
             int pendingArguments{};
+            PushArguments wakeArguments;
         };
 
         void install() {
@@ -140,10 +142,11 @@ namespace york::engine::scripting::detail {
                 result = start_(entry->thread, entry->pendingArguments, from);
             } else {
                 entry->waiting = false;
-                const PushArguments arguments = [elapsed](lua_State *thread) {
+                PushArguments arguments = [elapsed](lua_State *thread) {
                     lua_pushnumber(thread, elapsed);
                     return 1;
                 };
+                if (entry->wakeArguments) arguments = std::exchange(entry->wakeArguments, {});
                 result = resume_(entry->thread, arguments);
             }
 
@@ -216,6 +219,23 @@ namespace york::engine::scripting::detail {
             return lua_yield(state, 0);
         }
 
+    public:
+        bool park(lua_State *thread) {
+            const auto entry = find(thread);
+            if (!entry) return false;
+            entry->waiting = true;
+            entry->due = std::numeric_limits<double>::infinity();
+            return true;
+        }
+
+        void wake(lua_State *thread, PushArguments arguments) {
+            const auto entry = find(thread);
+            if (!entry || !entry->waiting) return;
+            entry->wakeArguments = std::move(arguments);
+            entry->due = now_;
+        }
+
+    private:
         static int taskCancel(lua_State *state) {
             if (lua_isthread(state, 1) == 0)
                 luaL_error(state, "task.cancel expects a thread");
@@ -256,5 +276,7 @@ namespace york::engine::scripting::detail {
     void TaskScheduler::install() { impl_->install(); }
     void TaskScheduler::tick(const float deltaSeconds) { impl_->tick(deltaSeconds); }
     void TaskScheduler::shutdown() { impl_->shutdown(); }
+    bool TaskScheduler::park(lua_State *thread) { return impl_->park(thread); }
+    void TaskScheduler::wake(lua_State *thread, PushArguments arguments) { impl_->wake(thread, std::move(arguments)); }
     std::vector<std::string> TaskScheduler::takeDiagnostics() { return impl_->takeDiagnostics(); }
 }

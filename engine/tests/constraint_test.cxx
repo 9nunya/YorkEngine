@@ -797,6 +797,67 @@ namespace {
         check(glm::length(scalar - substeps) < 0.5f, "joint chain substep behavior diverged");
     }
 
+    // Two free ragdoll-like chains (all-dynamic joints, a motor, a zero spring)
+    // falling onto a floor: with joints the velocity solve splits into one
+    // island per chain across workers, which must match one worker exactly.
+    std::vector<glm::vec3> simulateFreeChains(unsigned workers) {
+        World world;
+        Simulation simulation{world, {.fixedTimeStep = 1.0f / 120.0f, .substeps = 4, .workerCount = workers}};
+        auto floor = std::make_unique<Part>(Part::Shape::Box, glm::vec3{40, 1, 40});
+        floor->setPosition({0, -0.5f, 0});
+        world.addChild(std::move(floor));
+        std::vector<Part *> links;
+        for (int chain = 0; chain < 2; ++chain) {
+            Attachment *previous = nullptr;
+            Attachment *firstTop = nullptr;
+            for (int index = 0; index < 4; ++index) {
+                auto link = std::make_unique<Part>();
+                links.push_back(link.get());
+                link->setBodyMode(BodyMode::Dynamic);
+                link->setPosition({chain * 6.0f, 4.5f - index * 1.05f, 0.1f * index});
+                auto top = std::make_unique<Attachment>();
+                auto *topPtr = top.get();
+                top->setPosition({0, 0.5f, 0});
+                link->addChild(std::move(top));
+                auto bottom = std::make_unique<Attachment>();
+                auto *bottomPtr = bottom.get();
+                bottom->setPosition({0, -0.5f, 0});
+                link->addChild(std::move(bottom));
+                world.addChild(std::move(link));
+                if (previous) {
+                    auto socket = std::make_unique<BallSocketConstraint>();
+                    socket->setAttachments(previous, topPtr);
+                    world.addChild(std::move(socket));
+                    auto motor = std::make_unique<MotorConstraint>();
+                    motor->setAttachments(previous, topPtr);
+                    motor->setResponse(200.0f, 10.0f);
+                    world.addChild(std::move(motor));
+                } else {
+                    firstTop = topPtr;
+                }
+                previous = bottomPtr;
+            }
+            auto marker = std::make_unique<SpringConstraint>();
+            marker->setAttachments(firstTop, previous);
+            marker->setSpring(0.0f, 0.0f, 0.0f, 0.0f);
+            world.addChild(std::move(marker));
+        }
+        simulation.setLinearVelocity(simulation.bodyFor(*links.back()).value(), {1.5f, 0, 0});
+        for (int index = 0; index < 240; ++index) simulation.step();
+        std::vector<glm::vec3> positions;
+        for (Part *link : links) positions.push_back(link->worldPosition());
+        return positions;
+    }
+
+    void testFreeChainIslandParity() {
+        const auto serial = simulateFreeChains(1);
+        const auto parallel = simulateFreeChains(4);
+        for (std::size_t index = 0; index < serial.size(); ++index) {
+            check(std::isfinite(serial[index].x), "free chain produced an invalid pose");
+            check(serial[index] == parallel[index], "joint islands on workers diverged from one worker");
+        }
+    }
+
     void testNestedRotatedFrames() {
         World world;
         Simulation simulation{world, {.gravity = {0, 0, 0}, .fixedTimeStep = 1.0f / 60.0f, .substeps = 4}};
@@ -1629,6 +1690,7 @@ int main() {
         testMotorDampingOnLightBody();
         testWakeAndCallbackDestruction();
         testChainParity();
+        testFreeChainIslandParity();
         testJointChainWithContactAndMassRatios();
         testTranslatedHighMassRatioChain();
         testSpringDampingAndSubsteps();

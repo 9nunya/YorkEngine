@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstring>
 #include <limits>
+#include <array>
 #include <stdexcept>
 #include <utility>
 #include <vector>
@@ -18,6 +19,18 @@ namespace york::render {
         [[nodiscard]] float srgbToLinear(const float value) {
             return value <= 0.04045f ? value / 12.92f
                                      : std::pow((value + 0.055f) / 1.055f, 2.4f);
+        }
+
+        // Mip generation visits every texel of a 4K map: a table for the
+        // 8-bit sRGB decode replaces ~50M pow() calls per image.
+        [[nodiscard]] const std::array<float, 256> &srgbByteToLinearTable() {
+            static const std::array<float, 256> table = [] {
+                std::array<float, 256> t{};
+                for (size_t i = 0; i < t.size(); ++i)
+                    t[i] = srgbToLinear(static_cast<float>(i) / 255.0f);
+                return t;
+            }();
+            return table;
         }
 
         [[nodiscard]] float linearToSrgb(const float value) {
@@ -34,6 +47,7 @@ namespace york::render {
             std::vector<MipLevel> levels;
             levels.reserve(mipLevels);
             levels.push_back(image.rgbaPixels);
+            const auto &srgbTable = srgbByteToLinearTable();
             uint32_t sourceWidth = image.width;
             uint32_t sourceHeight = image.height;
 
@@ -66,8 +80,9 @@ namespace york::render {
                                     normalSum += encoded * 2.0f - 1.0f;
                                 } else {
                                     colorSum += srgb
-                                        ? glm::vec3{srgbToLinear(encoded.r), srgbToLinear(encoded.g),
-                                                    srgbToLinear(encoded.b)}
+                                        ? glm::vec3{srgbTable[source[sourceOffset]],
+                                                    srgbTable[source[sourceOffset + 1]],
+                                                    srgbTable[source[sourceOffset + 2]]}
                                         : encoded;
                                 }
                                 alphaSum += source[sourceOffset + 3] / 255.0f;

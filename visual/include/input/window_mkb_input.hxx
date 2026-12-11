@@ -7,7 +7,9 @@
 
 #include <glm/vec2.hpp>
 
+#include <string>
 #include <unordered_set>
+#include <vector>
 
 #include "GLFW/glfw3.h"
 
@@ -59,6 +61,14 @@ namespace york::input {
         [[nodiscard]] bool isMouseLockedInPlace() const
             { return lockedInPlace_; }
 
+        // Text typed this frame (codepoints) and the GLFW keys pressed or
+        // auto-repeated this frame, in order, for text entry. Both are
+        // cleared by the next platform::Window::pollEvents().
+        [[nodiscard]] const std::u32string &typedText() const
+            { return typedText_; }
+        [[nodiscard]] const std::vector<int> &repeatedKeys() const
+            { return repeatedKeys_; }
+
     private:
         friend void beginInputFrame();
 
@@ -81,6 +91,9 @@ namespace york::input {
             GLFWwindow *window,
             double x,
             double y);
+        static void charCallback(
+            GLFWwindow *window,
+            unsigned int codepoint);
         static void scrollCallback(
             GLFWwindow *window,
             double x,
@@ -108,6 +121,8 @@ namespace york::input {
         std::unordered_set<int> heldMouseButtons_{};
         std::unordered_set<int> pressedKeys_{};
         std::unordered_set<int> pressedMouseButtons_{};
+        std::u32string typedText_{};
+        std::vector<int> repeatedKeys_{};
     };
 
     // Clears the per-frame press sets of all live instances. Called by

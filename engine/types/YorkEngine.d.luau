@@ -137,6 +137,138 @@ declare extern type WindowService with
     function Close(self): ()
 end
 
+export type GraphicsSettings = {
+    Preset: string,
+    AntiAliasing: string,
+    TaaFeedback: number,
+    Sharpness: number,
+    RenderScale: number,
+    ShadowResolution: number,
+    FoliageDetail: number,
+    TerrainDetail: number,
+    Bloom: boolean,
+    AmbientOcclusion: boolean,
+    Reflections: boolean,
+    SunRays: boolean,
+    MotionBlur: boolean,
+    DepthOfField: boolean,
+}
+
+-- The player's quality choices (a scene authors its look; this caps and
+-- shapes it). Setters return false, changing nothing, for an out-of-range
+-- or unknown value. Changing any value makes GetPreset return "Custom"
+-- unless the result matches a preset exactly.
+-- The engine's own interfaces (F9 debug panel, kick/error notices). Games may switch
+-- off any that are not forced; the debug panel is always available.
+declare extern type ShellUiItem with
+    read Name: string
+    read Value: number
+end
+
+declare extern type ShellService with
+    SetEnabled: (self: ShellService, item: ShellUiItem, enabled: boolean) -> boolean
+    IsEnabled: (self: ShellService, item: ShellUiItem) -> boolean
+    IsForced: (self: ShellService, item: ShellUiItem) -> boolean
+    GetAll: (self: ShellService) -> { ShellUiItem }
+end
+
+-- A typed packet field. Build them with game.Net.Int, Net.String, Net.Vector3, ...
+declare extern type NetSignal with
+    function Connect(self, callback: (...any) -> ()): Connection
+end
+
+declare extern type NetType with
+end
+
+declare extern type NetPlayer with
+    read Name: string
+    read UserId: number
+    Kick: (self: NetPlayer, reason: string?) -> ()
+    GetPing: (self: NetPlayer) -> number
+end
+
+-- An Event has no return value; a Function returns a value of its declared type.
+-- Call a Function from a task thread (task.spawn): it waits for the reply and returns
+-- (value) or (nil, message).
+declare extern type NetPacket with
+    FireServer: (self: NetPacket, args: any) -> ()
+    FireClient: (self: NetPacket, player: NetPlayer, args: any) -> ()
+    FireAllClients: (self: NetPacket, args: any) -> ()
+    InvokeServer: (self: NetPacket, args: any) -> (any?, string?)
+    InvokeClient: (self: NetPacket, player: NetPlayer, args: any) -> (any?, string?)
+    read OnServerEvent: NetSignal
+    read OnClientEvent: NetSignal
+    OnServerInvoke: ((player: NetPlayer, args: any) -> any)?
+    OnClientInvoke: ((player: NetPlayer, args: any) -> any)?
+end
+
+declare extern type NetworkService with
+    Event: (self: NetworkService | string, nameOrSpec: any, spec: any?) -> NetPacket
+    Function: (self: NetworkService | string, nameOrSpec: any, spec: any?) -> NetPacket
+    Bool: () -> NetType
+    Int: (min: number, max: number) -> NetType
+    UInt: (max: number) -> NetType
+    Float: (min: number, max: number, step: number?) -> NetType
+    String: (maxLength: number) -> NetType
+    Bytes: (maxLength: number) -> NetType
+    Vector3: (range: number?, step: number?) -> NetType
+    Quaternion: () -> NetType
+    Color3: () -> NetType
+    Instance: (className: string?) -> NetType
+    Optional: (inner: NetType) -> NetType
+    Array: (inner: NetType, maxCount: number) -> NetType
+    Struct: (fields: { [string]: NetType }) -> NetType
+    IsServer: () -> boolean
+    IsClient: () -> boolean
+    GetRole: () -> string
+    GetPlayers: () -> { NetPlayer }
+    GetLocalPlayer: () -> NetPlayer?
+    Kick: (self: NetworkService, player: NetPlayer, reason: string?) -> ()
+    SetViewpoint: (self: NetworkService, player: NetPlayer, position: vector) -> ()
+    SetReplication: (self: NetworkService, instance: any, mode: string) -> ()
+    -- Hands a part's simulation to one player: they run its physics and report where it is; the server
+    -- validates each report (speed, finiteness, rate) and shows the result to everyone else. nil takes it back.
+    SetNetworkOwner: (self: NetworkService, instance: any, player: NetPlayer?) -> ()
+    GetNetworkOwner: (self: NetworkService, instance: any) -> NetPlayer?
+    -- True on the owning client (and for the host's own player); on a server, true if the host owns it.
+    IsNetworkOwner: (self: NetworkService, instance: any) -> boolean
+    read PlayerAdded: NetSignal
+    read PlayerRemoving: NetSignal
+    read Disconnected: NetSignal
+end
+
+declare extern type GraphicsService with
+    -- "Low" | "Medium" | "High" | "Ultra" (or "Custom" once edited)
+    function GetPreset(self): string
+    function GetPresets(self): { string }
+    function ApplyPreset(self, name: string): boolean
+    -- "Off" | "FXAA" | "TAA". TAA also upsamples a render-scaled image.
+    function GetAntiAliasing(self): string
+    function SetAntiAliasing(self, mode: string): boolean
+    -- 0 = automatic, otherwise 0.25 .. 1 of the window's pixels.
+    function GetRenderScale(self): number
+    function SetRenderScale(self, scale: number): boolean
+    -- Shadow atlas edge in texels, 512 .. 8192 (0 = renderer default).
+    function GetShadowResolution(self): number
+    function SetShadowResolution(self, texels: number): boolean
+    function GetFoliageDetail(self): number
+    function SetFoliageDetail(self, scale: number): boolean
+    function GetTerrainDetail(self): number
+    function SetTerrainDetail(self, scale: number): boolean
+    -- TAA history weight 0 .. 0.97, and the post-resolve sharpening 0 .. 1.
+    function GetTaaFeedback(self): number
+    function SetTaaFeedback(self, feedback: number): boolean
+    function GetSharpness(self): number
+    function SetSharpness(self, amount: number): boolean
+    -- "Bloom" | "AmbientOcclusion" | "Reflections" | "SunRays" | "MotionBlur" | "DepthOfField".
+    -- false means never, whatever the scene asks for.
+    function GetEffect(self, name: string): boolean
+    function SetEffect(self, name: string, enabled: boolean): boolean
+    function GetSettings(self): GraphicsSettings
+    -- Missing keys keep their value; numbers are clamped to their ranges.
+    function SetSettings(self, settings: GraphicsSettings): ()
+end
+
 declare extern type FileSystem with
     function ReadFile(self, path: string): string
     function WriteFile(self, path: string, contents: string): ()
@@ -148,6 +280,14 @@ declare extern type FileSystem with
     function DeleteDirectory(self, path: string): boolean
     function ListDirectory(self, path: string): {string}
     function GetFileSize(self, path: string): number
+end
+
+declare extern type ContactResult with
+    read A: YorkInstance
+    read B: YorkInstance
+    read Position: Vector3
+    read Normal: Vector3
+    read Impulse: number
 end
 
 declare extern type RaycastResult with
@@ -162,13 +302,39 @@ declare extern type World extends YorkInstance with
     read Destroy: nil
     read Parent: nil
     Gravity: Vector3
-    function Raycast(self, origin: Vector3, direction: Vector3, maxDistance: number, ignored: YorkInstance?): RaycastResult?
+    -- `ignored`: one Instance to skip, or a CollisionGroup number to skip every
+    -- part in that group (a figure's own body).
+    function Raycast(self, origin: Vector3, direction: Vector3, maxDistance: number, ignored: (YorkInstance | number)?): RaycastResult?
+    -- Body pairs the solver held apart during the last fixed tick, with the
+    -- normal impulse (N s) it applied, summed over substeps and contact points.
+    -- The normal points from A toward B. Pairs below minimumImpulse are left out.
+    function GetContacts(self, minimumImpulse: number?): {ContactResult}
 end
 
 declare extern type PositionalInstance extends YorkInstance with
     Position: Vector3
     PFrame: PFrame
     read WorldPFrame: PFrame
+    -- The World frame, as a Model's pivot is.
+    function GetPivot(self): PFrame
+    function PivotTo(self, frame: PFrame): ()
+end
+
+-- Groups Instances and moves them as one. Not positional itself: children
+-- keep their own frames. The pivot is the PrimaryPart's frame when set,
+-- otherwise WorldPivot (which starts at the centre of the first parts added).
+declare extern type Model extends YorkInstance with
+    PrimaryPart: Part?
+    WorldPivot: PFrame
+    function GetPivot(self): PFrame
+    -- Moves every positional Instance inside so the pivot lands on `frame`.
+    function PivotTo(self, frame: PFrame): ()
+    function MoveTo(self, position: Vector3): ()
+    function TranslateBy(self, offset: Vector3): ()
+    -- The box around every part, oriented like the pivot: its centre frame
+    -- and its size.
+    function GetBoundingBox(self): (PFrame, Vector3)
+    function GetExtentsSize(self): Vector3
 end
 
 declare extern type Camera extends PositionalInstance with
@@ -177,7 +343,322 @@ declare extern type Camera extends PositionalInstance with
     read FarPlane: number
 end
 
+-- Engine-owned camera selector. Every World has one named "Observer"; Play
+-- renders from CurrentCamera. Switch a cutscene's Camera in and out here.
+declare extern type Observer extends YorkInstance with
+    CurrentCamera: Camera?
+end
+
 declare extern type Light extends PositionalInstance with
+end
+
+-- A screen vignette. Anywhere in the World it tints and blurs the edges of the
+-- view, drawn over the finished scene; several stack in the order added.
+declare extern type Vignette extends YorkInstance with
+    -- 0..1: how far the edge is tinted toward Color.
+    Intensity: number
+    -- The tint: black darkens, red reads as hurt.
+    Color: Color3
+    -- 0..1.5: where it starts, 0 the centre of the screen and 1 its corners.
+    Radius: number
+    -- 0..2: how far past Radius it takes to reach full.
+    Softness: number
+    -- 0..1: how far the edge is blurred.
+    Blur: number
+    Enabled: boolean
+end
+
+-- Procedural hills: a square heightfield centred on the World origin. Put a
+-- Forest and Grass inside it to dress it.
+declare extern type Terrain extends YorkInstance with
+    -- Metres across.
+    Size: number
+    -- Height samples per side (65-2049).
+    Resolution: number
+    -- Metres from the lowest valley to the highest hill top.
+    Height: number
+    -- Metres: the width of a typical hill.
+    HillScale: number
+    Seed: number
+    -- Metres around the origin kept nearly flat.
+    FlatRadius: number
+    -- Ground height at world (x, z).
+    function GetHeight(self, x: number, z: number): number
+    function GetNormal(self, x: number, z: number): Vector3
+end
+
+-- Trees scattered over the parent Terrain from a model whose nodes are named
+-- "<variant>_LOD<n>", drawn instanced by distance.
+declare extern type Forest extends YorkInstance with
+    TreeAsset: string
+    Count: number
+    Seed: number
+    MinScale: number
+    MaxScale: number
+    -- Degrees: no trees on steeper ground.
+    MaxSlope: number
+    -- Metres around the origin left clear.
+    ClearRadius: number
+    Lod1Distance: number
+    Lod2Distance: number
+    BillboardDistance: number
+    DrawDistance: number
+    -- Metres of tip sway per m/s of wind.
+    WindSway: number
+    -- Metres the outer branches flutter per m/s of wind.
+    LeafFlutter: number
+    -- Trees within `radius` (horizontally) of a point, for collision: where
+    -- each stands, a nominal trunk radius, its scale, yaw (radians about +Y)
+    -- and variant number (the model's tree it draws is Variant % its count).
+    function GetTreesNear(self, position: Vector3, radius: number): { { Position: Vector3, Radius: number, Scale: number, Yaw: number, Variant: number } }
+    -- A hand-placed tree (its height follows the Terrain), kept alongside the
+    -- scattered ones; Count = 0 leaves only placed trees. Variant picks the
+    -- model's tree (wrapping), yaw is radians.
+    function PlaceTree(self, position: Vector3, scale: number?, yaw: number?, variant: number?): ()
+    function ClearPlacedTrees(self): ()
+end
+
+-- Procedural grass blades over the parent Terrain, around the camera.
+declare extern type Grass extends YorkInstance with
+    -- Clumps per square metre near the camera (0-80; each ~30 blades).
+    Density: number
+    -- Metres around the camera that grass is drawn (to 200; dense to 30).
+    Radius: number
+    -- 0..1: wildflowers in drifts.
+    Flowers: number
+    Seed: number
+    BladeHeight: number
+    Color: Color3
+    MaxSlope: number
+    WindSway: number
+    -- Transient bend and optional blood tint; callers replace interactions each frame.
+    function Interact(self, position: Vector3, radius: number, pressure: number, blood: boolean?): ()
+    function ClearInteractions(self): ()
+    -- Blood that lands on the blades and stays: clumps within `radius` are
+    -- stained by `amount` (0..1, adding up). Kept until ClearStains.
+    function Stain(self, position: Vector3, radius: number, amount: number): ()
+    function ClearStains(self): ()
+end
+
+-- A body of particle liquid (blood, a splash, a spill, rain), anywhere in
+-- the World: stepped with the physics against parts and Terrain, drawn as
+-- one liquid surface. What lands on something fixed (a static part, the
+-- terrain) lies there as a stain: it spreads, runs down walls and dries,
+-- each with its own outline. One Fluid is one liquid (ApplyPreset makes a
+-- whole one); pour it in with Emit, read where it lands with TakeImpacts.
+export type FluidImpact = { Position: Vector3, Normal: Vector3, Velocity: Vector3, Speed: number, Part: YorkInstance? }
+declare extern type Fluid extends YorkInstance with
+    Enabled: boolean
+    Color: Color3
+    -- 0..1 thickness (blood ~0.3, water ~0.05).
+    Viscosity: number
+    -- Per second: how fast its motion dies away.
+    Drag: number
+    -- 0..1 surface tension: beads drops, holds a stream together.
+    Cohesion: number
+    -- 0..1 bounce off solids.
+    Restitution: number
+    -- 0..1 slide a surface takes out (1 sticks where it lands).
+    Friction: number
+    -- 0..1 how much it clings to what it touches.
+    Adhesion: number
+    -- Metres: one particle's radius, which sets the whole scale.
+    ParticleRadius: number
+    MaxParticles: number
+    -- Seconds a particle lives (0 = until it falls out of the world).
+    Lifetime: number
+    -- m/s into a surface at first touch that TakeImpacts reports.
+    ImpactSpeed: number
+    -- Density relaxations per step (0-8): 0 with no Viscosity or Cohesion
+    -- is free-flying drops (rain), far cheaper.
+    SolverIterations: number
+    -- A drop that lands is reported and removed.
+    KillOnImpact: boolean
+    -- Drawn size over collision size, seconds of motion a drop streaks
+    -- along, and the longest a streak gets (radii).
+    RenderScale: number
+    Stretch: number
+    StretchLimit: number
+    -- Whether its drops cast shadows (costly for drop-sized shadows).
+    CastShadows: boolean
+    -- The surface: the colour after ColorDepth metres of it, 0 clear .. 1
+    -- opaque, its lit colour from inside, how fast a turbid one shows it.
+    ColorDepth: number
+    Opacity: number
+    Albedo: Color3
+    Scattering: number
+    Roughness: number
+    Reflectance: number
+    Refraction: number
+    Smoothing: number
+    -- Landed liquid lies as stains (off: it piles up as particles).
+    Stains: boolean
+    -- Metres the film spreads to, seconds to spread, seconds to dry (0
+    -- never), 0..1 of it left dry (blood 1, water 0), m/s down a wall.
+    StainThickness: number
+    SpreadTime: number
+    DryTime: number
+    Residue: number
+    RunSpeed: number
+    MaxStains: number
+    -- The dry residue's colour; how much the surface darkens soaked; a
+    -- thin-film rainbow (oil).
+    DriedColor: Color3
+    Wetting: number
+    Iridescence: number
+    -- `count` particles at `position` moving at `velocity`, scattered over
+    -- `spread` metres and `velocitySpread` m/s. Returns how many fit.
+    function Emit(self, position: Vector3, velocity: Vector3, count: number, spread: number?, velocitySpread: number?): number
+    -- A box filled at rest spacing.
+    function EmitBox(self, minimum: Vector3, maximum: Vector3, velocity: Vector3?): number
+    -- `count` particles scattered through a box (rain over an area).
+    function EmitArea(self, minimum: Vector3, maximum: Vector3, velocity: Vector3, count: number, velocitySpread: number?): number
+    -- "Blood", "Water", "Oil", "Mud" or "Rain": every property at once.
+    function ApplyPreset(self, name: string): boolean
+    -- Liquid laid on a surface by hand (`volume` m^3, default one particle's).
+    function Stain(self, position: Vector3, normal: Vector3, volume: number?, velocity: Vector3?): ()
+    function ClearStains(self): ()
+    function GetStainCount(self): number
+    function Clear(self): ()
+    function GetParticleCount(self): number
+    -- First touches on solids since the last take, oldest first (at most 512).
+    function TakeImpacts(self): { FluidImpact }
+    -- Where the liquid is, up to `max` particles.
+    function GetParticles(self, max: number?): { Vector3 }
+end
+
+-- Camera post effects: put one anywhere in the World. The first enabled one
+-- of each class applies.
+declare extern type BloomEffect extends YorkInstance with
+    Enabled: boolean
+    -- 0..1 of the image that is glow.
+    Intensity: number
+    -- 0..1: how wide the glow spreads.
+    Size: number
+end
+
+-- Exposure that adapts like an eye: bright skies darken, shade opens up.
+declare extern type ExposureEffect extends YorkInstance with
+    Enabled: boolean
+    AutoExposure: boolean
+    -- Stops added on top (+1 doubles the brightness).
+    Compensation: number
+    AdaptationSpeed: number
+end
+
+-- Shafts of sunlight through gaps in leaves, grass and clouds.
+declare extern type SunRaysEffect extends YorkInstance with
+    Enabled: boolean
+    Intensity: number
+    -- 0..1: how far across the screen the shafts reach.
+    Spread: number
+end
+
+-- Lens focus: sharp around FocusDistance, blurred in front and behind.
+-- FarIntensity alone softens a whole distant landscape.
+declare extern type DepthOfFieldEffect extends YorkInstance with
+    Enabled: boolean
+    -- Focus on what the centre of the screen shows, easing like a camera's
+    -- autofocus; FocusDistance is then ignored.
+    AutoFocus: boolean
+    FocusDistance: number
+    InFocusRadius: number
+    NearIntensity: number
+    FarIntensity: number
+    -- Largest blur, as a fraction of the screen height (0..0.05).
+    MaxBlur: number
+end
+
+-- Nearby geometry darkening the sky light: creases, grass bases, under ledges.
+declare extern type AmbientOcclusionEffect extends YorkInstance with
+    Enabled: boolean
+    -- 0..2: how dark fully enclosed places get.
+    Intensity: number
+    -- Metres searched around each point for occluders.
+    Radius: number
+end
+
+-- Camera motion blur.
+declare extern type MotionBlurEffect extends YorkInstance with
+    Enabled: boolean
+    -- Fraction of the frame the shutter is open (0.5 = 180 degrees).
+    Shutter: number
+end
+
+declare extern type Sound extends YorkInstance with
+    -- Asset ID of the audio file (the UUID in its .yorkasset sidecar).
+    -- Changing it stops playback.
+    SoundAsset: string
+    -- 0..10.
+    Volume: number
+    -- Playback speed, 0.1..8.
+    Pitch: number
+    Looped: boolean
+    -- Named bus whose volume scales this sound; "" for none.
+    Group: string
+    -- Meters. Full volume inside Min, silent from Max. Only for a Sound under
+    -- a positional instance (a Part); anywhere else it plays 2D.
+    RollOffMinDistance: number
+    RollOffMaxDistance: number
+    -- Whether the pitch follows RunService:SetTimeScale. Turn off for music.
+    AffectedByTimeScale: boolean
+    -- Starts when the game runs.
+    Autoplay: boolean
+    -- Seconds from the start; 0 while stopped.
+    TimePosition: number
+    -- Seconds; 0 when not known (not loaded yet, or a long streamed ogg).
+    read TimeLength: number
+    read Playing: boolean
+    read Paused: boolean
+    -- Fires when a non looping sound reaches its end; not on Stop, Destroy or
+    -- when the voice limit cut the sound.
+    read Ended: Signal
+    -- Stopped: starts at TimePosition. Paused: resumes. Playing: no-op.
+    function Play(self): ()
+    function Resume(self): ()
+    function Pause(self): ()
+    function Stop(self): ()
+end
+
+export type PlayOneShotOptions = {
+    -- World position; omit for a 2D sound.
+    Position: Vector3?,
+    -- 0..10, default 1.
+    Volume: number?,
+    -- Playback speed 0.1..8, default 1.
+    Pitch: number?,
+    -- Meters, default 4 and 80.
+    RollOffMinDistance: number?,
+    RollOffMaxDistance: number?,
+    -- Named bus; default none.
+    Group: string?,
+    -- Pitch follows RunService:SetTimeScale, default true.
+    AffectedByTimeScale: boolean?,
+}
+
+-- Assets are referred to by asset ID (the UUID in the .yorkasset sidecar).
+declare extern type AudioService with
+    -- Fire and forget. False when it was not started: unknown or broken asset,
+    -- out of earshot, or the voice limit with everything playing louder.
+    function PlayOneShot(self, asset: string, options: PlayOneShotOptions?): boolean
+    -- Decodes now instead of on first play. False if the asset cannot be loaded.
+    function Preload(self, asset: string): boolean
+    -- 0..1.
+    function SetMasterVolume(self, volume: number): ()
+    function GetMasterVolume(self): number
+    -- Groups exist once named; 0..10, default 1.
+    function SetGroupVolume(self, group: string, volume: number): ()
+    function GetGroupVolume(self, group: string): number
+    -- Listen from a Part or Camera; nil goes back to the current camera.
+    function SetListener(self, listener: YorkInstance?): ()
+    function StopAll(self): ()
+    -- 1..128, default 48.
+    function SetMaxVoices(self, count: number): ()
+    function GetMaxVoices(self): number
+    function GetActiveVoices(self): number
+    -- False when running without an output device (headless); sound is then
+    -- tracked but not heard.
+    function IsDeviceAvailable(self): boolean
 end
 
 declare extern type Part extends PositionalInstance with
@@ -187,9 +668,44 @@ declare extern type Part extends PositionalInstance with
     Shape: "Box" | "Cylinder" | "Ball" | "Capsule"
     -- Tints the part's material; white (the default) leaves it unchanged.
     Color: Color3
+    -- Surface material by name ("" = plain). Built-in procedural names:
+    -- Plastic, SmoothPlastic, Wood, Concrete, Asphalt, Metal, CorrodedMetal,
+    -- Brick, Cobblestone, Sand, Rock, Slate, Marble, Grass, Fabric, Leather,
+    -- Glass, Ice, Skin, WetConcrete, WetAsphalt, Puddle, NeonCyan,
+    -- NeonMagenta, NeonWarm. When the photographic PBR set is installed
+    -- (tools/fetch_assets.py), its names also work and win over a procedural
+    -- name that matches: Dirt, ForestFloor, LeafLitter, ScatteredLeaves, Mud,
+    -- Gravel, Sand, Grass, GrassDry, Moss, Snow, RockMossy, RockCliff, Bark,
+    -- BarkDark, Concrete, ConcreteWorn, Asphalt, Road, RoadPatched, Brick,
+    -- BrickOld, Cobblestone, PavingStones, Metal, Rust, CorrugatedSteel,
+    -- MetalPlates, RoofTiles, WoodPlanks, WoodFloor, WoodFloorDark, Wood,
+    -- Fabric, Carpet, Leather, Wallpaper, Plaster, PaintedPlaster, Marble,
+    -- Tiles, TilesKitchen. A photographic material loads on first use.
+    Material: string
+    RoughnessOverride: number -- -1 uses the material; otherwise 0..1
     Velocity: Vector3
     AngularVelocity: Vector3
+    -- Surface friction (default 0.5). A contact uses the geometric mean of
+    -- both surfaces' values.
+    Friction: number
+    -- Parts sharing the same non-zero CollisionGroup never collide with one
+    -- another (one figure's own parts, free to overlap); 0 collides normally.
+    CollisionGroup: number
+    -- Category/mask bits: two parts collide only if each one's category is in
+    -- the other's mask (defaults 1 and all bits). Within one CollisionGroup
+    -- that test applies only when both parts set SelfCollide; otherwise the
+    -- group blocks them outright. Gives a figure selective self-collision.
+    -- Parts of two different groups that both set SelfCollide always collide:
+    -- their bits describe each figure's own bones, not other figures.
+    CollisionCategory: number
+    CollisionMask: number
+    SelfCollide: boolean
+    CanCollide: boolean
     BodyMode: BodyMode
+    -- Kinematic parts: move to a world PFrame by the next physics step with
+    -- the velocity that motion implies, so what it moves into is pushed.
+    -- Assigning PFrame instead teleports it with no velocity.
+    function MoveKinematic(self, target: PFrame): ()
     function ApplyImpulse(self, impulse: Vector3, worldPoint: Vector3?): ()
     function ApplyForce(self, force: Vector3, worldPoint: Vector3?): ()
     function SetMass(self, mass: number): ()
@@ -198,6 +714,156 @@ declare extern type Part extends PositionalInstance with
 end
 
 declare extern type Attachment extends PositionalInstance with
+end
+
+-- A model mesh. One with a skin (rigged in Blender, exported as glTF)
+-- deforms with its joints; an Animator under the same rig poses them.
+declare extern type MeshPart extends PositionalInstance with
+    Size: Vector3
+    Color: Color3
+    CanCollide: boolean
+    BodyMode: BodyMode
+    RoughnessOverride: number
+    -- Stable project asset ID (.yorkasset sidecar). Assign to swap the mesh.
+    MeshAsset: string
+    read IsSkinned: boolean
+    function GetJointNames(self): { string }
+    -- Joint frame local to its parent joint, for the current pose.
+    function GetJointPFrame(self, joint: string): PFrame
+    -- Joint frame in the World: attach a weapon or effect to a hand.
+    function GetJointWorldPFrame(self, joint: string): PFrame
+    -- A stable vertex index and its deformed world-space position and normal.
+    function GetClosestSkinVertex(self, point: Vector3): number?
+    function GetSkinVertexWorldPFrame(self, vertex: number): PFrame
+    -- Multiplies a soft world-space patch into the instance's skin color;
+    -- persists as the skeleton moves, until cleared or the mesh is replaced.
+    function PaintSkin(self, point: Vector3, radius: number, tint: Color3, strength: number?): ()
+    function ClearSkinPaint(self): ()
+    -- Hides this skin wherever a garment (a skinned MeshPart on the same
+    -- skeleton) covers it, within `reach` metres outside it (default 0.05),
+    -- so it never shows through the clothes. Returns the vertices hidden.
+    function HideUnder(self, garment: MeshPart, reach: number?): number
+    -- Shows the skin a garment hid again (every garment's when nil).
+    function ShowHidden(self, garment: MeshPart?): ()
+    -- Moves a garment as cloth within the max distance its mesh authors per
+    -- vertex (TEXCOORD_1.x metres; 0 = pinned to the bones), never inside
+    -- its skinned surface. False when the mesh authors none. Settings:
+    -- MaxDistanceScale, Gravity, Damping, Inertia, Shape, Stretch, Compression, Iterations.
+    function EnableCloth(self, settings: { [string]: number }?): boolean
+    function SetClothSettings(self, settings: { [string]: number }): ()
+    function DisableCloth(self): ()
+    -- Snaps the cloth back onto the skinned pose (after a teleport).
+    function ResetCloth(self): ()
+    read ClothParticles: number
+    -- Mean (X) and largest (Y) distance in metres the free cloth sits from
+    -- its skinned pose after the last step.
+    read ClothMotion: Vector3
+    -- Curl a hand whose bind-space joint Y runs from wrist to fingers; direction is -1 or 1.
+    function SetHandCurl(self, joint: string, amount: number, direction: number?): ()
+    -- Poses one joint (procedural aim, IK). An Animator driving the same
+    -- joint writes over it on its next update.
+    function SetJointPFrame(self, joint: string, frame: PFrame): ()
+    function ResetPose(self): ()
+end
+
+-- One playback of an animation clip on an Animator.
+declare extern type AnimationTrack with
+    read Name: string
+    -- Seconds.
+    read Length: number
+    read IsPlaying: boolean
+    TimePosition: number
+    read Speed: number
+    -- The weight blending uses now (fades included) and where it is heading.
+    read WeightCurrent: number
+    read WeightTarget: number
+    Looped: boolean
+    -- Enum.AnimationPriority. Higher priorities take their weight first.
+    Priority: EnumItem
+    -- Fades in over fadeTime seconds (default 0.1). Restarts a stopped track.
+    function Play(self, fadeTime: number?, weight: number?, speed: number?): ()
+    function Stop(self, fadeTime: number?): ()
+    function AdjustWeight(self, weight: number, fadeTime: number?): ()
+    function AdjustSpeed(self, speed: number): ()
+    -- Per-joint mask for layering (a wave over walking): this track's weight
+    -- on a joint is its weight times the mask (0..1; unlisted joints use the
+    -- default, 1 unless SetJointWeights gave one). What it leaves falls
+    -- through to lower priorities and the base pose.
+    function SetJointWeight(self, joint: string, weight: number): ()
+    function SetJointWeights(self, weights: { [string]: number }, default: number?): ()
+    function GetJointWeight(self, joint: string): number
+    -- Stop() or the end of a non-looped clip.
+    read Stopped: Signal
+    read DidLoop: Signal
+    -- Fully faded out after stopping.
+    read Ended: Signal
+end
+
+-- Plays animation clips onto the Instance it is parented to. Clip targets
+-- are matched by name: skinned MeshPart joints, MotorConstraints (driven by
+-- the clip's rotation away from its rest pose), and otherwise positional
+-- Instances such as Parts and Cameras (whose FieldOfView can animate too).
+declare extern type Animator extends YorkInstance with
+    -- From the clips' model space to the rig's, for motors. Blender rigs
+    -- facing -Y export facing +Z; a rig facing -Z wants a half turn about Y.
+    ClipRotation: Quaternion
+    -- "<asset id>" for the first/only clip in a glTF or authored .yorkanim
+    -- asset, "<asset id>#<clip name>" (or "#<index>") for another glTF clip.
+    function LoadAnimation(self, clip: string, name: string?): AnimationTrack
+    function GetPlayingAnimationTracks(self): { AnimationTrack }
+    function StopAll(self, fadeTime: number?): ()
+    -- What the last update wrote for a target (joint or Instance local frame,
+    -- motor target), or nil when nothing animates it. Blend it into your own
+    -- motor control.
+    function GetJointPFrame(self, target: string): PFrame?
+end
+
+-- Motion matching on the skinned MeshPart it is parented to. Each frame it
+-- plays a .yorkmotion database forward and periodically jumps to the frame
+-- that best fits the current pose and the trajectory you set, hiding every
+-- jump with an inertialized blend. It poses the mesh before any Animator, so
+-- Animator tracks layer over it. The MeshPart's PFrame is the character root:
+-- move it yourself and read RootVelocity for what the motion wants.
+declare extern type MotionMatcher extends YorkInstance with
+    Enabled: boolean
+    -- Seconds between searches (default 0.1).
+    SearchInterval: number
+    -- Half-life of a transition's blend, seconds (default 0.1).
+    BlendHalfLife: number
+    -- Database playback rate, 0..4 (default 1).
+    PlaybackSpeed: number
+    -- Read-only.
+    Database: string
+    RootVelocity: Vector3
+    RootYawRate: number
+    CurrentRange: string
+    CurrentFrame: number
+    -- Reads the active range tag; set it with SetRangeTag.
+    RangeTag: string
+    RangeFinished: boolean
+    -- Bit 1: left foot planted, bit 2: right foot planted.
+    Contacts: number
+    LastCost: number
+    Transitions: number
+    BoundJointCount: number
+    -- Seconds ahead of each trajectory point SetTrajectory expects.
+    TrajectoryTimes: { number }
+    -- Only search ranges named "tag/...". "" searches every range.
+    -- Searches only ranges named `tag` or `tag/...`; a tag ending in `*` is a
+    -- raw name prefix ("loco/Neutral_ID*" covers loco/Neutral_ID and its _M).
+    function SetRangeTag(self, tag: string): ()
+    -- Lock to one named range and play it once without searching.
+    -- `startFrame`: frames into the range to begin at (default 0).
+    -- `blend`: ease over from the current pose (inertialized) instead of cutting.
+    function PlayRange(self, name: string, startFrame: number?, blend: boolean?): ()
+    function ClearRangeLock(self): ()
+    function LoadDatabase(self, assetId: string): ()
+    -- Desired future positions and facing directions in the MeshPart's local
+    -- space (x, z used), one per TrajectoryTimes entry.
+    function SetTrajectory(self, positions: { Vector3 }, directions: { Vector3 }): ()
+    function RequestSearch(self): ()
+    -- Jump to a database frame (default 0) with no blend.
+    function Reset(self, frame: number?): ()
 end
 
 declare extern type Constraint extends YorkInstance with
@@ -237,10 +903,212 @@ declare extern type MotorConstraint extends Constraint with
     function SetWorldRotation(self, rotation: Quaternion): ()
 end
 
+-- ---- in-game UI -------------------------------------------------------------
+-- 2D UI lives in ScreenGuis anywhere under game.World. Sizes and positions are
+-- UDim2s: a fraction of the parent plus pixels. AbsolutePosition/AbsoluteSize
+-- are filled by the layout pass after each frame's Heartbeat, so they trail a
+-- property change by one frame. Enums are strings.
+
+export type Vector2 = vector
+export type AutomaticSize = "None" | "X" | "Y" | "XY"
+export type TextXAlignment = "Left" | "Center" | "Right"
+export type TextYAlignment = "Top" | "Center" | "Bottom"
+export type ScaleType = "Stretch" | "Slice" | "Fit" | "Crop"
+export type FillDirection = "Horizontal" | "Vertical"
+export type HorizontalAlignment = "Left" | "Center" | "Right"
+export type VerticalAlignment = "Top" | "Center" | "Bottom"
+export type SortOrder = "LayoutOrder" | "Name"
+
+declare extern type UDim with
+    read Scale: number
+    read Offset: number
+end
+
+declare extern type UDim2 with
+    read X: UDim
+    read Y: UDim
+end
+
+-- Pointer events carry the pointer position in UI pixels.
+declare extern type PointerSignal with
+    function Connect(self, callback: (number, number) -> ()): Connection
+end
+
+declare extern type FocusLostSignal with
+    function Connect(self, callback: (boolean) -> ()): Connection
+end
+
+declare extern type ScreenGui extends YorkInstance with
+    Enabled: boolean
+    -- Higher draws on top.
+    DisplayOrder: number
+end
+
+declare extern type GuiObject extends YorkInstance with
+    Position: UDim2
+    Size: UDim2
+    -- 0..1 of the object's own size that Position refers to.
+    AnchorPoint: Vector2
+    Visible: boolean
+    ZIndex: number
+    LayoutOrder: number
+    ClipsDescendants: boolean
+    -- Takes part in hit testing (buttons, text boxes and scrolling frames are active by default).
+    Active: boolean
+    -- False: no events, matches :disabled in a StyleSheet.
+    Interactable: boolean
+    AutomaticSize: AutomaticSize
+    BackgroundColor3: Color3
+    BackgroundTransparency: number
+    -- Multiplies the alpha of the object and everything below it.
+    Opacity: number
+    -- Space-separated StyleSheet class names.
+    ClassNames: string
+    read AbsolutePosition: Vector2
+    read AbsoluteSize: Vector2
+    -- A left click (or Enter/Space while focused) on a button.
+    read Activated: Signal
+    read MouseButton1Click: Signal
+    read MouseButton2Click: Signal
+    read MouseEnter: PointerSignal
+    read MouseLeave: PointerSignal
+    read MouseMoved: PointerSignal
+    read MouseButton1Down: PointerSignal
+    read MouseButton1Up: PointerSignal
+    read MouseButton2Down: PointerSignal
+    read MouseButton2Up: PointerSignal
+end
+
+declare extern type Frame extends GuiObject with
+end
+
+declare extern type TextGuiObject extends GuiObject with
+    Text: string
+    TextColor3: Color3
+    TextTransparency: number
+    TextSize: number
+    -- A registered font name or a font asset ID.
+    Font: string
+    TextWrapped: boolean
+    TextScaled: boolean
+    TextXAlignment: TextXAlignment
+    TextYAlignment: TextYAlignment
+    read TextBounds: Vector2
+    read TextChanged: Signal
+end
+
+declare extern type TextLabel extends TextGuiObject with
+end
+
+declare extern type TextButton extends TextGuiObject with
+end
+
+declare extern type TextBox extends TextGuiObject with
+    PlaceholderText: string
+    ClearTextOnFocus: boolean
+    read Focused: Signal
+    -- true when Enter submitted the text, false when focus moved away or Escape.
+    read FocusLost: FocusLostSignal
+end
+
+declare extern type ImageGuiObject extends GuiObject with
+    -- Image asset ID; empty draws no image.
+    Image: string
+    ImageColor3: Color3
+    ImageTransparency: number
+    ScaleType: ScaleType
+end
+
+declare extern type ImageLabel extends ImageGuiObject with
+end
+
+declare extern type ImageButton extends ImageGuiObject with
+end
+
+declare extern type ScrollingFrame extends GuiObject with
+    CanvasSize: UDim2
+    CanvasPosition: Vector2
+    read AbsoluteCanvasSize: Vector2
+    ScrollingEnabled: boolean
+    ScrollBarThickness: number
+end
+
+-- Rounds the parent's corners; Scale is a fraction of its shorter side.
+declare extern type UICorner extends YorkInstance with
+    CornerRadius: UDim
+end
+
+-- A border inside the parent's outline.
+declare extern type UIStroke extends YorkInstance with
+    Enabled: boolean
+    Thickness: number
+    Color: Color3
+    Transparency: number
+end
+
+declare extern type UIPadding extends YorkInstance with
+    PaddingLeft: UDim
+    PaddingRight: UDim
+    PaddingTop: UDim
+    PaddingBottom: UDim
+end
+
+-- Stacks the parent's children along one axis.
+declare extern type UIListLayout extends YorkInstance with
+    FillDirection: FillDirection
+    Padding: UDim
+    HorizontalAlignment: HorizontalAlignment
+    VerticalAlignment: VerticalAlignment
+    SortOrder: SortOrder
+end
+
+declare extern type UIGridLayout extends YorkInstance with
+    CellSize: UDim2
+    CellPadding: UDim2
+    FillDirection: FillDirection
+    HorizontalAlignment: HorizontalAlignment
+    VerticalAlignment: VerticalAlignment
+    SortOrder: SortOrder
+end
+
+-- Clamps the parent's size in pixels; a zero MaxSize axis means no maximum.
+declare extern type UISizeConstraint extends YorkInstance with
+    MinSize: Vector2
+    MaxSize: Vector2
+end
+
+declare extern type UIAspectRatioConstraint extends YorkInstance with
+    AspectRatio: number
+    AspectType: "FitWithinMaxSize" | "ScaleWithParentSize"
+    DominantAxis: "Width" | "Height"
+end
+
+declare extern type UiService with
+    -- The drawing surface in UI pixels (the window, or the editor viewport).
+    function GetSurfaceSize(self): Vector2
+    -- The pointer is over an active UI object; game clicks are held back then.
+    function IsPointerOverUi(self): boolean
+    function IsTextBoxFocused(self): boolean
+end
+
+-- Replaces the World at the end of the frame with a saved scenes/<name>.yorkscene.
+-- The request errors immediately if the name is invalid or the scene is missing.
+declare extern type SceneService with
+    function LoadScene(self, name: string): ()
+end
+
 declare extern type RunService with
     read PreSimulation: StepSignal
     read PostSimulation: StepSignal
     read Heartbeat: StepSignal
+    -- After every Animator has posed this frame and before it is rendered.
+    -- Use it for foot IK and other final-pose corrections; writes made in
+    -- Heartbeat are overwritten by the AnimationSystem's update.
+    read PreRender: StepSignal
+    -- Game speed: simulated seconds per real second (1 is real time, 0.5 half
+    -- speed). PreSimulation still receives the fixed step; Heartbeat real time.
+    function SetTimeScale(self, scale: number): ()
+    function GetTimeScale(self): number
 end
 
 declare Vector3: { read new: (x: number, y: number, z: number) -> Vector3 }
@@ -254,6 +1122,14 @@ declare Quaternion: {
 }
 declare PFrame: { read new: (position: Vector3?, rotation: Quaternion?) -> PFrame }
 declare Color3: { read new: (r: number, g: number, b: number) -> Color3 }
+declare UDim: { read new: (scale: number, offset: number) -> UDim }
+declare UDim2: {
+    read new: (xScale: number, xOffset: number, yScale: number, yOffset: number) -> UDim2,
+    read fromScale: (x: number, y: number) -> UDim2,
+    read fromOffset: (x: number, y: number) -> UDim2,
+}
+-- A native vector with Z = 0.
+declare Vector2: { read new: (x: number?, y: number?) -> Vector2 }
 
 declare task: {
     read spawn: (callback: (...any) -> (...any), ...any) -> (),
@@ -326,6 +1202,15 @@ declare Enum: {
         read LockCenter: EnumItem,
         read LockCurrentPosition: EnumItem,
     },
+    read AnimationPriority: {
+        read Core: EnumItem,
+        read Idle: EnumItem,
+        read Movement: EnumItem,
+        read Action: EnumItem,
+        read Action2: EnumItem,
+        read Action3: EnumItem,
+        read Action4: EnumItem,
+    },
     read GamepadAxis: {
         read LeftX: EnumItem,
         read LeftY: EnumItem,
@@ -338,6 +1223,8 @@ declare Enum: {
 
 type InstanceClasses = {
     Instance: YorkInstance,
+    Folder: YorkInstance,
+    Model: Model,
     Part: Part,
     Attachment: Attachment,
     WeldConstraint: WeldConstraint,
@@ -347,6 +1234,35 @@ type InstanceClasses = {
     SpringConstraint: SpringConstraint,
     MotorConstraint: MotorConstraint,
     Light: Light,
+    Sound: Sound,
+    Vignette: Vignette,
+    Animator: Animator,
+    MotionMatcher: MotionMatcher,
+    Terrain: Terrain,
+    Forest: Forest,
+    Grass: Grass,
+    Fluid: Fluid,
+    BloomEffect: BloomEffect,
+    ExposureEffect: ExposureEffect,
+    SunRaysEffect: SunRaysEffect,
+    DepthOfFieldEffect: DepthOfFieldEffect,
+    MotionBlurEffect: MotionBlurEffect,
+    AmbientOcclusionEffect: AmbientOcclusionEffect,
+    ScreenGui: ScreenGui,
+    Frame: Frame,
+    TextLabel: TextLabel,
+    TextButton: TextButton,
+    TextBox: TextBox,
+    ImageLabel: ImageLabel,
+    ImageButton: ImageButton,
+    ScrollingFrame: ScrollingFrame,
+    UICorner: UICorner,
+    UIStroke: UIStroke,
+    UIPadding: UIPadding,
+    UIListLayout: UIListLayout,
+    UIGridLayout: UIGridLayout,
+    UISizeConstraint: UISizeConstraint,
+    UIAspectRatioConstraint: UIAspectRatioConstraint,
 }
 declare Instance: { read new: <T>(className: keyof<InstanceClasses> & T) -> index<InstanceClasses, T> }
 declare game: {
@@ -354,6 +1270,15 @@ declare game: {
     read Camera: Camera?,
     read InputService: InputService?,
     read WindowService: WindowService?,
+    read GraphicsService: GraphicsService?,
+    read Graphics: GraphicsService?,
+    read ShellService: ShellService?,
+    read Net: NetworkService?,
+    read NetworkService: NetworkService?,
     read FileSystem: FileSystem?,
+    read AudioService: AudioService?,
+    read Audio: AudioService?,
+    read UiService: UiService?,
+    read SceneService: SceneService,
     read GetService: (self: any, name: string) -> any,
 }

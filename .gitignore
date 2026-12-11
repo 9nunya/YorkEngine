@@ -45,3 +45,21 @@ build/
 # Compilation database.
 #
 compile_commands.json
+
+# CMake preset build trees.
+out/
+
+# Downloaded CC0 PBR assets (tools/fetch_assets.py)
+/assets/materials/
+/assets/models/
+# Downloaded motion capture (100STYLE, CC BY 4.0); the built .yorkmotion is tracked.
+/assets/mocap/
+/game/projects/*/assets/source/polyhaven/
+
+# ElevenLabs API key for tools/gen_sfx.py (never commit)
+tools/.elevenlabs_key
+/game/projects/*/assets/source/trees/
+
+# agent state and macOS metadata
+.omc/
+.DS_Store

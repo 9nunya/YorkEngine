@@ -1,5 +1,6 @@
 #include "engine/scripting/detail/run_service_bridge.hxx"
 
+#include <cmath>
 #include <memory>
 #include <optional>
 #include <string>
@@ -40,8 +41,9 @@ namespace york::engine {
     class RunServiceBridge::Impl {
     public:
         Impl(lua_State *state, physics::Simulation *simulation, Invoke invoke)
-            : state{state}, invoke{std::move(invoke)}, pre{std::make_shared<Signal>(state)},
-              post{std::make_shared<Signal>(state)}, heartbeatSignal{std::make_shared<Signal>(state)} {
+            : state{state}, simulation{simulation}, invoke{std::move(invoke)}, pre{std::make_shared<Signal>(state)},
+              post{std::make_shared<Signal>(state)}, heartbeatSignal{std::make_shared<Signal>(state)},
+              preRenderSignal{std::make_shared<Signal>(state)} {
             if (simulation) {
                 before = simulation->PreSimulation.connect([this](float delta) { dispatch(*pre, delta); });
                 after = simulation->PostSimulation.connect([this](float delta) { dispatch(*post, delta); });
@@ -63,7 +65,7 @@ namespace york::engine {
                 entry.destroying.disconnect();
                 invalidateSignal(*entry.signal);
             }
-            for (const auto &signal : {pre, post, heartbeatSignal}) invalidateSignal(*signal);
+            for (const auto &signal : {pre, post, heartbeatSignal, preRenderSignal}) invalidateSignal(*signal);
         }
 
         void dispatch(Signal &signal, std::optional<float> delta) {
@@ -107,6 +109,18 @@ namespace york::engine {
             lua_setfield(state, -2, "PostSimulation");
             pushSignal(state, heartbeatSignal);
             lua_setfield(state, -2, "Heartbeat");
+            // After Animators pose the frame, before it is rendered: the hook
+            // for foot IK and other procedural pose corrections.
+            pushSignal(state, preRenderSignal);
+            lua_setfield(state, -2, "PreRender");
+            // RunService:SetTimeScale(scale) / RunService:GetTimeScale(): game
+            // speed, simulated seconds per real second.
+            lua_pushlightuserdata(state, simulation);
+            lua_pushcclosure(state, setTimeScale, "SetTimeScale", 1);
+            lua_setfield(state, -2, "SetTimeScale");
+            lua_pushlightuserdata(state, simulation);
+            lua_pushcclosure(state, getTimeScale, "GetTimeScale", 1);
+            lua_setfield(state, -2, "GetTimeScale");
             lua_setreadonly(state, -1, true);
             lua_getglobal(state, "game");
             lua_pushvalue(state, -2);
@@ -116,11 +130,30 @@ namespace york::engine {
             lua_pop(state, 2);
         }
 
+        static int setTimeScale(lua_State *thread) {
+            auto *sim = static_cast<physics::Simulation *>(lua_tolightuserdata(thread, lua_upvalueindex(1)));
+            // Called with a colon, the RunService table is argument 1.
+            const int arg = lua_istable(thread, 1) ? 2 : 1;
+            const double scale = luaL_checknumber(thread, arg);
+            if (!std::isfinite(scale) || scale < 0.0 || scale > 16.0)
+                luaL_error(thread, "time scale must be between 0 and 16");
+            if (sim) sim->setTimeScale(static_cast<float>(scale));
+            return 0;
+        }
+
+        static int getTimeScale(lua_State *thread) {
+            auto *sim = static_cast<physics::Simulation *>(lua_tolightuserdata(thread, lua_upvalueindex(1)));
+            lua_pushnumber(thread, sim ? sim->timeScale() : 1.0);
+            return 1;
+        }
+
         lua_State *state;
+        physics::Simulation *simulation;
         Invoke invoke;
         std::shared_ptr<Signal> pre;
         std::shared_ptr<Signal> post;
         std::shared_ptr<Signal> heartbeatSignal;
+        std::shared_ptr<Signal> preRenderSignal;
         std::vector<BrokenSignal> brokenSignals;
         Event<float>::Connection before;
         Event<float>::Connection after;
@@ -132,6 +165,7 @@ namespace york::engine {
     RunServiceBridge::~RunServiceBridge() = default;
     void RunServiceBridge::install() { impl_->install(); }
     void RunServiceBridge::heartbeat(float deltaSeconds) { impl_->dispatch(*impl_->heartbeatSignal, deltaSeconds); }
+    void RunServiceBridge::preRender(float deltaSeconds) { impl_->dispatch(*impl_->preRenderSignal, deltaSeconds); }
     void RunServiceBridge::pushBroken(lua_State *thread, Constraint &constraint) { impl_->pushBroken(thread, constraint); }
     std::vector<std::string> RunServiceBridge::takeDiagnostics() { return std::exchange(impl_->diagnostics, {}); }
 }

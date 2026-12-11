@@ -28,6 +28,9 @@ namespace york::engine::physics {
         std::uint32_t mask{~std::uint32_t{0}};
         bool includeSensors{true};
         BodyHandle ignore{};
+        // Non-zero: skip every collider in this CollisionGroup (a figure's
+        // own parts, all at once).
+        std::uint32_t ignoreGroup{0};
     };
 
     struct QueryHit {
@@ -38,6 +41,37 @@ namespace york::engine::physics {
         float distance{};
     };
 
+    // The colliders near a region, gathered once so that many small spheres
+    // (fluid particles) can be tested against a short list instead of every
+    // body in the world. Poses and velocities are copied as of the gather.
+    class ColliderProbe {
+    public:
+        struct Contact {
+            glm::vec3 normal{0.0f, 1.0f, 0.0f}; // out of the solid, toward the sphere
+            float depth{0.0f};                  // how far the sphere is inside it
+            glm::vec3 velocity{0.0f};           // the solid's velocity at the contact
+            BodyHandle body{};
+            bool moving{false};                 // false: a static body that never moves
+        };
+        // The deepest penetration of the sphere into any gathered collider.
+        [[nodiscard]] std::optional<Contact> deepest(glm::vec3 center, float radius) const;
+        [[nodiscard]] std::size_t size() const noexcept { return entries_.size(); }
+
+    private:
+        friend class Simulation;
+        struct Entry {
+            BodyHandle body{};
+            Collider collider{};
+            PFrame pose{};
+            glm::vec3 minimum{0.0f};
+            glm::vec3 maximum{0.0f};
+            glm::vec3 linearVelocity{0.0f};
+            glm::vec3 angularVelocity{0.0f};
+            bool moving{false};
+        };
+        std::vector<Entry> entries_;
+    };
+
     struct ContactEvent {
         BodyHandle a{};
         BodyHandle b{};
@@ -46,6 +80,17 @@ namespace york::engine::physics {
         glm::vec3 point{};
         glm::vec3 normal{};
         bool sensor{};
+    };
+
+    // One body pair's contact over the most recent fixed tick: the normal
+    // impulse the solver applied, summed over every substep and contact point
+    // (N s), at the impulse-weighted contact point. The normal points from A to B.
+    struct ContactImpulse {
+        BodyHandle a{};
+        BodyHandle b{};
+        glm::vec3 point{};
+        glm::vec3 normal{};
+        float normalImpulse{};
     };
 
     struct SimulationDiagnostics {
@@ -72,6 +117,11 @@ namespace york::engine::physics {
         unsigned substeps{8};
         unsigned solverIterations{16};
         unsigned maxStepsPerFrame{16};
+        // Wall-clock seconds advance() may spend ticking in one call; 0 is no
+        // limit. Past it, the time still owed is dropped and the world runs a
+        // little slow for that frame instead of the frame running long, so a
+        // heavy moment never drags the frame rate into a catch-up spiral.
+        float frameBudgetSeconds{0.0f};
         // Includes the caller; one keeps the deterministic scalar reference path.
         unsigned workerCount{1};
         bool useSimd{true};
@@ -94,11 +144,20 @@ namespace york::engine::physics {
         // Wakes every body so a gravity change applies immediately.
         void setGravity(glm::vec3 gravity);
         [[nodiscard]] glm::vec3 gravity() const noexcept;
+        // Simulated seconds per real second in advance(): below 1 is slow
+        // motion, above 1 fast. Each fixed tick is unchanged; only how many
+        // ticks a frame runs changes, so the physics stays identical.
+        void setTimeScale(float scale);
+        [[nodiscard]] float timeScale() const noexcept;
+        // Body pairs in contact during the most recent fixed tick, with the
+        // impulse that kept them apart; pairs below minimumImpulse are omitted.
+        [[nodiscard]] std::vector<ContactImpulse> contactImpulses(float minimumImpulse = 0.0f) const;
         // Calling advance or step recursively from a simulation callback throws
         // std::logic_error; callbacks may change Instances for the next tick.
         void advance(float deltaSeconds);
         void step();
         [[nodiscard]] std::optional<BodyHandle> bodyFor(const PhysicalInstance &instance) const;
+        [[nodiscard]] PhysicalInstance *instance(BodyHandle handle) const noexcept;
         [[nodiscard]] const RigidBody *body(BodyHandle handle) const noexcept;
         [[nodiscard]] std::size_t bodyCount() const noexcept;
         void setLinearVelocity(BodyHandle handle, glm::vec3 velocity);
@@ -112,6 +171,10 @@ namespace york::engine::physics {
                                                           QueryFilter filter = {}) const;
         [[nodiscard]] std::optional<QueryHit> rayCast(glm::vec3 origin, glm::vec3 direction,
                                                        float maxDistance, QueryFilter filter = {}) const;
+        // Every non-sensor collider (matching the filter) whose bounds touch
+        // the box [minimum, maximum].
+        [[nodiscard]] ColliderProbe probeRegion(glm::vec3 minimum, glm::vec3 maximum,
+                                                QueryFilter filter = {}) const;
         // Returns the first surface hit; initial overlaps have distance zero.
         [[nodiscard]] std::optional<QueryHit> sweepSphere(glm::vec3 center, float radius,
             glm::vec3 direction, float maxDistance, QueryFilter filter = {}) const;

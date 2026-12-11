@@ -13,10 +13,39 @@ project(YorkEngine
 # dep setup
 
 list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake")
+include(Platform)
 include(Dependencies)
 
-find_package(glfw3 REQUIRED)
-find_package(glm REQUIRED)
+# GLFW and GLM: the machine's own packages when present (Homebrew, apt,
+# vcpkg), otherwise built from source, so a fresh checkout configures on
+# macOS, Windows and Linux without installing either first. The fetched GLFW
+# is static, so a built game does not need a glfw DLL / .so beside it.
+find_package(glfw3 3.3 QUIET)
+if(NOT glfw3_FOUND)
+  message(STATUS "YorkEngine: building GLFW 3.4 from source")
+  set(GLFW_BUILD_DOCS OFF CACHE BOOL "" FORCE)
+  set(GLFW_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+  set(GLFW_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
+  set(GLFW_INSTALL OFF CACHE BOOL "" FORCE)
+  set(GLFW_LIBRARY_TYPE STATIC CACHE STRING "" FORCE)
+  FetchContent_Declare(york_glfw
+    GIT_REPOSITORY https://github.com/glfw/glfw.git
+    GIT_TAG 3.4
+    GIT_SHALLOW TRUE)
+  FetchContent_MakeAvailable(york_glfw)
+endif()
+
+find_package(glm QUIET)
+if(NOT glm_FOUND)
+  message(STATUS "YorkEngine: fetching GLM 1.0.1")
+  set(GLM_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+  set(GLM_BUILD_INSTALL OFF CACHE BOOL "" FORCE)
+  FetchContent_Declare(york_glm
+    GIT_REPOSITORY https://github.com/g-truc/glm.git
+    GIT_TAG 1.0.1
+    GIT_SHALLOW TRUE)
+  FetchContent_MakeAvailable(york_glm)
+endif()
 
 set(FASTGLTF_ENABLE_INSTALL OFF CACHE BOOL "" FORCE)
 set(FASTGLTF_ENABLE_TESTS OFF CACHE BOOL "" FORCE)
@@ -71,9 +100,68 @@ endif()
 add_library(york_stb_image INTERFACE)
 target_include_directories(york_stb_image INTERFACE "${YORK_STB_INCLUDE_DIR}")
 
+# Audio backend and decoders (wav, flac, mp3, ogg vorbis). miniaudio is one
+# header plus extras/stb_vorbis.c; SOURCE_SUBDIR names a directory without a
+# CMakeLists.txt so only the sources are fetched. The engine compiles the
+# implementation once, in engine/src/audio/miniaudio_impl.cxx.
+FetchContent_Declare(york_miniaudio
+  GIT_REPOSITORY https://github.com/mackron/miniaudio.git
+  GIT_TAG 0.11.26
+  GIT_SHALLOW TRUE
+  SOURCE_SUBDIR york_sources_only)
+FetchContent_MakeAvailable(york_miniaudio)
+add_library(york_miniaudio INTERFACE)
+target_include_directories(york_miniaudio INTERFACE "${york_miniaudio_SOURCE_DIR}")
+
+# Configures only what the packaged game needs (engine + york-player). The
+# editor uses it for a separate Release build of the player runtime.
+option(YORK_PLAYER_ONLY "Build only the engine and the york-player runtime" OFF)
+
+if(NOT YORK_PLAYER_ONLY)
+# Dear ImGui (docking branch). Upstream ships no CMake project, so york-ui
+# compiles the sources it needs straight out of the fetched tree.
+FetchContent_Declare(york_imgui
+  GIT_REPOSITORY https://github.com/ocornut/imgui.git
+  GIT_TAG v1.92.9b-docking
+  GIT_SHALLOW TRUE)
+FetchContent_MakeAvailable(york_imgui)
+
+# Transform gizmos for the editor viewport (D1). Upstream tags are years
+# old, so a reviewed commit is pinned instead. Its own CMake project expects
+# a separate ImGui target, so only the sources are fetched (SOURCE_SUBDIR
+# names a directory without a CMakeLists.txt) and york-ui compiles them.
+FetchContent_Declare(york_imguizmo
+  GIT_REPOSITORY https://github.com/CedricGuillemet/ImGuizmo.git
+  GIT_TAG 105e4fde45e4e74aae8973d98750820ef7aca7e2
+  SOURCE_SUBDIR src)
+FetchContent_MakeAvailable(york_imguizmo)
+
+# Luau editor widget (D1). This fork tags releases against the matching
+# Dear ImGui version.
+FetchContent_Declare(york_imgui_text_edit
+  GIT_REPOSITORY https://github.com/goossens/ImGuiColorTextEdit.git
+  GIT_TAG v1.92.9
+  GIT_SHALLOW TRUE)
+FetchContent_MakeAvailable(york_imgui_text_edit)
+
+# Native open/save/folder dialogs for the editor (macOS NSOpenPanel,
+# Windows IFileDialog, Linux xdg-desktop-portal).
+set(NFD_PORTAL ON CACHE BOOL "" FORCE)
+set(NFD_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+set(NFD_INSTALL OFF CACHE BOOL "" FORCE)
+FetchContent_Declare(york_nfd
+  GIT_REPOSITORY https://github.com/btzy/nativefiledialog-extended.git
+  GIT_TAG v1.4.1
+  GIT_SHALLOW TRUE)
+FetchContent_MakeAvailable(york_nfd)
+endif()
+
 include(CTest)
 
 add_subdirectory(visual)
 add_subdirectory(engine)
 add_subdirectory(game)
-add_subdirectory(editor)
+if(NOT YORK_PLAYER_ONLY)
+  add_subdirectory(york-ui)
+  add_subdirectory(editor)
+endif()

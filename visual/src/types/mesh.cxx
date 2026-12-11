@@ -3,6 +3,7 @@
 #include <limits>
 #include <stdexcept>
 
+
 namespace york::types {
     namespace {
         std::vector<MeshPrimitiveData> validatedPrimitives(
@@ -28,6 +29,29 @@ namespace york::types {
 
     Mesh::Mesh(const MeshData &data, render::Device &device,
                const uint32_t materialIndexOffset)
+        : Mesh{buildMeshLods(data), data, device, materialIndexOffset} {}
+
+    Mesh::Mesh(MeshLodBuild build, const MeshData &data, render::Device &device,
+               const uint32_t materialIndexOffset)
         : primitives_{validatedPrimitives(data, materialIndexOffset)},
-          geometry_{data.vertices, data.indices, device} {}
+          lods_{std::move(build.lods)},
+          geometry_{data.vertices, build.indices, device} {
+        // LOD primitives were copied from the unshifted data; apply the same
+        // material offset LOD 0 got.
+        for (MeshLod &lod : lods_)
+            for (size_t i = 0; i < lod.primitives.size(); ++i)
+                lod.primitives[i].materialIndex = primitives_[i].materialIndex;
+        if (!data.vertices.empty()) {
+            boundsMin_ = boundsMax_ = data.vertices.front().position;
+            for (const Vertex &vertex : data.vertices) {
+                boundsMin_ = glm::min(boundsMin_, vertex.position);
+                boundsMax_ = glm::max(boundsMax_, vertex.position);
+            }
+        }
+    }
+
+    const std::vector<MeshPrimitiveData> &Mesh::primitivesFor(
+        const float scale, const float distance, const float pxPerUnitAtOne, const float maxPixelError) const {
+        return selectMeshLod(primitives_, lods_, scale, distance, pxPerUnitAtOne, maxPixelError);
+    }
 }

@@ -4,6 +4,8 @@
 #include <stdexcept>
 
 #include "engine/core/positional_instance.hxx"
+#include "engine/render/base_part.hxx"
+#include "engine/render/material_library.hxx"
 
 namespace york::engine {
     namespace {
@@ -84,6 +86,13 @@ namespace york::engine {
                 [this, ptr = &instance] { refreshLight(*ptr); });
         }
 
+        entry.vignette = dynamic_cast<VignetteInstance *>(&instance);
+        if (entry.vignette != nullptr) {
+            vignetteOrder_.push_back(&instance);
+            entry.vignetteChanged = entry.vignette->VignetteChanged.connect([this] { rebuildVignettes(); });
+            rebuildVignettes();
+        }
+
         entry.part = dynamic_cast<Part *>(&instance);
         if (entry.part != nullptr) {
             const size_t index = partShapeIndex(entry.part->shape());
@@ -116,12 +125,18 @@ namespace york::engine {
         found->second.classAttributeChanged.disconnect();
         found->second.visualChanged.disconnect();
         found->second.lightChanged.disconnect();
+        found->second.vignetteChanged.disconnect();
         found->second.partShapeChanged.disconnect();
         found->second.worldPFrameChanged.disconnect();
 
         const bool removedRenderable = itemByInstance_.erase(&instance) != 0;
         const bool removedLight = lightByInstance_.erase(&instance) != 0;
+        const bool removedVignette = found->second.vignette != nullptr;
         tracked_.erase(found);
+        if (removedVignette) {
+            std::erase(vignetteOrder_, &instance);
+            rebuildVignettes();
+        }
         if (removedRenderable) {
             std::erase(renderOrder_, &instance);
             rebuildRenderItems();
@@ -139,6 +154,17 @@ namespace york::engine {
         const size_t index = partShapeIndex(found->second.part->shape());
         if (partMeshes_[index])
             found->second.part->setResolvedMesh(*partMeshes_[index]);
+    }
+
+    void VisualScene::resolveMaterialName(Instance &instance) const {
+        auto *part = dynamic_cast<BasePart *>(&instance);
+        if (part == nullptr || part->materialName().empty() || part->materialOverride())
+            return;
+        const MaterialLibrary *library = world_.materialLibrary();
+        if (library == nullptr)
+            return;  // no renderer yet (headless): the name stays for later
+        if (const auto id = library->id(part->materialName()))
+            part->bindMaterialId(*id);
     }
 
     void VisualScene::refreshRenderableCapability(Instance &instance) {
@@ -163,6 +189,7 @@ namespace york::engine {
         if (renderable != nullptr) {
             entry.renderable = renderable;
             renderOrder_.push_back(&instance);
+            resolveMaterialName(instance);
             itemByInstance_[&instance] = renderable->visualTransform();
             entry.visualChanged = renderable->VisualChanged.connect(
                 [this, ptr = &instance] { refreshRenderable(*ptr); });
@@ -174,6 +201,7 @@ namespace york::engine {
         const auto found = tracked_.find(&instance);
         if (found == tracked_.end() || found->second.renderable == nullptr)
             return;
+        resolveMaterialName(instance);
         itemByInstance_[&instance] = found->second.renderable->visualTransform();
         rebuildRenderItems();
     }
@@ -186,21 +214,44 @@ namespace york::engine {
         rebuildLights();
     }
 
-    void VisualScene::rebuildRenderItems() {
+    void VisualScene::buildRenderItems() const {
+        renderItemsDirty_ = false;
         renderItems_.clear();
         renderItems_.reserve(renderOrder_.size());
-        for (Instance *instance : renderOrder_)
-            if (const auto found = itemByInstance_.find(instance);
-                found != itemByInstance_.end())
-                renderItems_.push_back(found->second);
+        for (Instance *instance : renderOrder_) {
+            const auto found = itemByInstance_.find(instance);
+            if (found == itemByInstance_.end())
+                continue;
+            // For an asset-backed MeshPart, MeshId 0 means "no mesh yet" (the
+            // asset is missing, or it was inserted in the editor before import)
+            // and must not be drawn. A primitive Part resolves its mesh from
+            // the scene's shared part meshes, which are unset in headless
+            // contexts, so it is kept regardless of MeshId.
+            const auto tracked = tracked_.find(instance);
+            const bool isPart = tracked != tracked_.end() && tracked->second.part != nullptr;
+            if (!isPart && found->second.mesh.value == 0)
+                continue;
+            renderItems_.push_back(found->second);
+        }
     }
 
-    void VisualScene::rebuildLights() {
+    void VisualScene::buildLights() const {
+        lightsDirty_ = false;
         lights_.clear();
         lights_.reserve(lightOrder_.size());
         for (Instance *instance : lightOrder_)
             if (const auto found = lightByInstance_.find(instance);
                 found != lightByInstance_.end())
                 lights_.push_back(found->second);
+    }
+
+    void VisualScene::rebuildVignettes() {
+        vignettes_.clear();
+        for (Instance *instance : vignetteOrder_) {
+            const auto found = tracked_.find(instance);
+            if (found == tracked_.end() || found->second.vignette == nullptr) continue;
+            if (found->second.vignette->enabled())
+                vignettes_.push_back(found->second.vignette->vignette());
+        }
     }
 }

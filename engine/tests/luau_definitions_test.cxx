@@ -64,6 +64,7 @@ int main() {
             local motor = Instance.new("MotorConstraint")
             motor:SetTarget(PFrame.new(Vector3.new(1, 0, 0), Quaternion.new(1, 0, 0, 0)))
             game:GetService("RunService").Heartbeat:Connect(function(dt: number) part.Name = tostring(dt) end)
+            game.SceneService:LoadScene("Main")
 
             game.World.Gravity = Vector3.new(0, -9.81, 0)
             assert(Enum.KeyCode.Space.Name == "Space")
@@ -115,6 +116,41 @@ int main() {
                 part.Name = tostring(elapsed)
             end)
             task.defer(function() part.Name = "deferred" end)
+
+            local gui = Instance.new("ScreenGui")
+            gui.DisplayOrder = 1
+            local panel = Instance.new("Frame")
+            panel.AnchorPoint = Vector2.new(0.5, 0.5)
+            panel.Position = UDim2.fromScale(0.5, 0.5)
+            panel.Size = UDim2.new(0.4, 0, 0, 120)
+            panel.BackgroundColor3 = Color3.new(0.1, 0.1, 0.1)
+            panel.AutomaticSize = "Y"
+            panel.Parent = gui
+            local corner = Instance.new("UICorner")
+            corner.CornerRadius = UDim.new(0, 8)
+            corner.Parent = panel
+            local list = Instance.new("UIListLayout")
+            list.FillDirection = "Vertical"
+            list.Padding = UDim.new(0, 4)
+            list.Parent = panel
+            local play = Instance.new("TextButton")
+            play.Text = "Play"
+            play.TextXAlignment = "Center"
+            play.Size = UDim2.new(1, 0, 0, 32)
+            play.Parent = panel
+            play.Activated:Connect(function() gui.Enabled = false end)
+            play.MouseEnter:Connect(function(x: number, y: number) play.Text = tostring(x + y) end)
+            local name = Instance.new("TextBox")
+            name.PlaceholderText = "Name"
+            name.FocusLost:Connect(function(submitted: boolean) if submitted then part.Name = name.Text end end)
+            local width: number = panel.AbsoluteSize.x + play.TextBounds.y + panel.Size.X.Offset
+            assert(width >= 0)
+            local ui = game.UiService
+            if ui and ui:IsPointerOverUi() then
+                local surface = ui:GetSurfaceSize()
+                assert(surface.x > 0)
+            end
+            gui.Parent = game.World
         )";
         const auto valid = frontend.check("valid.luau");
         if (!valid.errors.empty()) {
@@ -127,6 +163,12 @@ int main() {
         )";
         const auto invalid = frontend.check("invalid.luau");
         if (invalid.errors.empty()) throw std::runtime_error("invalid motor speed was accepted by the type checker");
+        resolver.source = R"(
+            local label = Instance.new("TextLabel")
+            label.TextXAlignment = "Middle"
+        )";
+        const auto invalidUi = frontend.check("invalid_ui.luau");
+        if (invalidUi.errors.empty()) throw std::runtime_error("an unknown TextXAlignment was accepted by the type checker");
     } catch (const std::exception &error) {
         std::cerr << "LuauDefinitionsTest: " << error.what() << '\n';
         return 1;

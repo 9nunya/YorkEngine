@@ -23,6 +23,9 @@ namespace york::engine {
         std::optional<std::filesystem::path> startupScene;
         std::vector<std::filesystem::path> assetRoots;
         ProjectBuildSettings build;
+        // Strict net mode: scripts may not write a replicated instance they do not own. On unless the
+        // manifest says {"net": {"strict": false}}.
+        bool strictNet{true};
 
         // Reject absolute paths, parent traversal, and symlinks that escape the
         // project root. requireExisting also requires the target to exist.
@@ -40,6 +43,9 @@ namespace york::engine {
         // Validate and save an existing project manifest; never changes its location.
         static void save(const Project &project);
         static void validate(const Project &project);
+        // Stages a runnable copy (manifest, src/, scenes/, assets/) into
+        // `output`; the output may not overlap the project's sources.
+        static void build(const Project &project, const std::filesystem::path &output);
         // Read the validated project entry point without exposing filesystem
         // access inside the Luau sandbox.
         [[nodiscard]] static std::string readEntryScript(const Project &project);

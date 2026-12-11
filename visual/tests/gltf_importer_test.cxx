@@ -1,5 +1,6 @@
 #include <cstdint>
 #include <algorithm>
+#include <cmath>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -278,6 +279,61 @@ namespace {
     }
 }
 
+namespace {
+    // A Draco-compressed skinned triangle, as Blender's "Compression" export
+    // writes one: joints and weights travel inside the Draco stream.
+    [[nodiscard]] std::string skinnedDracoFixture() {
+        draco::TriangleSoupMeshBuilder builder;
+        builder.Start(1);
+        const int positions = builder.AddAttribute(draco::GeometryAttribute::POSITION, 3, draco::DT_FLOAT32);
+        const int joints = builder.AddAttribute(draco::GeometryAttribute::GENERIC, 4, draco::DT_UINT16);
+        const int weights = builder.AddAttribute(draco::GeometryAttribute::GENERIC, 4, draco::DT_FLOAT32);
+        constexpr float p0[3]{0, 0, 0}, p1[3]{1, 0, 0}, p2[3]{0, 1, 0};
+        builder.SetAttributeValuesForFace(positions, draco::FaceIndex(0), p0, p1, p2);
+        constexpr uint16_t j0[4]{0, 0, 0, 0}, j1[4]{0, 1, 0, 0}, j2[4]{1, 0, 0, 0};
+        builder.SetAttributeValuesForFace(joints, draco::FaceIndex(0), j0, j1, j2);
+        // Unnormalized on purpose: the importer normalizes to sum 1.
+        constexpr float w0[4]{1, 0, 0, 0}, w1[4]{1, 3, 0, 0}, w2[4]{2, 0, 0, 0};
+        builder.SetAttributeValuesForFace(weights, draco::FaceIndex(0), w0, w1, w2);
+        auto mesh = builder.Finalize();
+        require(mesh != nullptr, "skinned Draco fixture mesh could not be built");
+        const auto id = [&](const int attribute) { return std::to_string(mesh->attribute(attribute)->unique_id()); };
+
+        draco::Encoder encoder;
+        draco::EncoderBuffer encoded;
+        require(encoder.EncodeMeshToBuffer(*mesh, &encoded).ok(), "skinned Draco fixture encoder failed");
+        std::vector<uint8_t> bytes(encoded.size());
+        std::transform(encoded.data(), encoded.data() + encoded.size(), bytes.begin(),
+            [](const char value) { return static_cast<uint8_t>(value); });
+        const std::string uri = "data:application/octet-stream;base64," + base64Encode(bytes);
+
+        return R"({
+            "asset": {"version": "2.0"},
+            "extensionsUsed": ["KHR_draco_mesh_compression"],
+            "extensionsRequired": ["KHR_draco_mesh_compression"],
+            "scene": 0,
+            "scenes": [{"nodes": [0, 1]}],
+            "nodes": [{"mesh": 0, "skin": 0}, {"name": "Root", "children": [2]}, {"name": "Tip", "translation": [0, 1, 0]}],
+            "skins": [{"joints": [1, 2]}],
+            "meshes": [{"primitives": [{
+                "attributes": {"POSITION": 0, "JOINTS_0": 1, "WEIGHTS_0": 2},
+                "extensions": {"KHR_draco_mesh_compression": {
+                    "bufferView": 0,
+                    "attributes": {"POSITION": )" + id(positions) + R"(, "JOINTS_0": )" + id(joints) +
+                    R"(, "WEIGHTS_0": )" + id(weights) + R"(}
+                }}
+            }]}],
+            "accessors": [
+                {"componentType": 5126, "count": 3, "type": "VEC3", "min": [0, 0, 0], "max": [1, 1, 0]},
+                {"componentType": 5123, "count": 3, "type": "VEC4"},
+                {"componentType": 5126, "count": 3, "type": "VEC4"}
+            ],
+            "bufferViews": [{"buffer": 0, "byteLength": )" + std::to_string(bytes.size()) + R"(}],
+            "buffers": [{"byteLength": )" + std::to_string(bytes.size()) + R"(, "uri": ")" + uri + R"("}]
+        })";
+    }
+}
+
 int main(const int argc, char *argv[]) {
     try {
         if (argc != 3)
@@ -421,6 +477,31 @@ int main(const int argc, char *argv[]) {
                     dracoScene.meshes[0].vertices.size() == 3 &&
                     dracoScene.meshes[0].vertices[1].position == glm::vec3(1, 0, 0),
                     "KHR_draco_mesh_compression geometry was not decoded");
+
+            const std::filesystem::path skinnedDracoPath = scratch / "skinned_draco.gltf";
+            {
+                std::ofstream file{skinnedDracoPath, std::ios::binary};
+                require(file.is_open(), "skinned Draco fixture could not be written");
+                file << skinnedDracoFixture();
+            }
+            const auto skinnedDraco = importer.load(skinnedDracoPath, sceneStride);
+            require(skinnedDraco.skins.size() == 1 && skinnedDraco.skins[0].joints.size() == 2 &&
+                    skinnedDraco.skins[0].joints[1].parent == 0u,
+                    "skinned Draco file lost its skin");
+            const auto &draco = skinnedDraco.meshes.at(0);
+            require(draco.skin.size() == draco.vertices.size(), "Draco skin influences were not decoded");
+            for (std::size_t i = 0; i < draco.vertices.size(); ++i) {
+                const glm::vec3 p = draco.vertices[i].position;
+                const auto &s = draco.skin[i];
+                const auto near = [](const float a, const float b) { return std::abs(a - b) < 1.0e-5f; };
+                if (p == glm::vec3(0, 0, 0))
+                    require(s.joints.x == 0 && near(s.weights.x, 1.0f), "Draco vertex 0 influences");
+                else if (p == glm::vec3(1, 0, 0))
+                    require(s.joints.x == 0 && s.joints.y == 1 && near(s.weights.x, 0.25f) &&
+                            near(s.weights.y, 0.75f), "Draco vertex 1 influences (normalized)");
+                else
+                    require(s.joints.x == 1 && near(s.weights.x, 1.0f), "Draco vertex 2 influences");
+            }
 
             // Line-list primitives are not drawable in this slice.
             FixtureSlots lines = standard;

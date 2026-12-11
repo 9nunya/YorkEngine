@@ -30,7 +30,7 @@ namespace york::engine {
 
     PFrame PositionalInstance::worldPFrame() const {
         for (Instance *ancestor = parent(); ancestor != nullptr; ancestor = ancestor->parent())
-            if (auto *positional = dynamic_cast<PositionalInstance *>(ancestor))
+            if (auto *positional = cast(ancestor))
                 return compose(positional->worldPFrame(), localPFrame_);
         return localPFrame_;
     }
@@ -51,10 +51,12 @@ namespace york::engine {
             return;
 
         std::vector<WorldChange> affected;
-        affected.reserve(descendants().size() + 1);
-        affected.push_back({this, worldPFrame()});
-        for (Instance *descendant : descendants())
-            if (auto *positional = dynamic_cast<PositionalInstance *>(descendant))
+        const std::vector<Instance *> below = descendants();
+        affected.reserve(below.size() + 1);
+        const PFrame oldWorld = worldPFrame();
+        affected.push_back({this, oldWorld});
+        for (Instance *descendant : below)
+            if (auto *positional = cast(descendant))
                 affected.push_back({positional, positional->worldPFrame()});
 
         localPFrame_ = frame;

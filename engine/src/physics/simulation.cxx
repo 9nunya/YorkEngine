@@ -1,8 +1,11 @@
+#include <cstdlib>
+#include <cstdio>
 #include "engine/physics/simulation.hxx"
 
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <glm/gtx/quaternion.hpp>
 #include <stdexcept>
 #include <map>
 #include <set>
@@ -14,6 +17,7 @@
 #include "engine/core/world/world.hxx"
 #include "engine/physics/detail/solver.hxx"
 #include "engine/physics/detail/queries.hxx"
+#include "engine/physics/height_field.hxx"
 #include "engine/physics/instances/physical_instance.hxx"
 #include "engine/physics/instances/attachment.hxx"
 #include "engine/physics/instances/constraints/ball_socket_constraint.hxx"
@@ -37,9 +41,34 @@ namespace york::engine::physics {
         }
 
         bool matchesFilter(const Collider &collider, BodyHandle handle, const QueryFilter &filter) {
-            return handle != filter.ignore && (collider.filter.category & filter.mask) != 0 &&
+            return handle != filter.ignore &&
+                   (filter.ignoreGroup == 0 || collider.filter.group != filter.ignoreGroup) &&
+                   (collider.filter.category & filter.mask) != 0 &&
                    (filter.category & collider.filter.mask) != 0 &&
                    (filter.includeSensors || !collider.filter.sensor);
+        }
+
+        // False only when the segment origin + direction * [0, maxDistance]
+        // (direction normalized), inflated by `inflate`, cannot touch the
+        // collider: a cheap bounding-sphere reject ahead of the exact query.
+        bool mayReach(const Collider &collider, const PFrame &bodyPose, glm::vec3 origin, glm::vec3 direction,
+                      float maxDistance, float inflate) {
+            float radius = 0.0f;
+            if (const auto *sphere = std::get_if<Shapes::Sphere>(&collider.geometry)) {
+                radius = sphere->radius;
+            } else if (const auto *box = std::get_if<Shapes::Box>(&collider.geometry)) {
+                radius = 0.5f * std::sqrt(box->length * box->length + box->width * box->width + box->height * box->height);
+            } else if (const auto *capsule = std::get_if<Shapes::Capsule>(&collider.geometry)) {
+                radius = capsule->radius + 0.5f * capsule->height;
+            } else {
+                return true;
+            }
+            const glm::vec3 center = bodyPose.position + bodyPose.rotation * collider.localPose.position;
+            const float along = glm::clamp(glm::dot(center - origin, direction), 0.0f, maxDistance);
+            const glm::vec3 offset = origin + direction * along - center;
+            // Generous slack so rounding can never reject a true hit.
+            const float reach = (radius + inflate) * 1.001f + 1e-4f;
+            return glm::dot(offset, offset) <= reach * reach;
         }
 
         glm::mat3 worldInverseInertia(const RigidBody &body) {
@@ -63,7 +92,7 @@ namespace york::engine::physics {
 
         PFrame localFrameForWorldPose(const PhysicalInstance &instance, const PFrame &worldPose) {
             for (Instance *parent = instance.parent(); parent != nullptr; parent = parent->parent()) {
-                if (auto *positional = dynamic_cast<PositionalInstance *>(parent))
+                if (auto *positional = PositionalInstance::cast(parent))
                     return compose(positional->worldPFrame().inverse(), worldPose);
             }
             return worldPose;
@@ -79,6 +108,10 @@ namespace york::engine::physics {
             Event<PFrame, PFrame>::Connection transform;
             Event<Instance *>::Connection destroying;
             std::optional<PFrame> kinematicTarget;
+            // Tree depth of this body's instance, recomputed once a tick for
+            // the parents-before-children writeback sort (so the comparator
+            // does not walk the parent chain on every comparison).
+            std::size_t depthScratch{};
         };
 
         struct ConstraintEntry {
@@ -111,28 +144,97 @@ namespace york::engine::physics {
             added = world.DescendantAdded.connect([this](Instance *, Instance *instance) {
                 if (instance == nullptr)
                     return;
+                trackHeightField(*instance);
+                // UI, lights, sounds and the like are nothing to the solver:
+                // they must not cost a constraint pass each (a HUD is hundreds).
+                if (!isPhysical(*instance)) {
+                    movingWithinWorld.erase(instance);
+                    return;
+                }
                 if (movingWithinWorld.erase(instance) != 0) {
                     const auto id = instanceIds.find(instance);
                     if (id != instanceIds.end()) {
                         Entry &entry = entries.at(id->second);
                         entry.body.worldPose = entry.instance->worldPFrame();
+                        staticMoved(id->second, entry.body);
                         invalidateContacts(entry.body);
                     }
                 } else {
                     track(*instance);
                 }
-                invalidateConstraintSnapshots(*instance);
+                if (dynamic_cast<Attachment *>(instance)) invalidateConstraintSnapshots(*instance);
                 wakeConstraints();
             });
             removing = world.DescendantRemoving.connect([this](Instance *, Instance *instance) {
-                if (instance != nullptr) {
-                    invalidateConstraintSnapshots(*instance);
+                if (instance != nullptr)
+                    if (const auto *field = dynamic_cast<const HeightFieldSource *>(instance))
+                        std::erase(heightFields, field);
+                if (instance != nullptr && isPhysical(*instance)) {
+                    if (dynamic_cast<Attachment *>(instance)) invalidateConstraintSnapshots(*instance);
                     wakeConstraints();
                     if (!movingWithinWorld.contains(instance)) untrack(*instance);
                 }
             });
-            for (Instance *instance : world.descendants())
+            for (Instance *instance : world.descendants()) {
+                trackHeightField(*instance);
                 track(*instance);
+            }
+            terrainBody.mode = BodyMode::Static;
+        }
+
+        void trackHeightField(Instance &instance) {
+            const auto *field = dynamic_cast<const HeightFieldSource *>(&instance);
+            if (field != nullptr && std::find(heightFields.begin(), heightFields.end(), field) == heightFields.end())
+                heightFields.push_back(field);
+        }
+
+        // Ground under every dynamic collider: a thin static box on the
+        // surface's tangent plane, sized past the collider's footprint. The
+        // highest field wins where fields overlap. Collider slots follow the
+        // stable body order, so contact warm starting matches tick to tick.
+        void layTerrain(const std::vector<std::uint64_t> &order) {
+            terrainBody.colliders.clear();
+            if (heightFields.empty())
+                return;
+            constexpr float thickness = 1.0f;
+            constexpr float reach = 0.35f; // how far above the ground a collider is still given a patch
+            for (const std::uint64_t id : order) {
+                const RigidBody &body = entries.at(id).body;
+                if (body.mode != BodyMode::Dynamic)
+                    continue;
+                for (const Collider &collider : body.colliders) {
+                    if (collider.filter.sensor)
+                        continue;
+                    const detail::Aabb box = detail::bounds(collider, body.worldPose);
+                    const glm::vec3 centre = (box.minimum + box.maximum) * 0.5f;
+                    float height = 0.0f;
+                    glm::vec3 normal{0.0f, 1.0f, 0.0f};
+                    float friction = 0.8f;
+                    bool found = false;
+                    for (const HeightFieldSource *field : heightFields) {
+                        float h;
+                        glm::vec3 n;
+                        if (field->sampleSurface(centre.x, centre.z, h, n) && (!found || h > height)) {
+                            height = h;
+                            normal = glm::length(n) > 1e-6f ? glm::normalize(n) : glm::vec3{0.0f, 1.0f, 0.0f};
+                            friction = field->surfaceFriction();
+                            found = true;
+                        }
+                    }
+                    if (!found || box.minimum.y > height + reach)
+                        continue;
+                    const float footprint = std::max(box.maximum.x - box.minimum.x, box.maximum.z - box.minimum.z) + 0.6f;
+                    Collider patch;
+                    // Box is {length (x), width (z), height (y)}: the slab is
+                    // `thickness` deep so its top face lies on the surface.
+                    patch.geometry = Shapes::Box{.length = footprint, .width = footprint, .height = thickness};
+                    const glm::vec3 surface{centre.x, height, centre.z};
+                    const glm::quat tilt = glm::rotation(glm::vec3{0.0f, 1.0f, 0.0f}, normal);
+                    patch.localPose = PFrame{surface - normal * (thickness * 0.5f), tilt};
+                    patch.material.friction = friction;
+                    terrainBody.colliders.push_back(std::move(patch));
+                }
+            }
         }
 
         ~Impl() {
@@ -172,8 +274,12 @@ namespace york::engine::physics {
                     AttachmentEntry entry;
                     entry.transform = attachment->WorldPFrameChanged.connect([this, attachment](PFrame, PFrame) {
                         if (writing == 0) {
+                            // Only the constraints that use this attachment
+                            // need refreshing and waking. Waking every
+                            // constraint in the world for every attachment on
+                            // a moved body made a ragdoll reset quadratic.
                             invalidateConstraintSnapshots(*attachment);
-                            wakeConstraints();
+                            wakeConstraintsUsing(*attachment);
                         }
                     });
                     entry.localTransform = attachment->PFrameChanged.connect([this, attachment](PFrame, PFrame) {
@@ -203,6 +309,7 @@ namespace york::engine::physics {
                     return;
                 found->second.body.worldPose = frame;
                 found->second.kinematicTarget.reset();
+                staticMoved(id, found->second.body);
                 invalidateContacts(found->second.body);
             });
             entry.destroying = physical->Destroying.connect([this, physical](Instance *) {
@@ -211,34 +318,45 @@ namespace york::engine::physics {
             ids.emplace(physical, id);
             instanceIds.emplace(&instance, id);
             entries.emplace(id, std::move(entry));
+            ++queryVersion;
         }
 
         void invalidateContacts(RigidBody &body) {
             // A removed or edited support must wake its former contact island.
             body.sleeping = false;
             body.sleepTime = 0.0f;
+            // Everything reachable from `body` through contacts and enabled
+            // constraints, stepping only onto dynamic bodies. One adjacency
+            // build and a breadth-first walk: repeating full passes until
+            // nothing changed cost a pass per link of the longest chain, for
+            // every body edited (a ragdoll reset edits dozens).
+            std::unordered_map<const RigidBody *, std::vector<const RigidBody *>> links;
+            const auto link = [&links](const RigidBody *from, const RigidBody *to) {
+                if (to->mode == BodyMode::Dynamic) links[from].push_back(to);
+            };
+            for (const detail::Contact &contact : contactCache) {
+                link(contact.a, contact.b);
+                link(contact.b, contact.a);
+            }
+            for (const auto &[id, joint] : constraintEntries) {
+                (void)id;
+                if (!joint.instance->enabled()) continue;
+                const auto a = entries.find(joint.bodyA);
+                const auto b = entries.find(joint.bodyB);
+                if (a == entries.end() || b == entries.end()) continue;
+                link(&a->second.body, &b->second.body);
+                link(&b->second.body, &a->second.body);
+            }
             std::unordered_set<const RigidBody *> affected{&body};
-            bool changed;
-            do {
-                changed = false;
-                for (const detail::Contact &contact : contactCache) {
-                    if (affected.contains(contact.a) && contact.b->mode == BodyMode::Dynamic &&
-                        affected.insert(contact.b).second) changed = true;
-                    if (affected.contains(contact.b) && contact.a->mode == BodyMode::Dynamic &&
-                        affected.insert(contact.a).second) changed = true;
-                }
-                for (const auto &[id, joint] : constraintEntries) {
-                    (void)id;
-                    if (!joint.instance->enabled()) continue;
-                    const auto a = entries.find(joint.bodyA);
-                    const auto b = entries.find(joint.bodyB);
-                    if (a == entries.end() || b == entries.end()) continue;
-                    if (affected.contains(&a->second.body) && b->second.body.mode == BodyMode::Dynamic &&
-                        affected.insert(&b->second.body).second) changed = true;
-                    if (affected.contains(&b->second.body) && a->second.body.mode == BodyMode::Dynamic &&
-                        affected.insert(&a->second.body).second) changed = true;
-                }
-            } while (changed);
+            std::vector<const RigidBody *> frontier{&body};
+            while (!frontier.empty()) {
+                const RigidBody *next = frontier.back();
+                frontier.pop_back();
+                const auto found = links.find(next);
+                if (found == links.end()) continue;
+                for (const RigidBody *other : found->second)
+                    if (affected.insert(other).second) frontier.push_back(other);
+            }
             for (auto &[id, entry] : entries) {
                 if (affected.contains(&entry.body)) {
                     entry.body.sleeping = false;
@@ -282,6 +400,8 @@ namespace york::engine::physics {
             entry.transform.disconnect();
             entry.destroying.disconnect();
             entries.erase(id);
+            movedStatics.erase(id);
+            ++queryVersion;
             ids.erase(physical);
             instanceIds.erase(found);
             movingWithinWorld.erase(&instance);
@@ -296,9 +416,81 @@ namespace york::engine::physics {
             return found == ids.end() ? 0 : found->second;
         }
 
+        // Bodies, attachments and constraints: the instances the solver tracks.
+        static bool isPhysical(const Instance &instance) {
+            return dynamic_cast<const PhysicalInstance *>(&instance) != nullptr ||
+                   dynamic_cast<const Attachment *>(&instance) != nullptr ||
+                   dynamic_cast<const Constraint *>(&instance) != nullptr;
+        }
+
+        // Waking is queued and done once per tick (flushWakes): each wake walks
+        // the whole contact and constraint graph, and building or tearing down
+        // a ragdoll asks for thousands of them in one script call.
         void wakeBody(std::uint64_t id) {
-            const auto found = entries.find(id);
-            if (found != entries.end()) invalidateContacts(found->second.body);
+            if (id != 0 && entries.contains(id)) pendingWakes.insert(id);
+        }
+
+        void flushWakes() {
+            if (pendingWakes.empty())
+                return;
+            std::unordered_set<const RigidBody *> seeds;
+            for (const std::uint64_t id : pendingWakes) {
+                const auto found = entries.find(id);
+                if (found != entries.end()) seeds.insert(&found->second.body);
+            }
+            pendingWakes.clear();
+            if (seeds.empty())
+                return;
+            // Bodies already awake keep their island awake by themselves (the
+            // tick propagates activity along constraints and contacts): only a
+            // sleeping one needs the walk. Their cached contacts still go, as
+            // they always did when woken.
+            bool anySleeping = false;
+            for (const RigidBody *seed : seeds) anySleeping = anySleeping || seed->sleeping;
+            if (!anySleeping) {
+                std::erase_if(contactCache, [&seeds](const detail::Contact &contact) {
+                    return seeds.contains(contact.a) || seeds.contains(contact.b);
+                });
+                return;
+            }
+            // As invalidateContacts, from every seed at once: one adjacency
+            // build and one breadth-first walk.
+            std::unordered_map<const RigidBody *, std::vector<const RigidBody *>> links;
+            const auto link = [&links](const RigidBody *from, const RigidBody *to) {
+                if (to->mode == BodyMode::Dynamic) links[from].push_back(to);
+            };
+            for (const detail::Contact &contact : contactCache) {
+                link(contact.a, contact.b);
+                link(contact.b, contact.a);
+            }
+            for (const auto &[id, joint] : constraintEntries) {
+                (void)id;
+                if (!joint.instance->enabled()) continue;
+                const auto a = entries.find(joint.bodyA);
+                const auto b = entries.find(joint.bodyB);
+                if (a == entries.end() || b == entries.end()) continue;
+                link(&a->second.body, &b->second.body);
+                link(&b->second.body, &a->second.body);
+            }
+            std::unordered_set<const RigidBody *> affected{seeds};
+            std::vector<const RigidBody *> frontier{seeds.begin(), seeds.end()};
+            while (!frontier.empty()) {
+                const RigidBody *next = frontier.back();
+                frontier.pop_back();
+                const auto found = links.find(next);
+                if (found == links.end()) continue;
+                for (const RigidBody *other : found->second)
+                    if (affected.insert(other).second) frontier.push_back(other);
+            }
+            for (auto &[id, entry] : entries) {
+                if (affected.contains(&entry.body)) {
+                    entry.body.sleeping = false;
+                    entry.body.sleepTime = 0.0f;
+                }
+            }
+            std::erase_if(contactCache, [&seeds](const detail::Contact &contact) {
+                return seeds.contains(contact.a) || seeds.contains(contact.b);
+            });
         }
 
         void wakeConstraint(const ConstraintEntry &entry) {
@@ -313,6 +505,14 @@ namespace york::engine::physics {
                 (void)id;
                 if (entry.instance->attachmentA() == &changed || entry.instance->attachmentB() == &changed)
                     ++entry.revision;
+            }
+        }
+
+        void wakeConstraintsUsing(const Instance &attachment) {
+            for (const auto &[id, entry] : constraintEntries) {
+                (void)id;
+                if (entry.instance->attachmentA() == &attachment || entry.instance->attachmentB() == &attachment)
+                    wakeConstraint(entry);
             }
         }
 
@@ -343,31 +543,38 @@ namespace york::engine::physics {
             joint.collideConnected = source.collideConnected();
             joint.breakForce = source.breakForce();
             joint.breakTorque = source.breakTorque();
-            if (auto *ball = dynamic_cast<BallSocketConstraint *>(&source)) {
+            // The kind says which class it is: no cast chain per constraint per tick.
+            const ConstraintKind kind = joint.kind;
+            if (kind == ConstraintKind::BallSocket) {
+                auto *ball = static_cast<BallSocketConstraint *>(&source);
                 joint.limitsEnabled = ball->limitsEnabled();
                 joint.maxSwing = ball->maxSwing();
                 joint.lowerLimit = ball->lowerTwist();
                 joint.upperLimit = ball->upperTwist();
-            } else if (auto *hinge = dynamic_cast<HingeConstraint *>(&source)) {
+            } else if (kind == ConstraintKind::Hinge) {
+                auto *hinge = static_cast<HingeConstraint *>(&source);
                 joint.motorEnabled = hinge->motorEnabled();
                 joint.motorSpeed = hinge->motorSpeed();
                 joint.maxTorque = hinge->maxTorque();
                 joint.limitsEnabled = hinge->limitsEnabled();
                 joint.lowerLimit = hinge->lowerLimit();
                 joint.upperLimit = hinge->upperLimit();
-            } else if (auto *prismatic = dynamic_cast<PrismaticConstraint *>(&source)) {
+            } else if (kind == ConstraintKind::Prismatic) {
+                auto *prismatic = static_cast<PrismaticConstraint *>(&source);
                 joint.motorEnabled = prismatic->motorEnabled();
                 joint.motorSpeed = prismatic->motorSpeed();
                 joint.maxForce = prismatic->maxForce();
                 joint.limitsEnabled = prismatic->limitsEnabled();
                 joint.lowerLimit = prismatic->lowerLimit();
                 joint.upperLimit = prismatic->upperLimit();
-            } else if (auto *spring = dynamic_cast<SpringConstraint *>(&source)) {
+            } else if (kind == ConstraintKind::Spring) {
+                auto *spring = static_cast<SpringConstraint *>(&source);
                 joint.restLength = spring->restLength();
                 joint.stiffness = spring->stiffness();
                 joint.damping = spring->damping();
                 joint.maxForce = spring->maxForce();
-            } else if (auto *motor = dynamic_cast<MotorConstraint *>(&source)) {
+            } else if (kind == ConstraintKind::Motor) {
+                auto *motor = static_cast<MotorConstraint *>(&source);
                 joint.target = motor->target();
                 joint.maxForce = motor->maxForce();
                 joint.maxTorque = motor->maxTorque();
@@ -389,6 +596,7 @@ namespace york::engine::physics {
             next.force = entry.body.force;
             next.torque = entry.body.torque;
             entry.body = std::move(next);
+            ++queryVersion;
             if (entry.body.mode != BodyMode::Kinematic)
                 entry.kinematicTarget.reset();
         }
@@ -407,7 +615,7 @@ namespace york::engine::physics {
             bodies.reserve(order.size());
             for (const std::uint64_t id : order)
                 bodies.push_back(&entries.at(id).body);
-            for (const auto &[first, second] : detail::candidatePairs(bodies, settings.useSimd)) {
+            for (const auto &[first, second] : detail::candidatePairs(bodies, settings.useSimd, false)) {
                 if (suppressed.contains({order[first], order[second]})) continue;
                 const auto a = entries.find(order[first]);
                 const auto b = entries.find(order[second]);
@@ -415,8 +623,7 @@ namespace york::engine::physics {
                         const auto &colliderA = a->second.body.colliders[indexA];
                         for (std::size_t indexB = 0; indexB < b->second.body.colliders.size(); ++indexB) {
                             const auto &colliderB = b->second.body.colliders[indexB];
-                            if (!(colliderA.filter.category & colliderB.filter.mask) ||
-                                !(colliderB.filter.category & colliderA.filter.mask))
+                            if (!filtersCollide(colliderA.filter, colliderB.filter))
                                 continue;
                             detail::ShapeContact hit;
                             if (!detail::intersect(colliderA, a->second.body.worldPose,
@@ -454,12 +661,15 @@ namespace york::engine::physics {
                 ~TickGuard() { active = false; }
             } guard{ticking};
             owner.PreSimulation.fire(settings.fixedTimeStep);
+            flushWakes();
+            tickContacts.clear();
             const auto tickStart = std::chrono::steady_clock::now();
             detail::SolverDiagnostics solverDiagnostics;
             diagnostics = {};
             diagnostics.bodies = entries.size();
             // Stable ID order makes the solver independent of unordered-map iteration order.
-            std::vector<std::uint64_t> order;
+            std::vector<std::uint64_t> &order = tickOrder;
+            order.clear();
             order.reserve(entries.size());
             for (const auto &[id, entry] : entries) {
                 (void)entry;
@@ -467,10 +677,14 @@ namespace york::engine::physics {
             }
             std::sort(order.begin(), order.end());
 
-            std::vector<detail::SolverBody> solverBodies;
-            solverBodies.reserve(order.size());
+            std::vector<detail::SolverBody> &solverBodies = tickSolverBodies;
+            solverBodies.clear();
+            solverBodies.reserve(order.size() + 1);
             for (std::uint64_t id : order)
                 solverBodies.push_back({&entries.at(id).body});
+            layTerrain(order);
+            if (!terrainBody.colliders.empty())
+                solverBodies.push_back({&terrainBody});
             for (std::uint64_t id : order) {
                 Entry &entry = entries.at(id);
                 if (entry.body.mode != BodyMode::Kinematic)
@@ -496,12 +710,14 @@ namespace york::engine::physics {
             const float deltaTime = settings.fixedTimeStep / static_cast<float>(settings.substeps);
             // Solver snapshots are used during the substeps only. Instance callbacks
             // are delivered later, so destroying an endpoint cannot invalidate a pass.
-            std::vector<std::pair<std::uint64_t, detail::SolverConstraint>> snapshots;
+            std::vector<std::pair<std::uint64_t, detail::SolverConstraint>> &snapshots = tickSnapshots;
+            snapshots.clear();
             snapshots.reserve(constraintEntries.size());
             for (auto &[id, entry] : constraintEntries)
                 if (auto joint = makeConstraint(entry)) snapshots.emplace_back(id, *joint);
             diagnostics.activeConstraints = snapshots.size();
-            std::vector<detail::SolverConstraint *> constraints;
+            std::vector<detail::SolverConstraint *> &constraints = tickConstraints;
+            constraints.clear();
             constraints.reserve(snapshots.size());
             for (auto &[id, joint] : snapshots) {
                 (void)id;
@@ -535,6 +751,15 @@ namespace york::engine::physics {
                 detail::simulateSubstep(solverBodies, settings.gravity, deltaTime,
                                         settings.solverIterations, contactCache, solverDiagnostics, constraints,
                                         *workers, settings.useSimd);
+                // A substep's cached impulse is the net impulse it applied
+                // (warm start plus corrections), so the tick's total is their sum.
+                for (const detail::Contact &contact : contactCache) {
+                    if (contact.normalImpulse <= 0.0f) continue;
+                    TickContact &total = tickContacts[{contact.a, contact.b}];
+                    total.impulse += contact.normalImpulse;
+                    total.weightedPoint += contact.point * contact.normalImpulse;
+                    total.weightedNormal += contact.normal * contact.normalImpulse;
+                }
                 for (auto &[id, joint] : snapshots) {
                     (void)id;
                     if (!joint.broken) {
@@ -602,8 +827,14 @@ namespace york::engine::physics {
 
             // Write parents before children so each local pose is calculated against
             // its parent's final world pose, regardless of body creation order.
+            // The depth is walked once per body here and read by the comparator,
+            // rather than re-walked each of the sort's O(n log n) comparisons.
+            for (std::uint64_t id : order) {
+                Entry &entry = entries.at(id);
+                entry.depthScratch = treeDepth(*entry.instance);
+            }
             std::stable_sort(order.begin(), order.end(), [this](std::uint64_t left, std::uint64_t right) {
-                return treeDepth(*entries.at(left).instance) < treeDepth(*entries.at(right).instance);
+                return entries.at(left).depthScratch < entries.at(right).depthScratch;
             });
             for (std::uint64_t id : order) {
                 const auto found = entries.find(id);
@@ -639,18 +870,24 @@ namespace york::engine::physics {
             // Event callbacks during transform propagation may have removed bodies.
             std::erase_if(order, [this](std::uint64_t id) { return !entries.contains(id); });
             std::sort(order.begin(), order.end());
-            // Rebuild filtering from live Instances: writeback and Broken listeners
-            // may have reconfigured, removed, or replaced a constraint.
-            std::set<std::pair<std::uint64_t, std::uint64_t>> suppressed;
-            for (const auto &[id, entry] : constraintEntries) {
-                (void)id;
-                const Constraint &joint = *entry.instance;
-                if (!joint.enabled() || joint.collideConnected()) continue;
-                const auto a = attachmentBody(joint.attachmentA());
-                const auto b = attachmentBody(joint.attachmentB());
-                if (a && b && a != b) suppressed.emplace(std::min(a, b), std::max(a, b));
+            // The pass runs its own narrowphase: skip it while nobody listens.
+            if (owner.ContactBegin.hasListeners() || owner.ContactPersist.hasListeners() ||
+                owner.ContactEnd.hasListeners()) {
+                // Rebuild filtering from live Instances: writeback and Broken listeners
+                // may have reconfigured, removed, or replaced a constraint.
+                std::set<std::pair<std::uint64_t, std::uint64_t>> suppressed;
+                for (const auto &[id, entry] : constraintEntries) {
+                    (void)id;
+                    const Constraint &joint = *entry.instance;
+                    if (!joint.enabled() || joint.collideConnected()) continue;
+                    const auto a = attachmentBody(joint.attachmentA());
+                    const auto b = attachmentBody(joint.attachmentB());
+                    if (a && b && a != b) suppressed.emplace(std::min(a, b), std::max(a, b));
+                }
+                dispatchContactEvents(order, suppressed);
+            } else {
+                activeContacts.clear();
             }
-            dispatchContactEvents(order, suppressed);
             diagnostics.candidatePairs = solverDiagnostics.candidatePairs;
             diagnostics.contactPoints = solverDiagnostics.contactPoints;
             diagnostics.maxPenetration = solverDiagnostics.maxPenetration;
@@ -663,10 +900,28 @@ namespace york::engine::physics {
 
         Simulation &owner;
         World &world;
+        // Ground surfaces (terrain) and the static body carrying their
+        // per-tick contact patches (layTerrain).
+        std::vector<const HeightFieldSource *> heightFields;
+        RigidBody terrainBody;
         SimulationSettings settings;
         SimulationDiagnostics diagnostics;
         std::unique_ptr<detail::Workers> workers;
         float accumulator{};
+        float timeScale{1.0f};
+        struct TickContact {
+            float impulse{};
+            glm::vec3 weightedPoint{};
+            glm::vec3 weightedNormal{};
+        };
+        std::map<std::pair<const RigidBody *, const RigidBody *>, TickContact> tickContacts;
+        // Solver setup scratch, reused every tick so the steady-state step (an
+        // unchanged set of bodies and constraints) allocates nothing: cleared
+        // and refilled, keeping their capacity between ticks.
+        std::vector<std::uint64_t> tickOrder;
+        std::vector<detail::SolverBody> tickSolverBodies;
+        std::vector<std::pair<std::uint64_t, detail::SolverConstraint>> tickSnapshots;
+        std::vector<detail::SolverConstraint *> tickConstraints;
         bool ticking{};
         std::uint64_t nextId{1};
         std::uint64_t nextConstraintId{1};
@@ -677,7 +932,117 @@ namespace york::engine::physics {
         std::unordered_map<PhysicalInstance *, std::uint64_t> ids;
         std::unordered_map<Instance *, std::uint64_t> instanceIds;
         std::unordered_map<std::uint64_t, Entry> entries;
+        // Spatial index for ray and sphere queries. Fighters cast many short
+        // rays (feet, ground, gaps) every tick; testing every collider in a
+        // world of thousands of static props made each ray O(bodies). Static
+        // colliders live in an xz grid rebuilt lazily when any static body
+        // (or the set of bodies) changes; moving bodies and oversize statics
+        // are tested every query. The answer is the minimum over (distance,
+        // body id) either way, so it does not depend on what is visited first.
+        struct QueryItem { const Entry *entry; std::uint64_t id; std::size_t collider; };
+        struct QueryGrid {
+            std::uint64_t version{0};
+            std::vector<QueryItem> gridded;
+            std::vector<QueryItem> loose;
+            std::unordered_map<std::uint64_t, std::vector<std::uint32_t>> cells;
+            std::vector<std::uint32_t> stamp;
+            std::uint32_t pass{0};
+        };
+        static constexpr float kQueryCell = 8.0f;
+        std::uint64_t queryVersion{1};
+        // Statics a script keeps moving (anchored parts posed each frame):
+        // tested every query with their live pose instead of being gridded,
+        // so moving them never forces a rebuild after the first time.
+        std::unordered_set<std::uint64_t> movedStatics;
+        void staticMoved(const std::uint64_t id, const RigidBody &body) {
+            if (body.mode == BodyMode::Static && movedStatics.insert(id).second)
+                ++queryVersion;
+        }
+        mutable QueryGrid queryGrid;
+
+        static std::uint64_t cellKey(const int x, const int z) {
+            return (static_cast<std::uint64_t>(static_cast<std::uint32_t>(x)) << 32) |
+                   static_cast<std::uint32_t>(z);
+        }
+
+        const QueryGrid &grid() const {
+            QueryGrid &g = queryGrid;
+            if (g.version == queryVersion)
+                return g;
+            g.version = queryVersion;
+            g.gridded.clear();
+            g.loose.clear();
+            g.cells.clear();
+            for (const auto &[id, entry] : entries) {
+                for (std::size_t index = 0; index < entry.body.colliders.size(); ++index) {
+                    const QueryItem item{&entry, id, index};
+                    if (entry.body.mode != BodyMode::Static || movedStatics.contains(id)) {
+                        g.loose.push_back(item);
+                        continue;
+                    }
+                    const detail::Aabb box = detail::bounds(entry.body.colliders[index], entry.body.worldPose);
+                    if (!finite(box.minimum) || !finite(box.maximum)) {
+                        g.loose.push_back(item);
+                        continue;
+                    }
+                    const int x0 = static_cast<int>(std::floor(box.minimum.x / kQueryCell));
+                    const int x1 = static_cast<int>(std::floor(box.maximum.x / kQueryCell));
+                    const int z0 = static_cast<int>(std::floor(box.minimum.z / kQueryCell));
+                    const int z1 = static_cast<int>(std::floor(box.maximum.z / kQueryCell));
+                    if (static_cast<long long>(x1 - x0 + 1) * (z1 - z0 + 1) > 64) {
+                        g.loose.push_back(item);
+                        continue;
+                    }
+                    const auto slot = static_cast<std::uint32_t>(g.gridded.size());
+                    g.gridded.push_back(item);
+                    for (int x = x0; x <= x1; ++x)
+                        for (int z = z0; z <= z1; ++z)
+                            g.cells[cellKey(x, z)].push_back(slot);
+                }
+            }
+            g.stamp.assign(g.gridded.size(), 0);
+            g.pass = 0;
+            return g;
+        }
+
+        // Calls visit(id, entry, colliderIndex) for every collider that may
+        // touch the swept box [lo, hi] (each at most once), or for every
+        // collider when the box spans too many cells to be worth it.
+        template <typename Visit>
+        void forCandidates(const glm::vec3 lo, const glm::vec3 hi, Visit &&visit) const {
+            const QueryGrid &g = grid();
+            for (const QueryItem &item : g.loose)
+                visit(item.id, *item.entry, item.collider);
+            const int x0 = static_cast<int>(std::floor(lo.x / kQueryCell));
+            const int x1 = static_cast<int>(std::floor(hi.x / kQueryCell));
+            const int z0 = static_cast<int>(std::floor(lo.z / kQueryCell));
+            const int z1 = static_cast<int>(std::floor(hi.z / kQueryCell));
+            if (!finite(lo) || !finite(hi) || static_cast<long long>(x1 - x0 + 1) * (z1 - z0 + 1) > 256) {
+                for (const QueryItem &item : g.gridded)
+                    visit(item.id, *item.entry, item.collider);
+                return;
+            }
+            QueryGrid &m = queryGrid;
+            if (++m.pass == 0) {
+                std::fill(m.stamp.begin(), m.stamp.end(), 0u);
+                m.pass = 1;
+            }
+            for (int x = x0; x <= x1; ++x)
+                for (int z = z0; z <= z1; ++z) {
+                    const auto found = g.cells.find(cellKey(x, z));
+                    if (found == g.cells.end())
+                        continue;
+                    for (const std::uint32_t slot : found->second) {
+                        if (m.stamp[slot] == m.pass)
+                            continue;
+                        m.stamp[slot] = m.pass;
+                        const QueryItem &item = g.gridded[slot];
+                        visit(item.id, *item.entry, item.collider);
+                    }
+                }
+        }
         std::unordered_set<Instance *> movingWithinWorld;
+        std::unordered_set<std::uint64_t> pendingWakes;
         detail::ContactCache contactCache;
         std::map<ContactKey, ContactEvent> activeContacts;
         Event<Instance *, Instance *>::Connection reparenting;
@@ -686,7 +1051,10 @@ namespace york::engine::physics {
     };
 
     Simulation::Simulation(World &world, SimulationSettings settings)
-        : impl_{std::make_unique<Impl>(*this, world, settings)} {}
+        : impl_{std::make_unique<Impl>(*this, world, settings)} {
+        if (std::getenv("YORK_PHYSICS_SUBSTEPS"))
+            setSettings(impl_->settings);
+    }
 
     Simulation::~Simulation() = default;
 
@@ -699,6 +1067,11 @@ namespace york::engine::physics {
     }
 
     void Simulation::setSettings(SimulationSettings settings) {
+        // Tuning override for experiments (substeps per fixed tick).
+        if (const char *env = std::getenv("YORK_PHYSICS_SUBSTEPS")) {
+            const long value = std::strtol(env, nullptr, 10);
+            if (value >= 1 && value <= 32) settings.substeps = static_cast<unsigned>(value);
+        }
         validateSettings(settings);
         if (settings.workerCount != impl_->settings.workerCount)
             impl_->workers = std::make_unique<detail::Workers>(settings.workerCount);
@@ -734,15 +1107,53 @@ namespace york::engine::physics {
             throw std::invalid_argument("invalid frame time");
         const float maxTime = impl_->settings.fixedTimeStep *
                               static_cast<float>(impl_->settings.maxStepsPerFrame);
-        impl_->accumulator = std::min(impl_->accumulator + deltaSeconds, maxTime);
+        impl_->accumulator = std::min(impl_->accumulator + deltaSeconds * impl_->timeScale, maxTime);
+        const float budget = impl_->settings.frameBudgetSeconds;
+        const auto started = std::chrono::steady_clock::now();
         while (impl_->accumulator >= impl_->settings.fixedTimeStep) {
             impl_->tick();
             impl_->accumulator -= impl_->settings.fixedTimeStep;
+            if (budget > 0.0f &&
+                std::chrono::duration<float>(std::chrono::steady_clock::now() - started).count() > budget) {
+                // Out of time: keep at most one tick owed so the next frame
+                // does not inherit the whole backlog.
+                impl_->accumulator = std::min(impl_->accumulator, impl_->settings.fixedTimeStep);
+                break;
+            }
         }
     }
 
     void Simulation::step() {
         impl_->tick();
+    }
+
+    void Simulation::setTimeScale(float scale) {
+        if (!std::isfinite(scale) || scale < 0.0f)
+            throw std::invalid_argument("time scale must be finite and non-negative");
+        impl_->timeScale = scale;
+    }
+
+    float Simulation::timeScale() const noexcept {
+        return impl_->timeScale;
+    }
+
+    std::vector<ContactImpulse> Simulation::contactImpulses(float minimumImpulse) const {
+        std::unordered_map<const RigidBody *, std::uint64_t> handles;
+        handles.reserve(impl_->entries.size());
+        for (const auto &[id, entry] : impl_->entries) handles.emplace(&entry.body, id);
+        std::vector<ContactImpulse> result;
+        for (const auto &[pair, total] : impl_->tickContacts) {
+            if (total.impulse < minimumImpulse || total.impulse <= 0.0f) continue;
+            const auto a = handles.find(pair.first);
+            const auto b = handles.find(pair.second);
+            if (a == handles.end() || b == handles.end()) continue;
+            const glm::vec3 normal = total.weightedNormal / total.impulse;
+            const float length = glm::length(normal);
+            result.push_back(ContactImpulse{BodyHandle{a->second}, BodyHandle{b->second},
+                total.weightedPoint / total.impulse, length > 1e-6f ? normal / length : glm::vec3{0.0f, 1.0f, 0.0f},
+                total.impulse});
+        }
+        return result;
     }
 
     std::optional<BodyHandle> Simulation::bodyFor(const PhysicalInstance &instance) const {
@@ -751,7 +1162,14 @@ namespace york::engine::physics {
                std::optional<BodyHandle>{BodyHandle{found->second}};
     }
 
+    PhysicalInstance *Simulation::instance(const BodyHandle handle) const noexcept {
+        const auto found = impl_->entries.find(handle.value);
+        return found == impl_->entries.end() ? nullptr : found->second.instance;
+    }
+
     const RigidBody *Simulation::body(BodyHandle handle) const noexcept {
+        // Queued wakes land before anyone reads a body's sleep state.
+        impl_->flushWakes();
         const auto found = impl_->entries.find(handle.value);
         return found == impl_->entries.end() ? nullptr : &found->second.body;
     }
@@ -799,7 +1217,8 @@ namespace york::engine::physics {
         for (const auto &[id, entry] : impl_->entries) {
             for (std::size_t index = 0; index < entry.body.colliders.size(); ++index) {
                 const Collider &collider = entry.body.colliders[index];
-                if (!matchesFilter(collider, BodyHandle{id}, filter))
+                if (!matchesFilter(collider, BodyHandle{id}, filter) ||
+                    !mayReach(collider, entry.body.worldPose, center, glm::vec3{0.0f}, 0.0f, radius))
                     continue;
                 detail::ShapeContact contact;
                 if (detail::intersect(query, queryPose, collider, entry.body.worldPose, contact))
@@ -812,6 +1231,56 @@ namespace york::engine::physics {
         return hits;
     }
 
+    ColliderProbe Simulation::probeRegion(glm::vec3 minimum, glm::vec3 maximum, QueryFilter filter) const {
+        if (!finite(minimum) || !finite(maximum))
+            throw std::invalid_argument("invalid probe region");
+        filter.includeSensors = false;
+        const detail::Aabb region{glm::min(minimum, maximum), glm::max(minimum, maximum)};
+        ColliderProbe probe;
+        for (const auto &[id, entry] : impl_->entries) {
+            for (std::size_t index = 0; index < entry.body.colliders.size(); ++index) {
+                const Collider &collider = entry.body.colliders[index];
+                if (!matchesFilter(collider, BodyHandle{id}, filter)) continue;
+                const detail::Aabb box = detail::bounds(collider, entry.body.worldPose);
+                if (!detail::overlaps(box, region)) continue;
+                probe.entries_.push_back({
+                    .body = BodyHandle{id},
+                    .collider = collider,
+                    .pose = entry.body.worldPose,
+                    .minimum = box.minimum,
+                    .maximum = box.maximum,
+                    .linearVelocity = entry.body.linearVelocity,
+                    .angularVelocity = entry.body.angularVelocity,
+                    .moving = entry.body.mode != BodyMode::Static,
+                });
+            }
+        }
+        // Map order is by handle already, so the list (and every result
+        // from it) is deterministic.
+        return probe;
+    }
+
+    std::optional<ColliderProbe::Contact> ColliderProbe::deepest(glm::vec3 center, float radius) const {
+        const Collider query{.geometry = Shapes::Sphere{radius}};
+        const PFrame queryPose{.position = center};
+        std::optional<Contact> best;
+        for (const Entry &entry : entries_) {
+            // Sphere against the collider's box first: nearly every pair stops here.
+            const glm::vec3 nearest = glm::clamp(center, entry.minimum, entry.maximum);
+            const glm::vec3 gap = center - nearest;
+            if (glm::dot(gap, gap) > radius * radius) continue;
+            detail::ShapeContact contact;
+            if (!detail::intersect(query, queryPose, entry.collider, entry.pose, contact)) continue;
+            if (best && contact.penetration <= best->depth) continue;
+            glm::vec3 velocity{0.0f};
+            if (entry.moving)
+                velocity = entry.linearVelocity + glm::cross(entry.angularVelocity, contact.point - entry.pose.position);
+            // The contact normal runs from the sphere into the solid.
+            best = Contact{-contact.normal, contact.penetration, velocity, entry.body, entry.moving};
+        }
+        return best;
+    }
+
     std::optional<QueryHit> Simulation::rayCast(glm::vec3 origin, glm::vec3 direction,
                                                  float maxDistance, QueryFilter filter) const {
         if (!finite(origin) || !finite(direction) || !std::isfinite(maxDistance) ||
@@ -819,20 +1288,21 @@ namespace york::engine::physics {
             throw std::invalid_argument("invalid ray");
         direction = glm::normalize(direction);
         std::optional<QueryHit> closest;
-        for (const auto &[id, entry] : impl_->entries) {
-            for (std::size_t index = 0; index < entry.body.colliders.size(); ++index) {
+        const glm::vec3 end = origin + direction * maxDistance;
+        impl_->forCandidates(glm::min(origin, end), glm::max(origin, end),
+            [&](const std::uint64_t id, const Impl::Entry &entry, const std::size_t index) {
                 const Collider &collider = entry.body.colliders[index];
-                if (!matchesFilter(collider, BodyHandle{id}, filter))
-                    continue;
+                if (!matchesFilter(collider, BodyHandle{id}, filter) ||
+                    !mayReach(collider, entry.body.worldPose, origin, direction, maxDistance, 0.0f))
+                    return;
                 const auto hit = detail::rayCastCollider(collider, entry.body.worldPose,
                                                          origin, direction, maxDistance);
                 if (!hit || (closest && (hit->distance > closest->distance ||
                     (hit->distance == closest->distance && BodyHandle{id} > closest->body))))
-                    continue;
+                    return;
                 closest = QueryHit{BodyHandle{id}, index, origin + direction * hit->distance,
                                    hit->normal, hit->distance};
-            }
-        }
+            });
         return closest;
     }
 
@@ -843,20 +1313,22 @@ namespace york::engine::physics {
             throw std::invalid_argument("invalid sphere sweep");
         direction = glm::normalize(direction);
         std::optional<QueryHit> closest;
-        for (const auto &[id, entry] : impl_->entries) {
-            for (std::size_t index = 0; index < entry.body.colliders.size(); ++index) {
+        const glm::vec3 end = center + direction * maxDistance;
+        const glm::vec3 pad{radius};
+        impl_->forCandidates(glm::min(center, end) - pad, glm::max(center, end) + pad,
+            [&](const std::uint64_t id, const Impl::Entry &entry, const std::size_t index) {
                 const Collider &collider = entry.body.colliders[index];
-                if (!matchesFilter(collider, BodyHandle{id}, filter))
-                    continue;
+                if (!matchesFilter(collider, BodyHandle{id}, filter) ||
+                    !mayReach(collider, entry.body.worldPose, center, direction, maxDistance, radius))
+                    return;
                 const auto hit = detail::sweepSphereCollider(collider, entry.body.worldPose,
                                                              center, radius, direction, maxDistance);
                 if (!hit || (closest && (hit->distance > closest->distance ||
                     (hit->distance == closest->distance && BodyHandle{id} > closest->body))))
-                    continue;
+                    return;
                 closest = QueryHit{BodyHandle{id}, index, center + direction * hit->distance - hit->normal * radius,
                                    hit->normal, hit->distance};
-            }
-        }
+            });
         return closest;
     }
 

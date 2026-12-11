@@ -27,6 +27,9 @@ namespace york::engine {
         struct State {
             uint64_t nextId{1};
             std::vector<std::shared_ptr<Slot>> slots;
+            // Nested fire() calls in progress; disconnected slots are erased
+            // only by the outermost one, so indices stay valid while firing.
+            unsigned firing{};
         };
 
     public:
@@ -66,24 +69,36 @@ namespace york::engine {
             return Connection{slot};
         }
 
+        // True if any listener may be connected (a disconnected one counts
+        // until the next fire() sweeps it).
+        [[nodiscard]] bool hasListeners() const noexcept { return !state_->slots.empty(); }
+
         void fire(Args... args) const {
+            // Most events on most instances have no listeners: no work at all.
+            if (state_->slots.empty())
+                return;
             // Keep state alive if a callback destroys the object that owns Event.
             const auto state = state_;
-            const auto snapshot = state->slots;
-            for (const auto &slot : snapshot) {
-                if (!slot->connected)
+            // Listeners connected during this fire are appended past `count`
+            // and wait for the next one, as with a copied snapshot, but without
+            // copying (and reference-counting) every slot on every fire.
+            const std::size_t count = state->slots.size();
+            ++state->firing;
+            for (std::size_t index = 0; index < count; ++index) {
+                Slot &slot = *state->slots[index];
+                if (!slot.connected)
                     continue;
                 try {
-                    slot->callback(args...);
+                    slot.callback(args...);
                 } catch (...) {
                     // One listener must not interrupt lifecycle notifications
                     // or leave the owning Instance tree half-mutated.
                 }
             }
-
-            std::erase_if(state->slots, [](const auto &slot) {
-                return !slot->connected;
-            });
+            if (--state->firing == 0)
+                std::erase_if(state->slots, [](const auto &slot) {
+                    return !slot->connected;
+                });
         }
 
     private:

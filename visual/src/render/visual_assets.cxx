@@ -2,12 +2,16 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
+#include <cctype>
 #include <cmath>
 #include <cstring>
 #include <iterator>
 #include <limits>
 #include <optional>
 #include <stdexcept>
+#include <string>
+#include <string_view>
 #include <utility>
 
 #include "render/device.hxx"
@@ -60,6 +64,15 @@ namespace york::render {
             throw std::runtime_error("unsupported texture wrap mode");
         }
 
+        // "Skin", "skin_body", "HeadSkin"...: the name is the only mark a
+        // glTF material carries that survives cooking.
+        [[nodiscard]] bool isSkinMaterial(const std::string_view name) {
+            std::string lower(name);
+            std::ranges::transform(lower, lower.begin(),
+                                   [](const unsigned char c) { return static_cast<char>(std::tolower(c)); });
+            return lower.find("skin") != std::string::npos;
+        }
+
         [[nodiscard]] types::FragmentMaterialParams buildMaterialParams(
             const types::SceneMaterialData &data) {
             const auto makeUv = [](const types::TextureUvTransform &transform) {
@@ -74,7 +87,8 @@ namespace york::render {
 
             types::FragmentMaterialParams params{};
             params.baseColorFactor = data.baseColorFactor;
-            params.emissiveFactor = glm::vec4{data.emissiveFactor, 0.0f};
+            // w: parallax relief depth in metres (0 = off).
+            params.emissiveFactor = glm::vec4{data.emissiveFactor, std::clamp(data.parallaxScale, 0.0f, 0.5f)};
             params.metallicFactor = data.metallicFactor;
             params.roughnessFactor = data.roughnessFactor;
             params.normalScale = data.normalScale;
@@ -82,7 +96,11 @@ namespace york::render {
             params.alphaCutoff = data.alphaCutoff;
             params.alphaMode = static_cast<uint32_t>(data.alphaMode);
             params.doubleSided = data.doubleSided ? 1u : 0u;
-            params.unlit = data.unlit ? 1u : 0u;
+            // 1 unlit, 2 foliage (transmits light), 3 skin (scatters light
+            // under the surface), 0 plain lit. Skin is any material named so.
+            const bool foliage = data.foliage ||
+                                 (data.doubleSided && data.alphaMode == types::MaterialAlphaMode::Mask);
+            params.unlit = data.unlit ? 1u : foliage ? 2u : isSkinMaterial(data.name) ? 3u : 0u;
             params.textureTexCoordSets0 = {
                 data.baseColorTexCoord,
                 data.metallicRoughnessTexCoord,
@@ -90,11 +108,31 @@ namespace york::render {
                 data.occlusionTexCoord,
             };
             params.textureTexCoordSets1.x = data.emissiveTexCoord;
+            // y: metres per repeat (float bits), z: porosity (float bits),
+            // w: flags (bit 0 weatherproof, bit 1 translucency map).
+            params.textureTexCoordSets1.y = std::bit_cast<uint32_t>(std::max(data.worldTileSize, 0.0f));
+            params.textureTexCoordSets1.z = std::bit_cast<uint32_t>(std::clamp(data.porosity, 0.0f, 1.0f));
+            // Bit 1: a skin's occlusion map carries its translucency in G
+            // (a separate map; a packed ORM's G is roughness).
+            const bool translucencyMap = params.unlit == 3u && data.occlusionTextureIndex &&
+                data.occlusionTextureIndex != data.metallicRoughnessTextureIndex;
+            params.textureTexCoordSets1.w = (data.weatherproof ? 1u : 0u) | (translucencyMap ? 2u : 0u);
             params.baseColorTransform = makeUv(data.baseColorTransform);
             params.metallicRoughnessTransform = makeUv(data.metallicRoughnessTransform);
             params.normalTransform = makeUv(data.normalMapTransform);
             params.occlusionTransform = makeUv(data.occlusionTransform);
             params.emissiveTransform = makeUv(data.emissiveTransform);
+            if (data.terrainLayers) {
+                // 4: a Terrain's layered ground. Its layer table rides in the
+                // UV transforms, which terrain does not use.
+                const auto &t = *data.terrainLayers;
+                params.unlit = 4u;
+                params.baseColorTransform = {.scaleOffset = t[0], .rotation = t[1]};
+                params.metallicRoughnessTransform = {.scaleOffset = t[2], .rotation = t[3]};
+                params.normalTransform = {.scaleOffset = t[4], .rotation = t[5]};
+                params.occlusionTransform = {.scaleOffset = t[6], .rotation = t[7]};
+                params.emissiveTransform = {.scaleOffset = t[8], .rotation = t[9]};
+            }
             return params;
         }
 
@@ -421,6 +459,12 @@ namespace york::render {
                     materials_.push_back(std::move(resource));
                 }
             }
+            BundleResources created;
+            for (size_t index = imageCountBefore; index < images_.size(); ++index) created.images.push_back(index);
+            for (size_t index = samplerCountBefore; index < samplers_.size(); ++index) created.samplers.push_back(index);
+            for (size_t index = poolCountBefore; index < descriptorPools_.size(); ++index) created.pools.push_back(index);
+            handles.bundle = nextBundle_++;
+            bundles_.emplace(handles.bundle, std::move(created));
             return handles;
         } catch (...) {
             materials_.resize(materialCountBefore);
@@ -438,6 +482,40 @@ namespace york::render {
         }
     }
 
+    void VisualAssets::releaseSceneData(const SceneAssetHandles &handles) {
+        for (const MeshId mesh : handles.meshes)
+            meshes_.erase(mesh);
+        // Material slots stay (ids are indices) but lose their GPU objects;
+        // the sets go before the pool they came from.
+        for (const MaterialId material : handles.materials) {
+            if (material.value == 0 || material.value > materials_.size())
+                continue;
+            MaterialResource &resource = materials_[material.value - 1];
+            resource.descriptorSet = nullptr;
+            resource.parameterBuffer = nullptr;
+            resource.parameterMemory = nullptr;
+        }
+        const auto found = bundles_.find(handles.bundle);
+        if (found == bundles_.end())
+            return;
+        for (const size_t pool : found->second.pools)
+            descriptorPools_[pool] = nullptr;
+        for (const size_t image : found->second.images)
+            images_[image].reset();
+        for (const size_t sampler : found->second.samplers)
+            samplers_[sampler] = nullptr;
+        bundles_.erase(found);
+    }
+
+    void VisualAssets::swapMaterialResources(const MaterialId a, const MaterialId b) {
+        for (const MaterialId id : {a, b})
+            if (id.value == 0 || id.value > materials_.size())
+                throw std::out_of_range("material ID is not owned by VisualAssets");
+        if (a == b)
+            return;
+        std::swap(materials_[a.value - 1], materials_[b.value - 1]);
+    }
+
     void VisualAssets::clear() {
         device_.getDevice().waitIdle();
         materials_.clear();
@@ -451,6 +529,7 @@ namespace york::render {
         initialized_ = false;
         nextMeshId_ = 1;
         nextMaterialId_ = 1;
+        bundles_.clear();
     }
 
     const types::Mesh &VisualAssets::mesh(const MeshId id) const {

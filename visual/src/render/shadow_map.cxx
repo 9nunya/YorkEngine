@@ -1,12 +1,18 @@
 #include "render/shadow_map.hxx"
 
+#include <cstdlib>
 #include <stdexcept>
 
 #include "util/vulkan.hxx"
 
 namespace york::render {
-    ShadowMap::ShadowMap(Device &device, const vk::Format depthFormat)
+    ShadowMap::ShadowMap(Device &device, const vk::Format depthFormat, const uint32_t size)
         : device_{device}, format_{depthFormat} {
+        if (size >= 512 && size <= 8192) extent_ = size;
+        if (const char *size = std::getenv("YORK_SHADOW_SIZE")) {
+            const long value = std::strtol(size, nullptr, 10);
+            if (value >= 512 && value <= 8192) extent_ = static_cast<uint32_t>(value);
+        }
         const auto formatProperties = device_.getPhysicalDevice().getFormatProperties(format_);
         if (!(formatProperties.optimalTilingFeatures & vk::FormatFeatureFlagBits::eDepthStencilAttachment))
             throw std::runtime_error("shadow map depth format is not supported as a depth attachment");

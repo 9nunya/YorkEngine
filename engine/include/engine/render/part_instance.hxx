@@ -28,6 +28,7 @@ namespace york::engine {
 
         [[nodiscard]] Shape shape() const noexcept { return shape_; }
         void setShape(Shape shape);
+        [[nodiscard]] LocalBounds localBounds() const override;
 
         Event<Shape, Shape> ShapeChanged;
 

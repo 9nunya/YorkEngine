@@ -16,6 +16,8 @@ namespace york::types {
         uint32_t meshIndex{};
         glm::mat4 worldTransform{1.0f};
         std::string name;
+        // Index into VisualAssetBundle::skins for a skinned mesh node.
+        std::optional<uint32_t> skinIndex;
     };
 
     struct SceneCameraData {
@@ -35,6 +37,8 @@ namespace york::types {
         std::vector<SceneObjectData> objects;
         std::vector<SceneCameraData> cameras;
         std::optional<uint32_t> activeCameraIndex;
+        std::vector<SkinData> skins;
+        std::vector<AnimationClipData> animations;
     };
 }
 

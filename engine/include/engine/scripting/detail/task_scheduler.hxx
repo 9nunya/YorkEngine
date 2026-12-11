@@ -37,6 +37,11 @@ namespace york::engine::scripting::detail {
         void tick(float deltaSeconds);
         void shutdown();
         [[nodiscard]] std::vector<std::string> takeDiagnostics();
+        // Holds the calling task thread until wake() (a reply arriving, say). False if `thread`
+        // is not a task thread. The caller then lua_yield()s.
+        bool park(lua_State *thread);
+        // Resumes a parked thread on the next tick with these values; ignored if it is gone.
+        void wake(lua_State *thread, PushArguments arguments);
 
     private:
         class Impl;

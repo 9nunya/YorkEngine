@@ -2,6 +2,10 @@
 #define YORK_RENDER_PIPELINE_HXX
 
 #include <filesystem>
+#include <functional>
+#include <optional>
+#include <span>
+#include <vector>
 
 #include "device.hxx"
 #include "shader.hxx"
@@ -24,8 +28,24 @@ namespace york::render {
             { return transparentPipeline_; }
         [[nodiscard]] inline const vk::raii::PipelineLayout &getPipelineLayout() const
             { return pipelineLayout_; }
+        // The window/output format: what tonemapping, screen effects and the
+        // UI write.
         [[nodiscard]] inline vk::Format getColorFormat() const
             { return colorFormat_; }
+        // Linear HDR radiance the scene programs render into, before
+        // exposure and tonemapping.
+        static constexpr vk::Format kSceneColorFormat = vk::Format::eR16G16B16A16Sfloat;
+        // The opaque scene pass's second target: its ambient (image) light.
+        static constexpr vk::Format kAmbientFormat = vk::Format::eB10G11R11UfloatPack32;
+        // Its third: the surface as reflections see it. rg: the world normal
+        // (octahedral), b: roughness, a: how much of the image light that
+        // pixel reflects (0 where screen-space reflections stay off).
+        static constexpr vk::Format kSurfaceFormat = vk::Format::eR16G16B16A16Sfloat;
+        // Colour targets of the opaque scene pass.
+        static constexpr uint32_t kOpaqueTargets = 3;
+        // Every shader the engine itself loads, by file name: what a packed
+        // game must carry and what initialize() compiles besides the program.
+        [[nodiscard]] static std::span<const ShaderMeta> engineShaders();
         [[nodiscard]] inline vk::Format getDepthFormat() const
             { return depthFormat_; }
         [[nodiscard]] inline const std::vector<ShaderMeta> &getShaders() const
@@ -42,8 +62,29 @@ namespace york::render {
         // Built-in depth-only program used to render the light-space shadow map.
         [[nodiscard]] inline const vk::raii::Pipeline &getShadowPipeline() const
             { return shadowPipeline_; }
+        // Instanced opaque/masked and shadow programs (InstanceBatch).
+        [[nodiscard]] inline const vk::raii::Pipeline &getInstancedPipeline() const
+            { return instancedPipeline_; }
+        [[nodiscard]] inline const vk::raii::Pipeline &getInstancedShadowPipeline() const
+            { return instancedShadowPipeline_; }
+        // The lean grass/foliage fragment variant of the instanced pipeline.
+        [[nodiscard]] inline const vk::raii::Pipeline &getGrassPipeline() const
+            { return grassPipeline_; }
+        // Transform-instanced vegetation (far trees) shaded by the lean
+        // grass.frag instead of the hero standard.frag.
+        [[nodiscard]] inline const vk::raii::Pipeline &getFoliagePipeline() const
+            { return foliagePipeline_; }
+        // Grass clumps into a shadow cascade (shadow layout).
+        [[nodiscard]] inline const vk::raii::Pipeline &getGrassShadowPipeline() const
+            { return grassShadowPipeline_; }
         [[nodiscard]] inline const vk::raii::PipelineLayout &getShadowPipelineLayout() const
             { return shadowPipelineLayout_; }
+        // A compiled engine shader by file name ("vignette.frag"), for passes
+        // that build their own pipelines. Valid after initialize().
+        [[nodiscard]] vk::ShaderModule shaderModule(std::string_view name) const;
+        // Optional shaders (the UI overlay's) may be missing from an older
+        // packed game; passes check before asking for the module.
+        [[nodiscard]] bool hasShader(std::string_view name) const;
 
         // Replaces the default lit program ("standard"). Must be called before
         // initialize(); registering a new program never requires editing
@@ -51,6 +92,11 @@ namespace york::render {
         void setProgram(const ShaderProgramSpec &spec);
         // Explicit resource location, supplied by a standalone host before initialization.
         void setShaderDirectory(std::filesystem::path directory);
+        // Packed game: provides compiled SPIR-V by shader file name
+        // ("standard.vert"), replacing the GLSL read-and-compile path.
+        void setShaderProvider(std::function<std::optional<std::vector<uint32_t>>(std::string_view)> provider) {
+            shaderProvider_ = std::move(provider);
+        }
         void initialize();
 
     private:
@@ -81,9 +127,15 @@ namespace york::render {
         vk::raii::Pipeline pipeline_{nullptr};
         vk::raii::Pipeline transparentPipeline_{nullptr};
         vk::raii::Pipeline shadowPipeline_{nullptr};
+        vk::raii::Pipeline instancedPipeline_{nullptr};
+        vk::raii::Pipeline grassPipeline_{nullptr};
+        vk::raii::Pipeline foliagePipeline_{nullptr};
+        vk::raii::Pipeline grassShadowPipeline_{nullptr};
+        vk::raii::Pipeline instancedShadowPipeline_{nullptr};
         std::vector<ShaderMeta> shaderMetas_;
         ShaderProgramSpec programSpec_{};
         std::filesystem::path shaderDirectory_;
+        std::function<std::optional<std::vector<uint32_t>>(std::string_view)> shaderProvider_;
     };
 }
 #endif //YORK_RENDER_PIPELINE_HXX

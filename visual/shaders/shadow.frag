@@ -39,7 +39,10 @@ void main() {
     if (material.alphaMode != 1u)
         return;
     vec2 uv = material.textureTexCoordSets0.x == 1u ? vUv1 : vUv0;
-    float alpha = texture(baseColorMap, transformedUv(uv)).a * material.baseColorFactor.a;
+    vec2 maskUv = transformedUv(uv);
+    // As standard.frag: keep cut-out coverage in the smaller mips.
+    float alpha = texture(baseColorMap, maskUv).a * material.baseColorFactor.a *
+                  (1.0 + max(textureQueryLod(baseColorMap, maskUv).x, 0.0) * 0.25);
     if (alpha < material.alphaCutoff)
         discard;
 }

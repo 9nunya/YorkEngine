@@ -31,5 +31,6 @@ layout(location = 1) out vec2 vUv1;
 void main() {
     vUv0 = inUv0;
     vUv1 = inUv1;
-    gl_Position = ubo.lightViewProj * objectTransform.model * vec4(inPosition, 1.0);
+    // `model` arrives already multiplied by the cascade's projection.
+    gl_Position = objectTransform.model * vec4(inPosition, 1.0);
 }

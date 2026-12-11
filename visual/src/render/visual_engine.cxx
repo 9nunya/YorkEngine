@@ -18,6 +18,12 @@ namespace york::render {
         pipeline_.setProgram(spec);
     }
 
+    void VisualEngine::setShaderProvider(std::function<std::optional<std::vector<uint32_t>>(std::string_view)> provider) {
+        if (initializationAttempted_)
+            throw std::logic_error("shader provider must be configured before initialization");
+        pipeline_.setShaderProvider(std::move(provider));
+    }
+
     void VisualEngine::setShaderDirectory(std::filesystem::path directory) {
         if (initializationAttempted_)
             throw std::logic_error("shader directory must be configured before initialization");
@@ -48,6 +54,16 @@ namespace york::render {
         return assets_.loadSceneData(data);
     }
 
+    void VisualEngine::releaseMeshes(const std::span<const MeshId> meshes) {
+        // Every frame slot has been fenced again by then.
+        for (const MeshId mesh : meshes)
+            retiredMeshes_.emplace_back(mesh, frameCount_ + 4);
+    }
+
+    void VisualEngine::releaseSceneData(SceneAssetHandles handles) {
+        retiredBundles_.emplace_back(std::move(handles), frameCount_ + 4);
+    }
+
     void VisualEngine::renderFrame(const RenderFrame &frame) {
         if (!initialized_)
             throw std::logic_error("initialize VisualEngine before rendering");
@@ -56,7 +72,30 @@ namespace york::render {
             return;
         if (window_.consumeResize())
             renderer_.recreate();
+        // Counted in submitted frames: drawFrame waits on the slot's fence,
+        // so a few submissions later nothing can still use a retired mesh.
+        ++frameCount_;
+        std::erase_if(retiredMeshes_, [&](const std::pair<MeshId, uint64_t> &entry) {
+            if (entry.second > frameCount_)
+                return false;
+            assets_.releaseMesh(entry.first);
+            return true;
+        });
+        std::erase_if(retiredBundles_, [&](const std::pair<SceneAssetHandles, uint64_t> &entry) {
+            if (entry.second > frameCount_)
+                return false;
+            assets_.releaseSceneData(entry.first);
+            return true;
+        });
         renderer_.drawFrame(assets_, frame);
+    }
+
+    void VisualEngine::setShadowMapSize(const uint32_t size) {
+        renderer_.setShadowMapSize(size);
+    }
+
+    void VisualEngine::setRenderScale(const float scale) {
+        renderer_.setRenderScale(scale);
     }
 
     void VisualEngine::setViewportExtent(const std::optional<vk::Extent2D> extent) {
@@ -79,5 +118,27 @@ namespace york::render {
 
     vk::Format VisualEngine::getWindowColorFormat() const {
         return swapchain_.getFormat();
+    }
+
+    GpuHandles VisualEngine::gpuHandles() const {
+        if (!initialized_)
+            throw std::logic_error("initialize VisualEngine before asking for its GPU handles");
+        return {
+            // Device::createInstance asks for 1.3; dynamic rendering is core there.
+            .apiVersion = VK_API_VERSION_1_3,
+            .instance = *device_.getInstance(),
+            .physicalDevice = *device_.getPhysicalDevice(),
+            .device = *device_.getDevice(),
+            .graphicsQueueFamily = device_.findGraphicsQueueFamilyIndex(),
+            .graphicsQueue = *device_.getQueue(),
+            .swapchainImageCount = swapchain_.getImageCount(),
+            .windowColorFormat = swapchain_.getFormat(),
+            .getInstanceProcAddr = getVulkanProcAddr(),
+        };
+    }
+
+    void VisualEngine::waitIdle() const {
+        if (initialized_)
+            device_.getDevice().waitIdle();
     }
 }

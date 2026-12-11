@@ -4,6 +4,7 @@
 #include "input/window_mkb_input.hxx"
 
 #include <algorithm>
+#include <stdexcept>
 #include <unordered_map>
 
 namespace york::input {
@@ -30,6 +31,7 @@ namespace york::input {
         glfwSetMouseButtonCallback(window_, mouseButtonCallback);
         glfwSetCursorPosCallback(window_, cursorPositionCallback);
         glfwSetScrollCallback(window_, scrollCallback);
+        glfwSetCharCallback(window_, charCallback);
         glfwSetWindowFocusCallback(window_, windowFocusCallback);
     }
 
@@ -41,6 +43,8 @@ namespace york::input {
     void WindowMkbInput::beginFrame() {
         pressedKeys_.clear();
         pressedMouseButtons_.clear();
+        typedText_.clear();
+        repeatedKeys_.clear();
     }
 
     void beginInputFrame() {
@@ -111,7 +115,16 @@ namespace york::input {
         } else if (action == GLFW_RELEASE) {
             self->heldKeys_.erase(key);
         }
-        // GLFW_REPEAT does not change the held state.
+        // GLFW_REPEAT does not change the held state; text entry still sees it.
+        if ((action == GLFW_PRESS || action == GLFW_REPEAT) && self->repeatedKeys_.size() < 256)
+            self->repeatedKeys_.push_back(key);
+    }
+
+    void WindowMkbInput::charCallback(GLFWwindow *window, const unsigned int codepoint) {
+        WindowMkbInput *self = findInstance(window);
+        if (self == nullptr || self->typedText_.size() >= 1024)
+            return;
+        self->typedText_.push_back(static_cast<char32_t>(codepoint));
     }
 
     void WindowMkbInput::mouseButtonCallback(

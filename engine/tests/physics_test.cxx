@@ -51,6 +51,37 @@ namespace {
         }
     }
 
+    // Self-collision bits describe one figure's own bones: they decide within
+    // its group only. Two figures always collide (torso through torso let
+    // one figure's arms get trapped inside the other).
+    void testSelfCollisionFilter() {
+        auto make = [](std::uint32_t group, std::uint32_t category, std::uint32_t mask, bool self, float x) {
+            BodyDescription description;
+            description.mode = BodyMode::Dynamic;
+            Collider collider{.geometry = Shapes::Sphere{0.5f}};
+            collider.filter = CollisionFilter{.category = category, .mask = mask, .group = group, .selfCollide = self};
+            description.colliders.push_back(collider);
+            return makeRigidBody(description, PFrame{.position = {x, 0.0f, 0.0f}});
+        };
+        auto touching = [](RigidBody a, RigidBody b) {
+            std::vector<detail::Contact> contacts;
+            detail::contacts(a, b, contacts);
+            return !contacts.empty();
+        };
+        // Bit 2 and bit 3, each masking the other out (chest and spine).
+        const std::uint32_t chest = 1u << 2, spine = 1u << 3;
+        check(!touching(make(7, chest, 1u | chest, true, 0.0f), make(7, spine, 1u | spine, true, 0.7f)),
+              "same figure: masked-out bones must not collide");
+        check(touching(make(7, chest, 1u | spine, true, 0.0f), make(7, spine, 1u | chest, true, 0.7f)),
+              "same figure: masked-in bones must collide");
+        check(!touching(make(7, chest, ~0u, false, 0.0f), make(7, spine, ~0u, false, 0.7f)),
+              "same group without self-collision must not collide");
+        check(touching(make(7, chest, 1u | chest, true, 0.0f), make(8, chest, 1u | chest, true, 0.7f)),
+              "two self-colliding figures must collide whatever their bone masks");
+        check(!touching(make(0, 2u, 2u, false, 0.0f), make(0, 4u, 4u, false, 0.7f)),
+              "plain category/mask still filters");
+    }
+
     void testReparentingAndNestedBodies() {
         World world;
         VisualScene visual{world};
@@ -552,6 +583,7 @@ namespace {
 int main() {
     try {
         testCollisionPairs();
+        testSelfCollisionFilter();
         testCapsuleBoxClosestPoint();
         testContactImpulseAndFriction();
         testLifecycleAndStepping();

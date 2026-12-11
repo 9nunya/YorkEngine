@@ -1,0 +1,73 @@
+name: Build
+
+on:
+  push:
+    branches: [ "main" ]
+  pull_request:
+    branches: [ "main" ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Linux (GCC)
+            os: ubuntu-24.04
+            preset: release
+            cc: gcc
+            cxx: g++
+          - name: Linux (Clang)
+            os: ubuntu-24.04
+            preset: release
+            cc: clang
+            cxx: clang++
+          - name: Windows (MSVC)
+            os: windows-2022
+            preset: windows-msvc
+          - name: macOS (Apple Clang)
+            os: macos-14
+            preset: release
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Linux packages
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          # GLFW (X11 + Wayland) and GLM from the distribution; the native file
+          # dialog talks to xdg-desktop-portal over D-Bus. Vulkan headers, volk,
+          # Luau and the rest are fetched by CMake.
+          sudo apt-get install -y ninja-build libglfw3-dev libglm-dev libdbus-1-dev \
+            libvulkan-dev libshaderc-dev glslc xvfb
+
+      - name: macOS packages
+        if: runner.os == 'macOS'
+        run: brew install ninja glfw glm shaderc vulkan-loader molten-vk
+
+      - name: Configure (Ninja)
+        if: runner.os != 'Windows'
+        env:
+          CC: ${{ matrix.cc }}
+          CXX: ${{ matrix.cxx }}
+        run: cmake --preset ${{ matrix.preset }}
+
+      - name: Configure (Visual Studio)
+        if: runner.os == 'Windows'
+        run: cmake --preset windows-msvc
+
+      - name: Build
+        run: cmake --build --preset ${{ matrix.preset }} --parallel
+
+      # CI runners have no GPU. Tests that need one exit 77 (skipped); the
+      # editor smoke test drives a real Vulkan window, so it runs on desktops only.
+      - name: Test (Linux)
+        if: runner.os == 'Linux'
+        run: xvfb-run -a ctest --preset ${{ matrix.preset }} --exclude-regex EditorSmokeTest
+      - name: Test
+        if: runner.os != 'Linux'
+        run: ctest --preset ${{ matrix.preset }} --exclude-regex EditorSmokeTest

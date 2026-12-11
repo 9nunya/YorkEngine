@@ -59,6 +59,7 @@ namespace york::platform {
         }
         glfwSetWindowUserPointer(window_, this);
         glfwSetFramebufferSizeCallback(window_, framebufferResizeCallback);
+        glfwSetDropCallback(window_, dropCallback);
     }
 
     std::pair<int, int> Window::framebufferSize() const {
@@ -91,5 +92,17 @@ namespace york::platform {
         const bool resized = framebufferResized_;
         framebufferResized_ = false;
         return resized;
+    }
+
+    void Window::dropCallback(GLFWwindow *window, const int count, const char **paths) {
+        auto *self = static_cast<Window *>(glfwGetWindowUserPointer(window));
+        if (self == nullptr)
+            return;
+        for (int i = 0; i < count; ++i)
+            self->droppedPaths_.emplace_back(paths[i]);
+    }
+
+    std::vector<std::string> Window::consumeDroppedPaths() {
+        return std::exchange(droppedPaths_, {});
     }
 }

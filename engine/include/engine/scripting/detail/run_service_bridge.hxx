@@ -22,6 +22,9 @@ namespace york::engine {
         RunServiceBridge &operator=(const RunServiceBridge &) = delete;
         void install();
         void heartbeat(float deltaSeconds);
+        // Runs after the AnimationSystem has posed every Animator and before
+        // rendering, so scripts can apply IK or other final-pose corrections.
+        void preRender(float deltaSeconds);
         void pushBroken(lua_State *thread, Constraint &constraint);
         [[nodiscard]] std::vector<std::string> takeDiagnostics();
     private:

@@ -35,6 +35,16 @@ namespace york::engine::scripting::detail {
             { "LockCurrentPosition", static_cast<int>(input::MouseBehavior::LockCurrentPosition) },
         };
 
+        constexpr NamedValue animationPriorities[] = {
+            { "Core", static_cast<int>(AnimationPriority::Core) },
+            { "Idle", static_cast<int>(AnimationPriority::Idle) },
+            { "Movement", static_cast<int>(AnimationPriority::Movement) },
+            { "Action", static_cast<int>(AnimationPriority::Action) },
+            { "Action2", static_cast<int>(AnimationPriority::Action2) },
+            { "Action3", static_cast<int>(AnimationPriority::Action3) },
+            { "Action4", static_cast<int>(AnimationPriority::Action4) },
+        };
+
         void pushEnumItem(lua_State *state, const char *name, const int value) {
             lua_createtable(state, 0, 2);
             lua_pushstring(state, name);
@@ -122,8 +132,77 @@ namespace york::engine::scripting::detail {
         lua_setreadonly(state, -1, true);
         lua_setfield(state, -2, "MouseBehavior");
 
+        lua_newtable(state);
+        for (const NamedValue &value : animationPriorities) {
+            pushEnumItem(state, value.name, value.value);
+            lua_setfield(state, -2, value.name);
+        }
+        lua_setreadonly(state, -1, true);
+        lua_setfield(state, -2, "AnimationPriority");
+
+        // One row in shellUiInfos() is one enum item: adding a built-in interface needs no change here.
+        lua_newtable(state);
+        for (const ShellUiInfo &info : shellUiInfos()) {
+            const std::string name{info.name};
+            pushEnumItem(state, name.c_str(), static_cast<int>(info.id));
+            lua_setfield(state, -2, name.c_str());
+        }
+        lua_setreadonly(state, -1, true);
+        lua_setfield(state, -2, "ShellUi");
+
         lua_setreadonly(state, -1, true);
         lua_setglobal(state, "Enum");
+    }
+
+    void pushAnimationPriority(lua_State *state, const AnimationPriority value) {
+        for (const NamedValue &entry : animationPriorities) {
+            if (static_cast<int>(value) == entry.value) {
+                pushEnumItem(state, "AnimationPriority", entry.name);
+                return;
+            }
+        }
+        luaL_error(state, "unknown AnimationPriority");
+    }
+
+    AnimationPriority checkAnimationPriority(lua_State *state, const int index) {
+        if (!lua_istable(state, index))
+            luaL_error(state, "expected Enum.AnimationPriority");
+        const std::string_view name = itemName(state, index);
+        for (const NamedValue &entry : animationPriorities) {
+            if (name != entry.name)
+                continue;
+            if (!matchesPublishedItem(state, index, "AnimationPriority", name)) {
+                luaL_error(state, "expected an Enum.AnimationPriority value");
+                return AnimationPriority::Core;
+            }
+            return static_cast<AnimationPriority>(entry.value);
+        }
+        luaL_error(state, "unknown AnimationPriority: %s", std::string{name}.c_str());
+        return AnimationPriority::Core;
+    }
+
+    void pushShellUi(lua_State *state, const ShellUi value) {
+        for (const ShellUiInfo &info : shellUiInfos()) {
+            if (info.id == value) {
+                const std::string name{info.name};
+                pushEnumItem(state, "ShellUi", name.c_str());
+                return;
+            }
+        }
+        luaL_error(state, "unknown ShellUi");
+    }
+
+    ShellUi checkShellUi(lua_State *state, const int index) {
+        if (!lua_istable(state, index))
+            luaL_error(state, "expected an Enum.ShellUi item");
+        const std::string_view name = itemName(state, index);
+        if (const ShellUiInfo *info = findShellUi(name)) {
+            if (!matchesPublishedItem(state, index, "ShellUi", name))
+                luaL_error(state, "expected an Enum.ShellUi item");
+            return info->id;
+        }
+        luaL_error(state, "unknown ShellUi: %s", std::string{name}.c_str());
+        return ShellUi::DebugPanel;
     }
 
     void pushKeyCode(lua_State *state, const input::KeyCode code) {

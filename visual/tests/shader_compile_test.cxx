@@ -4,6 +4,7 @@
 #include <string>
 #include <utility>
 
+#include "render/render_pipeline.hxx"
 #include "render/shader.hxx"
 #include "util/fs.hxx"
 
@@ -25,14 +26,13 @@ int main(const int argc, char *argv[]) {
         const std::filesystem::path root = std::filesystem::path{argv[1]} / "shaders";
         const york::render::ShaderCompiler compiler;
 
-        const std::pair<york::render::ShaderStage, std::string> cases[]{
-            {york::render::ShaderStage::Vertex, "standard.vert"},
-            {york::render::ShaderStage::Fragment, "standard.frag"},
-            {york::render::ShaderStage::Vertex, "shadow.vert"},
-        };
-
-        for (const auto &[stage, name] : cases) {
-            const std::string source = york::util::fs::read_file_string(root / name);
+        // Every shader the engine loads, includes expanded the way the
+        // engine and the game builder expand them.
+        for (const york::render::ShaderMeta &meta : york::render::RenderPipeline::engineShaders()) {
+            const std::string name{meta.name};
+            const york::render::ShaderStage stage = meta.stage;
+            const std::string source = york::render::expandIncludes(
+                york::util::fs::read_file_string(root / name), root);
             const auto words = compiler.compile(source, stage, name);
             require(!words.empty(), ("shader did not compile: " + name).c_str());
             // SPIR-V magic number b4 02 00 -> words little-endian 0x07230203.

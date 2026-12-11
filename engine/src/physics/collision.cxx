@@ -391,8 +391,7 @@ namespace york::engine::physics::detail {
             const Collider &colliderA = a.colliders[indexA];
             for (std::size_t indexB = 0; indexB < b.colliders.size(); ++indexB) {
                 const Collider &colliderB = b.colliders[indexB];
-                const bool filtered = !(colliderA.filter.category & colliderB.filter.mask) ||
-                                      !(colliderB.filter.category & colliderA.filter.mask);
+                const bool filtered = !filtersCollide(colliderA.filter, colliderB.filter);
                 if (filtered || colliderA.filter.sensor || colliderB.filter.sensor ||
                     !overlaps(bounds(colliderA, a.worldPose), bounds(colliderB, b.worldPose)))
                     continue;

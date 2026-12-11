@@ -416,6 +416,44 @@ int main() {
         }
 
         {
+            // Raycast can skip a whole CollisionGroup (a figure's own body).
+            york::engine::World world;
+            york::engine::physics::Simulation simulation{world, {.gravity = {0, 0, 0}}};
+            york::engine::LuauRuntime runtime{world, simulation};
+            const std::string setup = runtime.execute(R"(
+                local floor = Instance.new("Part")
+                floor.Name = "Floor"
+                floor.Size = Vector3.new(10, 1, 10)
+                floor.PFrame = PFrame.new(Vector3.new(0, -0.5, 0))
+                floor.BodyMode = "Static"
+                floor.Parent = game.World
+                for i = 1, 2 do
+                    local limb = Instance.new("Part")
+                    limb.Name = "Limb" .. i
+                    limb.Size = Vector3.new(1, 0.2, 1)
+                    limb.PFrame = PFrame.new(Vector3.new(0, i * 0.5, 0))
+                    limb.BodyMode = "Static"
+                    limb.CollisionGroup = 9
+                    limb.Parent = game.World
+                end
+            )", "raycast_group_setup.luau");
+            if (!setup.empty()) throw std::runtime_error(setup);
+            simulation.step();
+            const std::string result = runtime.execute(R"(
+                local down = Vector3.new(0, -1, 0)
+                local hit = game.World:Raycast(Vector3.new(0, 3, 0), down, 10)
+                assert(hit and hit.Instance.Name == "Limb2", "without a filter the top limb is hit")
+                local skipped = game.World:Raycast(Vector3.new(0, 3, 0), down, 10, 9)
+                assert(skipped and skipped.Instance.Name == "Floor", "group 9 is skipped entirely")
+                local other = game.World:Raycast(Vector3.new(0, 3, 0), down, 10, 4)
+                assert(other and other.Instance.Name == "Limb2", "another group skips nothing here")
+                assert(not pcall(function() game.World:Raycast(Vector3.new(0, 3, 0), down, 10, -1) end))
+                assert(not pcall(function() game.World:Raycast(Vector3.new(0, 3, 0), down, 10, 1.5) end))
+            )", "raycast_group.luau");
+            if (!result.empty()) throw std::runtime_error(result);
+        }
+
+        {
             york::engine::World world;
             york::engine::physics::Simulation simulation{world, {.gravity = {0, 0, 0}}};
             york::engine::LuauRuntime runtime{world, simulation};

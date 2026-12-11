@@ -23,7 +23,12 @@ namespace york::engine {
             .materialOverride = materialOverride_,
             .visible = visible_,
             .color = glm::vec4{color_, 1.0f},
+            .roughnessOverride = roughnessOverride_,
         };
+    }
+
+    LocalBounds BasePart::localBounds() const {
+        return {-0.5f * size_, 0.5f * size_};
     }
 
     void BasePart::setSize(const glm::vec3 size) {
@@ -47,6 +52,14 @@ namespace york::engine {
         VisualChanged.fire();
     }
 
+    void BasePart::setMaterialName(std::string name) {
+        if (materialName_ == name)
+            return;
+        materialName_ = std::move(name);
+        materialOverride_.reset();
+        VisualChanged.fire();
+    }
+
     void BasePart::setColor(const glm::vec3 color) {
         if (!std::isfinite(color.x) || !std::isfinite(color.y) || !std::isfinite(color.z) ||
             color.x < 0.0f || color.y < 0.0f || color.z < 0.0f)
@@ -54,6 +67,16 @@ namespace york::engine {
         if (color_ == color)
             return;
         color_ = color;
+        VisualChanged.fire();
+    }
+
+    void BasePart::setRoughnessOverride(const float value) {
+        if (!std::isfinite(value) || value < -1.0f || value > 1.0f)
+            throw std::invalid_argument("RoughnessOverride must be -1 or between 0 and 1");
+        if (value < 0.0f && value != -1.0f)
+            throw std::invalid_argument("RoughnessOverride must be -1 or between 0 and 1");
+        if (roughnessOverride_ == value) return;
+        roughnessOverride_ = value;
         VisualChanged.fire();
     }
 
