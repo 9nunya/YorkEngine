@@ -4,6 +4,8 @@
 #include <string_view>
 
 #include "editor/editor_app.hxx"
+#include "editor/game_builder.hxx"
+#include "engine/core/engine.hxx"
 #include "engine/project/project.hxx"
 
 namespace {
@@ -36,6 +38,10 @@ namespace {
 }
 
 int main(int argc, char **argv) {
+    // Engines read their GLSL from the shaders beside this binary or the ones
+    // it carries inside itself, so it runs from wherever it is installed.
+    if (const auto shaders = york::editor::GameBuilder::findShaders(); !shaders.empty())
+        york::engine::setDefaultShaderDirectory(shaders);
     try {
         if (argc > 3) {
             usage();

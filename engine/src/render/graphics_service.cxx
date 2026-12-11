@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <stdexcept>
+#include <string>
 
 namespace york::engine {
     namespace {
@@ -242,5 +244,54 @@ namespace york::engine {
         post.antiAliasing = s.antiAliasing;
         post.taaFeedback = s.taaFeedback;
         post.aaSharpness = s.sharpness;
+    }
+
+    void GraphicsService::setCaptureHandler(CaptureHandler handler) {
+        const std::scoped_lock lock{mutex_};
+        captureHandler_ = std::move(handler);
+    }
+
+    CameraCapture GraphicsService::capture(const CameraInstance *camera, const std::uint32_t width,
+                                           const std::uint32_t height, const bool includeUi) const {
+        CaptureHandler handler;
+        {
+            const std::scoped_lock lock{mutex_};
+            handler = captureHandler_;
+        }
+        if (!handler)
+            throw std::runtime_error("this engine cannot render captures (it has no renderer)");
+        // Called without the lock: the handler may wait on the main thread.
+        return handler(camera, width, height, includeUi);
+    }
+
+    void GraphicsService::setCaptureDirectory(std::filesystem::path directory) {
+        const std::scoped_lock lock{mutex_};
+        captureDirectory_ = std::move(directory);
+    }
+
+    std::filesystem::path GraphicsService::captureDirectory() const {
+        const std::scoped_lock lock{mutex_};
+        return captureDirectory_;
+    }
+
+    std::filesystem::path GraphicsService::resolveCapturePath(const std::string_view path) const {
+        namespace fs = std::filesystem;
+        const fs::path root = captureDirectory();
+        if (root.empty())
+            throw std::runtime_error("captures cannot be saved: this game has no project folder to write into");
+        const fs::path relative{std::string{path}};
+        if (path.empty() || relative.is_absolute() || relative.has_root_name() || relative.has_root_directory())
+            throw std::runtime_error("capture path must be relative to the project folder: " + std::string{path});
+        for (const fs::path &part : relative)
+            if (part == "..")
+                throw std::runtime_error("capture path may not leave the project folder: " + std::string{path});
+        fs::path target = root / relative;
+        if (target.extension().empty())
+            target += ".png";
+        std::error_code error;
+        fs::create_directories(target.parent_path(), error);
+        if (error)
+            throw std::runtime_error("cannot create " + target.parent_path().string() + ": " + error.message());
+        return target;
     }
 }

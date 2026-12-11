@@ -47,6 +47,9 @@ namespace york::engine::pack {
         // A pack stored in `file` on its own, or appended to its end.
         // nullopt if the file has none; throws on a damaged pack.
         [[nodiscard]] static std::optional<GamePack> readFrom(const std::filesystem::path &file);
+        // A pack held in memory exactly as encode() wrote it. Throws on a
+        // damaged or foreign pack.
+        [[nodiscard]] static GamePack decode(std::string_view data);
 
     private:
         std::map<std::string, std::string, std::less<>> entries_;

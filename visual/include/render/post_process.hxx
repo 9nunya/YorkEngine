@@ -58,6 +58,13 @@ namespace york::render {
         // The depth buffer was remade (maybe at the same handle value):
         // every slot rewrites its sets next prepare.
         void invalidateDepth() { for (Slot &slot : slots_) slot.depthView = vk::ImageView{}; }
+        // Drops the anti-aliasing history so the next frame resolves on its
+        // own: a frame from an unrelated camera (a script screenshot) must not
+        // blend with the last view.
+        void invalidateHistory() noexcept {
+            historyValid_ = false;
+            aaPreviousViewProjection_.reset();
+        }
 
         // The scene renders here (COLOR_ATTACHMENT_OPTIMAL during the pass).
         [[nodiscard]] vk::Image sceneImage(uint32_t slot) const { return *slots_[slot].scene.image; }

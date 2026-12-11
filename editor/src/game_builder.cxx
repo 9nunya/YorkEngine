@@ -1,4 +1,5 @@
 #include "editor/game_builder.hxx"
+#include "editor/runtime_bundle.hxx"
 
 #include <cstdio>
 #include <cstdlib>
@@ -211,14 +212,24 @@ namespace york::editor {
         return false;
     }
 
+    // YORK_PLAYER names a player outright; then one beside this binary (a
+    // build tree, or an install that ships it); then the one this binary
+    // carries inside itself (unpacked to the user cache on first use).
     fs::path GameBuilder::findRuntime() {
         std::error_code error;
 #if defined(_WIN32)
-        const fs::path runtime = executableDirectory() / "york-player.exe";
+        constexpr const char *name = "york-player.exe";
 #else
-        const fs::path runtime = executableDirectory() / "york-player";
+        constexpr const char *name = "york-player";
 #endif
-        return fs::is_regular_file(runtime, error) ? runtime : fs::path{};
+        if (const char *forced = std::getenv("YORK_PLAYER"); forced != nullptr && *forced != '\0')
+            return fs::is_regular_file(forced, error) ? fs::path{forced} : fs::path{};
+        if (const fs::path beside = executableDirectory() / name; fs::is_regular_file(beside, error))
+            return beside;
+        if (const auto bundle = runtimeBundleDirectory())
+            if (fs::is_regular_file(*bundle / name, error))
+                return *bundle / name;
+        return {};
     }
 
     fs::path GameBuilder::findShaders() {
@@ -226,6 +237,9 @@ namespace york::editor {
         const fs::path beside = executableDirectory() / "shaders";
         if (fs::is_directory(beside, error))
             return beside;
+        if (const auto bundle = runtimeBundleDirectory())
+            if (fs::is_directory(*bundle / "shaders", error))
+                return *bundle / "shaders";
 #if defined(YORK_DEV_SHADER_DIR)
         if (fs::is_directory(YORK_DEV_SHADER_DIR, error))
             return YORK_DEV_SHADER_DIR;
@@ -365,7 +379,7 @@ namespace york::editor {
         // Shaders -> SPIR-V, keyed by file name.
         const fs::path shaderDir = findShaders();
         if (shaderDir.empty())
-            return fail("Engine shaders are missing beside the editor; rebuild the editor.");
+            return fail("Engine shaders are missing: none beside the editor and none embedded in it.");
         const render::ShaderCompiler compiler;
         std::size_t shaders = 0;
         for (const render::ShaderMeta &meta : render::RenderPipeline::engineShaders()) {
@@ -460,7 +474,10 @@ namespace york::editor {
         log_.info(LogSource::Build, "Building " + project_.name + " (Release)");
         const fs::path runtime = findRuntime();
         if (runtime.empty()) {
-            fail("The Release york-player runtime is missing beside the editor; rebuild the editor.");
+            std::string why;
+            (void) runtimeBundleDirectory(&why);
+            fail("No york-player runtime: none beside " + executableDirectory().string() +
+                 ", YORK_PLAYER is unset, and the embedded one is unavailable (" + why + ").");
             return std::nullopt;
         }
 

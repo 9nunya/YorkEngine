@@ -14,6 +14,8 @@
 #include "engine/reflection/reflection.hxx"
 #include "engine/scripting/run_context.hxx"
 
+struct lua_State;
+
 namespace york::engine {
     class World;
     class AnimationClip;
@@ -153,6 +155,14 @@ namespace york::engine {
         void setPrintHandler(std::function<void(std::string_view)> handler);
         // warn(...) goes here; without a handler it prints to stderr.
         void setWarnHandler(std::function<void(std::string_view)> handler);
+
+        // Engine-provided modules, found by require() before the project's
+        // own files and in packed games too: require("york/test") gets the
+        // test framework. A source module is compiled and run once per VM;
+        // a native one calls `push`, which leaves exactly one value on the
+        // stack. May be added at any time; the first require caches it.
+        void addBuiltinModule(std::string name, std::string source);
+        void addNativeModule(std::string name, std::function<void(lua_State *)> push);
 
         // Packed game: resolve require() to precompiled bytecode by module
         // name ("foo/bar.luau") instead of reading and compiling .luau files.

@@ -267,6 +267,27 @@ declare extern type GraphicsService with
     function GetSettings(self): GraphicsSettings
     -- Missing keys keep their value; numbers are clamped to their ranges.
     function SetSettings(self, settings: GraphicsSettings): ()
+    -- Renders one frame of the World from `camera` (nil = the current camera) into an
+    -- offscreen width x height image (default: the window's size, max 8192) and reads it
+    -- back. Any Camera works, parented or not. The window's own view is unaffected; the
+    -- UI is drawn only when includeUi is true. Errors on a headless (server) engine.
+    function Capture(self, camera: Camera?, width: number?, height: number?, includeUi: boolean?): Image
+    -- Capture + Image:Save in one call. Returns the file written.
+    function Screenshot(self, path: string, camera: Camera?, width: number?, height: number?, includeUi: boolean?): string
+end
+
+-- A captured frame (game.Graphics:Capture): 8-bit RGBA, (0, 0) is the top-left pixel.
+declare extern type Image with
+    read Width: number
+    read Height: number
+    function GetPixel(self, x: number, y: number): Color3
+    -- The mean colour of every pixel.
+    function Average(self): Color3
+    -- Mean absolute channel difference to another image of the same size, 0 (same) .. 1.
+    function Difference(self, other: Image): number
+    -- Writes a PNG under the project folder (".png" is added if the path has no extension);
+    -- under `york test`, under the test output folder. Returns the file written.
+    function Save(self, path: string): string
 end
 
 declare extern type FileSystem with

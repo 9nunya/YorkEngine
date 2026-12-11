@@ -110,6 +110,10 @@ namespace york::render {
         renderer_.setOverlay(std::move(recorder));
     }
 
+    void VisualEngine::invalidateTemporalHistory() noexcept {
+        renderer_.invalidateTemporalHistory();
+    }
+
     CapturedImage VisualEngine::captureViewport() {
         if (!initialized_)
             throw std::logic_error("initialize VisualEngine before capturing the viewport");

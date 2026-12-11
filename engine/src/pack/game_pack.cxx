@@ -137,6 +137,10 @@ namespace york::engine::pack {
             throw std::runtime_error("cannot write " + file.string());
     }
 
+    GamePack GamePack::decode(const std::string_view data) {
+        return pack::decode(data);
+    }
+
     std::optional<GamePack> GamePack::readFrom(const std::filesystem::path &file) {
         std::ifstream stream{file, std::ios::binary};
         if (!stream)

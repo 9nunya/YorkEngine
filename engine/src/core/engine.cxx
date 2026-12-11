@@ -183,13 +183,20 @@ namespace york::engine {
             network_->ConnectFailed.connect([&shell](std::string reason) { shell.showKick("Could not connect", reason); });
             network_->Failure.connect([&shell](std::string message) { shell.showError(message); });
         }
-        if (!config.shaderDirectory.empty() && visualEngine_) visualEngine_->setShaderDirectory(config.shaderDirectory);
+        if (const auto shaders = config.shaderDirectory.empty() ? defaultShaderDirectory() : config.shaderDirectory;
+            !shaders.empty() && visualEngine_)
+            visualEngine_->setShaderDirectory(shaders);
         // The player's graphics choices live in the GraphicsService (scripts
         // reach it as game.Graphics). A config naming a preset starts from it;
         // otherwise the legacy knobs seed it, with anti-aliasing off so the
         // editor and headless tools keep their exact pixels.
         headlessTickRate_ = config.headlessTickRate;
         graphics_ = &addService<GraphicsService>();
+        graphics_->setCaptureHandler([this](const CameraInstance *camera, const std::uint32_t width,
+                                            const std::uint32_t height, const bool includeUi) {
+            return scriptCapture(camera, width, height, includeUi);
+        });
+        graphics_->setCaptureDirectory(config.fileSystemRoot);
         autoRenderScale_ = config.renderScale <= 0.0f;
         if (!config.graphicsPreset.empty() && graphics_->applyPreset(config.graphicsPreset)) {
             // a named preset wins
@@ -303,6 +310,7 @@ namespace york::engine {
         std::erase_if(services_, [](const std::unique_ptr<Service> &service) {
             return dynamic_cast<FileSystemService *>(service.get()) != nullptr;
         });
+        if (graphics_ != nullptr) graphics_->setCaptureDirectory(fileSystemRoot);
         if (!fileSystemRoot.empty())
             addService<FileSystemService>(std::move(fileSystemRoot));
         moduleRoot_ = std::move(moduleRoot);
@@ -385,7 +393,7 @@ namespace york::engine {
         }
     }
 
-    std::string Engine::startProject(const Project &project) {
+    std::string Engine::startProject(const Project &project, const StartOptions options) {
         initialize();
         setSceneProject(project);
         auto database = std::make_shared<AssetDatabase>(project);
@@ -395,10 +403,12 @@ namespace york::engine {
                 return std::nullopt;
             return project.resolve(*source);
         });
-        if (project.startupScene)
+        if (project.startupScene && options.loadScene)
             for (const std::string &warning : loadScene(project.resolve(*project.startupScene)))
                 std::cerr << "scene: " << warning << '\n';
         scripting_->setStrictNet(project.strictNet);
+        if (!options.runEntryScript)
+            return beginNetwork();
         const std::string source = ProjectManager::readEntryScript(project);
         const std::filesystem::path sourceRoot = project.resolve("src");
         const std::filesystem::path entry = project.resolve(project.entryScript);
@@ -427,15 +437,35 @@ namespace york::engine {
 
     void Engine::reportDiagnostic(const std::string_view message, const LogLevel level) {
         debugLog_.add(level, message);
-        if (diagnosticHandler_) diagnosticHandler_(message);
+        if (leveledDiagnosticHandler_) leveledDiagnosticHandler_(message, level);
+        else if (diagnosticHandler_) diagnosticHandler_(message);
         else std::cerr << message << '\n';
+    }
+
+    namespace {
+        std::mutex defaultShaderMutex;
+        std::filesystem::path defaultShaders;
+    }
+
+    void setDefaultShaderDirectory(std::filesystem::path directory) {
+        const std::scoped_lock lock{defaultShaderMutex};
+        defaultShaders = std::move(directory);
+    }
+
+    std::filesystem::path defaultShaderDirectory() {
+        const std::scoped_lock lock{defaultShaderMutex};
+        return defaultShaders;
+    }
+
+    double Engine::clockNow() const {
+        if (clock_) return clock_();
+        return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
     }
 
     // Starts the network once the entry script has declared its packets.
     std::string Engine::beginNetwork() {
         if (network_ == nullptr || network_->running()) return {};
-        const double now = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
-        const auto result = network_->start(netConfig_, now);
+        const auto result = network_->start(netConfig_, clockNow());
         if (result.ok)
             if (const std::string key = network_->serverKeyHex(); !key.empty()) {
                 // What a client passes as --key to be sure it is talking to this server.
@@ -1096,7 +1126,90 @@ namespace york::engine {
 
     void Engine::joinSimJob() {
         std::unique_lock lock(simMutex_);
-        simCv_.wait(lock, [this] { return simJobDone_; });
+        for (;;) {
+            simCv_.wait(lock, [this] { return simJobDone_ || (pendingCapture_ != nullptr && !pendingCapture_->done); });
+            if (pendingCapture_ != nullptr && !pendingCapture_->done) {
+                // A script on the worker asked for a capture and is waiting
+                // for it: the World is quiet (its only writer is blocked), so
+                // render it here, on the thread that owns the window and GPU.
+                CaptureRequest &request = *pendingCapture_;
+                lock.unlock();
+                try {
+                    request.result = captureCamera(request.camera, request.width, request.height, request.includeUi);
+                } catch (...) {
+                    request.error = std::current_exception();
+                }
+                lock.lock();
+                request.done = true;
+                simCv_.notify_all();
+                continue;
+            }
+            if (simJobDone_)
+                return;
+        }
+    }
+
+    CameraCapture Engine::scriptCapture(const CameraInstance *camera, const std::uint32_t width,
+                                        const std::uint32_t height, const bool includeUi) {
+        if (headless_)
+            throw std::runtime_error("this engine is headless (a dedicated server): it has no renderer to capture with");
+        const bool onWorker = simWorker_.joinable() && std::this_thread::get_id() == simWorker_.get_id();
+        if (!onWorker)
+            return captureCamera(camera, width, height, includeUi);
+        CaptureRequest request{.camera = camera, .width = width, .height = height, .includeUi = includeUi};
+        {
+            std::unique_lock lock(simMutex_);
+            pendingCapture_ = &request;
+            simCv_.notify_all();
+            simCv_.wait(lock, [&request] { return request.done; });
+            pendingCapture_ = nullptr;
+        }
+        if (request.error)
+            std::rethrow_exception(request.error);
+        return std::move(request.result);
+    }
+
+    CameraCapture Engine::captureCamera(const CameraInstance *camera, std::uint32_t width, std::uint32_t height,
+                                        const bool includeUi) {
+        initialize();
+        requireGpu();
+        const CameraInstance *target = camera != nullptr ? camera
+            : observer_ != nullptr ? observer_->currentCamera() : nullptr;
+        if (target == nullptr || target->isDestroyed())
+            throw std::runtime_error("there is no camera to capture from");
+        if (width == 0 || height == 0) {
+            const auto [framebufferWidth, framebufferHeight] = window_->framebufferSize();
+            width = static_cast<std::uint32_t>(std::max(framebufferWidth, 1));
+            height = static_cast<std::uint32_t>(std::max(framebufferHeight, 1));
+        }
+        constexpr std::uint32_t maxEdge = 8192;
+        if (width > maxEdge || height > maxEdge)
+            throw std::runtime_error("capture size " + std::to_string(width) + "x" + std::to_string(height) +
+                                     " exceeds the " + std::to_string(maxEdge) + " px limit");
+
+        // Render into an offscreen target of the requested size, then put the
+        // window's own view mode back however this ends.
+        const std::optional<vk::Extent2D> previous = visualEngine_->getViewportExtent();
+        struct Restore {
+            render::VisualEngine &visual;
+            std::optional<vk::Extent2D> extent;
+            ~Restore() {
+                visual.setViewportExtent(extent);
+                visual.invalidateTemporalHistory();
+            }
+        } restore{*visualEngine_, previous};
+        visualEngine_->setViewportExtent(vk::Extent2D{width, height});
+        visualEngine_->invalidateTemporalHistory();
+        renderWorld(target, includeUi);
+        const render::CapturedImage captured = visualEngine_->captureViewport();
+
+        CameraCapture result{.width = captured.extent.width, .height = captured.extent.height, .rgba = captured.pixels};
+        const bool bgra = captured.format == vk::Format::eB8G8R8A8Srgb || captured.format == vk::Format::eB8G8R8A8Unorm;
+        for (std::size_t i = 0; i + 3 < result.rgba.size(); i += 4) {
+            if (bgra) std::swap(result.rgba[i], result.rgba[i + 2]);
+            result.rgba[i + 3] = 255;
+        }
+        return result;
     }
 
     void Engine::captureWindowGeometry() {
@@ -1113,7 +1226,7 @@ namespace york::engine {
     void Engine::step(const float deltaSeconds, const StepOptions options) {
         initialize();
         if (network_ != nullptr && network_->running())
-            network_->update(std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count());
+            network_->update(clockNow());
         if (options.updateInput)
             if (auto *input = getService<InputService>()) input->update(deltaSeconds);
         // A client does not simulate the server's world; it shows what it is sent, and runs only what it owns.
@@ -1181,7 +1294,7 @@ namespace york::engine {
         pbrMaterials_.update(std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count());
     }
 
-    void Engine::renderWorld(const CameraInstance *cameraOverride) {
+    void Engine::renderWorld(const CameraInstance *cameraOverride, const bool drawUi) {
         if (!visualEngine_)
             return;   // headless: nothing to draw
         const CameraInstance *camera = cameraOverride != nullptr ? cameraOverride
@@ -1191,7 +1304,7 @@ namespace york::engine {
         const auto [width, height] = window_->framebufferSize();
         if (width <= 0 || height <= 0)
             return;
-        auto *uiService = getService<UiService>();
+        auto *uiService = drawUi ? getService<UiService>() : nullptr;
         if (!hasCamera) {
             // The standalone player just keeps the last image. An offscreen
             // host still needs its overlay (the editor UI) every frame, so it

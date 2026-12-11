@@ -1,7 +1,5 @@
 # YorkEngine
 
-![YorkEngine](YorkEngine.webp)
-
 ## Building
 
 YorkEngine builds on macOS, Windows and Linux with CMake 3.25+ and a C++20
@@ -30,6 +28,113 @@ which takes a while the first time.
 On Linux, building GLFW from source needs the X11 and Wayland development
 packages (`libx11-dev libxrandr-dev libxinerama-dev libxcursor-dev libxi-dev
 libwayland-dev libxkbcommon-dev wayland-protocols`).
+
+## Installing the `york` CLI
+
+`york` and `york-editor` are self-contained: each carries the `york-player`
+runtime that built games wrap, the engine shaders, the editor fonts and the
+Luau definitions inside itself. Install them anywhere on your `PATH`;
+`york build` no longer needs a `york-player` beside it. On first use the
+runtime is unpacked once into a per-user cache (`~/Library/Caches/York`,
+`~/.cache/york`, or `%LOCALAPPDATA%\York\Cache`). To use a specific player
+instead, set `YORK_PLAYER=/path/to/york-player`.
+
+**macOS**
+
+```sh
+./install.sh --deps        # Homebrew packages, then build and install into ~/.local
+# or: ./install.sh --prefix /usr/local
+```
+
+**Linux** (apt, dnf or pacman)
+
+```sh
+./install.sh --deps        # system packages (sudo), then build and install into ~/.local
+```
+
+**Windows** (Visual Studio 2022 with "Desktop development with C++", CMake, Python 3)
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\install.ps1      # installs to %LOCALAPPDATA%\York\bin and adds it to PATH
+```
+
+The scripts run `cmake --preset release` (Windows: `windows-msvc`), build
+`york` and `york-editor`, and `cmake --install` them (component `York`) into
+`<prefix>/bin`, with `YorkEngine.d.luau` in `<prefix>/share/york`. Each
+prints the line to add to your shell profile if `<prefix>/bin` is not on
+`PATH`. To do it by hand from any build tree:
+`cmake --install out/build/release --prefix <prefix> --component York`.
+
+## Testing your game
+
+`york test <project>` runs every `tests/**/*.test.luau` file in a project.
+Each test boots a real engine (the real World, physics and network, and your
+project's startup scene and entry script), runs, and is torn down.
+
+```luau
+local T = require("york/test")
+
+T.describe("combat", function()
+    T.test("a dropped ball lands", { scenario = "server" }, function(t)
+        local ball = Instance.new("Part")
+        ball.BodyMode = "Dynamic"                   -- Parts are static by default
+        ball.Position = Vector3.new(0, 10, 0)
+        ball.Parent = game.World
+        t:wait(2)                                   -- simulated seconds
+        t:expect(ball.Position.Y):toBeLessThan(10)
+    end)
+
+    T.test("every client sees the server's part", { scenario = "network", clients = 4 }, {
+        server = function(t)
+            local p = Instance.new("Part"); p.Name = "Beacon"; p.Parent = game.World
+            t:barrier("made")
+        end,
+        client = function(t, index)
+            t:barrier("made")
+            t:waitUntil(function() return game.World:FindFirstChild("Beacon") end, 5)
+        end,
+    })
+end)
+```
+
+- **Scenarios**: `standalone` (default; one local game), `server` (a
+  dedicated server alone, headless: only shared and server scripts load),
+  `client` (a client's half alone: only shared and client scripts load),
+  `network` (one server plus `clients` = 1..16 clients over localhost, each
+  with its own World and VM).
+- **Speed**: `speed = "asap"` (default) runs frames back to back;
+  `"realtime"` paces them to the wall clock. Either way every frame is 1/60 s
+  of game time and physics ticks at its fixed 1/300 s, and `task.wait`,
+  animation and the network clock follow game time. The game sees the same
+  thing at either speed; ASAP only stops waiting between frames. Override it
+  for a run with `--speed asap|realtime`, or mid-test with `t:setSpeed(...)`.
+- **Options**: `timeout` (simulated seconds, default 30), `setup`
+  (`"project"` startup scene + entry script, `"scene"`, or `"empty"`),
+  `workers` (physics threads; the default 1 is bit-reproducible).
+- **In a test**: `t:wait`, `t:waitFrames`, `t:waitUntil(fn, timeout)`,
+  `t:barrier(name)`, `t:set` / `t:get` / `t:waitFor(key)` (values shared
+  across processes), `t:screenshot(name, camera?)`, `t:time()`, `t:fail`,
+  `t:skip`, and `t:expect(v)` / `T.expect(v)` with `toBe`, `toEqual`,
+  `toBeCloseTo`, `toBeGreaterThan(OrEqual)`, `toBeLessThan(OrEqual)`,
+  `toBeNil`, `toBeTruthy`, `toBeFalsy`, `toBeA`, `toContain`, `toMatch`,
+  `toHaveLength`, `toThrow`, and `.never` to negate. Plus `T.beforeEach`,
+  `T.afterEach` and `T.skip`.
+- **Command line**: `york test <project> [filter...] [--speed asap|realtime]
+  [--out DIR] [--junit FILE] [--list] [--verbose] [--show]`. Exit code 0
+  means all passed, 1 a failure, 77 everything skipped. `--show` opens the
+  windows so you can watch (pair it with `--speed realtime`). Images go to
+  `<project>/.york/test-out/<test>/<participant>/`.
+
+## Screenshots from Luau
+
+`game.Graphics:Capture(camera?, width?, height?, includeUi?)` renders one
+frame of the World from any `Camera` (parented or not; `nil` means the current
+camera) into an offscreen image and returns an `Image` (`Width`, `Height`,
+`GetPixel(x, y)`, `Average()`, `Difference(other)`, `Save(path)`).
+`game.Graphics:Screenshot(path, camera?, width?, height?)` captures and saves
+a PNG in one call. Paths are relative to the project folder (the test output
+folder under `york test`). The window's own view is unaffected. A headless
+server has no renderer, so it raises an error.
 
 ## Documentation
 

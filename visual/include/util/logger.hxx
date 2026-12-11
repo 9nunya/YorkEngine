@@ -1,5 +1,6 @@
 #ifndef YORK_LOGGER_HXX
 #define YORK_LOGGER_HXX
+#include <atomic>
 #include <algorithm>
 #include <format>
 #include <iostream>
@@ -65,6 +66,10 @@ namespace york::util {
 
 #undef YORK_LOG_LEVEL
 
+        // Drops Info and Debug lines (the test runner boots an engine per
+        // test, and each one would otherwise announce every pipeline it makes).
+        static void setQuiet(const bool quiet) noexcept { quiet_.store(quiet, std::memory_order_relaxed); }
+
     private:
         // Turns the absolute path the compiler reports into a path relative
         // to the project root.
@@ -104,6 +109,8 @@ namespace york::util {
 
         static void write(LogLevel level, std::string_view title,
                           std::source_location loc, std::string_view body) {
+            if ((level == Info || level == Debug) && quiet_.load(std::memory_order_relaxed))
+                return;
             // An empty std::source_location means the call site was not supplied
             // (bare overloads). Print no prefix rather than a bogus ":0".
             if (loc.line() == 0) {
@@ -135,6 +142,7 @@ namespace york::util {
 
             return "HOW TF DID YOU GET HERE";
         }
+        static inline std::atomic<bool> quiet_{false};
     };
 }
 

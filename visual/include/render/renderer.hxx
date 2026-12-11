@@ -139,6 +139,8 @@ namespace york::render {
         // that image back to the CPU. Slow; meant for tests, thumbnails and
         // screenshots, never per frame.
         [[nodiscard]] CapturedImage captureViewport();
+        // Forgets temporal (TAA) history; see PostProcess::invalidateHistory.
+        void invalidateTemporalHistory() noexcept;
         // The exposure multiplier the last frame was tonemapped with.
         [[nodiscard]] float exposure() const noexcept { return postProcess_ ? postProcess_->exposure() : 1.0f; }
 

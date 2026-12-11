@@ -3,6 +3,8 @@
 
 #include <array>
 #include <condition_variable>
+#include <cstdint>
+#include <exception>
 #include <filesystem>
 #include <functional>
 #include <map>
@@ -40,6 +42,7 @@
 #include "engine/render/base_part.hxx"
 #include "engine/render/camera_instance.hxx"
 #include "engine/render/environment.hxx"
+#include "engine/render/graphics_service.hxx"
 #include "engine/render/landscape.hxx"
 #include "engine/render/material_library.hxx"
 #include "engine/render/pbr_material_store.hxx"
@@ -149,6 +152,21 @@ namespace york::engine {
         bool runScripts{true};
     };
 
+    // Where engines whose config names no shaderDirectory read their GLSL
+    // (default: the source tree's visual/shaders). An installed `york` points
+    // it at the shaders it carries inside itself.
+    void setDefaultShaderDirectory(std::filesystem::path directory);
+    [[nodiscard]] std::filesystem::path defaultShaderDirectory();
+
+    // What startProject runs (the test runner boots a project partway).
+    struct StartOptions {
+        // The manifest's startup scene, if it names one.
+        bool loadScene{true};
+        // The entry script (src/main.luau). Without it the network still
+        // starts, with no game packets declared.
+        bool runEntryScript{true};
+    };
+
     class Engine {
     public:
         using UpdateFunction = std::function<void(float deltaSeconds)>;
@@ -176,6 +194,15 @@ namespace york::engine {
         // Renders the World from the Observer's camera, or from `camera` when
         // given (the editor's own camera, which is not part of the World).
         void render(const CameraInstance *camera = nullptr);
+        // Renders one frame of the World from `camera` (null = the current
+        // camera) into an offscreen width x height target (0 = the window's
+        // framebuffer size) and reads it back as RGBA. The window's own view
+        // and the anti-aliasing history are restored afterwards. Main thread
+        // only; scripts reach it through game.Graphics:Capture, which routes
+        // a call made on the simulation worker to the main thread. Throws on
+        // a headless Engine.
+        [[nodiscard]] CameraCapture captureCamera(const CameraInstance *camera, std::uint32_t width = 0,
+                                                  std::uint32_t height = 0, bool includeUi = false);
 
         // Points the Engine at another project without recreating the window
         // (editor Open / Close Project): new require() root and FileSystem
@@ -195,7 +222,12 @@ namespace york::engine {
         // Player startup: project asset lookup, the startup scene if one is
         // set, then the entry script. Returns the script diagnostic (empty
         // on success). The script runs as "<path below src/>".
-        [[nodiscard]] std::string startProject(const Project &project);
+        [[nodiscard]] std::string startProject(const Project &project, StartOptions options = {});
+        // The clock (seconds) the network layer reads for its timeouts,
+        // resends and replication rate; real time when unset. The test
+        // runner points it at simulated time, so a run faster than real
+        // time still sees a network that keeps pace with the game.
+        void setClock(std::function<double()> clock) { clock_ = std::move(clock); }
 
         // Packed game (F5). setPack must run before initialize() so the
         // compiled SPIR-V is used instead of the GLSL path. startPackedGame
@@ -210,6 +242,11 @@ namespace york::engine {
         void resetScripting();
         // Luau runtime errors from callbacks; stderr when unset.
         void setDiagnosticHandler(std::function<void(std::string_view)> handler);
+        // Same, with the level (a script's warn() arrives as a Warning, its
+        // errors as Error). Takes precedence over the plain handler when set.
+        void setLeveledDiagnosticHandler(std::function<void(std::string_view, LogLevel)> handler) {
+            leveledDiagnosticHandler_ = std::move(handler);
+        }
         // Luau print(); stdout when unset. Survives resetScripting().
         void setPrintHandler(std::function<void(std::string_view)> handler);
         // Everything printed, warned or failed with, plus network events (the F9 panel reads it).
@@ -324,7 +361,11 @@ namespace york::engine {
         [[nodiscard]] const MaterialLibrary &materials() const noexcept { return materials_; }
 
     private:
-        void renderWorld(const CameraInstance *cameraOverride = nullptr);
+        void renderWorld(const CameraInstance *cameraOverride = nullptr, bool drawUi = true);
+        // The capture handler game.Graphics calls: direct on the main thread,
+        // or queued to it (and waited for) from the simulation worker.
+        [[nodiscard]] CameraCapture scriptCapture(const CameraInstance *camera, std::uint32_t width,
+                                                  std::uint32_t height, bool includeUi);
         // Feeds this frame's material demand to the PBR streamer, which swaps
         // textures to the resolution the screen can show.
         void streamMaterials(std::span<const render::RenderItem> items, const render::RenderCamera &camera,
@@ -438,6 +479,7 @@ namespace york::engine {
         std::unique_ptr<LuauRuntime> scripting_;
         std::filesystem::path moduleRoot_;
         std::function<void(std::string_view)> diagnosticHandler_;
+        std::function<void(std::string_view, LogLevel)> leveledDiagnosticHandler_;
         std::function<void(std::string_view)> printHandler_;
         AssetLocator assetLocator_;
         std::function<std::optional<std::string>(std::string_view)> cookedMeshProvider_;
@@ -482,6 +524,8 @@ namespace york::engine {
         NetworkService *network_{nullptr};
         NetworkService::Config netConfig_;
         [[nodiscard]] std::string beginNetwork();
+        [[nodiscard]] double clockNow() const;
+        std::function<double()> clock_;
         void reportDiagnostic(std::string_view message, LogLevel level = LogLevel::Error);
         bool autoRenderScale_{false};
         int capturedWindowWidth_{};
@@ -498,6 +542,18 @@ namespace york::engine {
         bool simJobReady_{false};
         bool simJobDone_{true};
         bool simWorkerStop_{false};
+        // A capture a script asked for on the sim worker; joinSimJob renders
+        // it on the main thread while the worker waits (guarded by simMutex_).
+        struct CaptureRequest {
+            const CameraInstance *camera{};
+            std::uint32_t width{};
+            std::uint32_t height{};
+            bool includeUi{};
+            bool done{};
+            CameraCapture result;
+            std::exception_ptr error;
+        };
+        CaptureRequest *pendingCapture_{nullptr};
     };
 }
 

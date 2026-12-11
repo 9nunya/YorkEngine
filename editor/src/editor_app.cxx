@@ -1,4 +1,5 @@
 #include "editor/editor_app.hxx"
+#include "editor/runtime_bundle.hxx"
 #include "engine/audio/audio_service.hxx"
 #include "engine/core/world/world.hxx"
 #include "editor/executable_path.hxx"
@@ -44,6 +45,7 @@ namespace york::editor {
             for (const fs::path &candidate : {
                      fs::path{std::getenv("YORK_EDITOR_FONTS") ? std::getenv("YORK_EDITOR_FONTS") : ""},
                      executableDirectory() / "fonts",
+                     runtimeBundleDirectory().value_or(fs::path{}) / "fonts",
 #if defined(YORK_DEV_FONT_DIR)
                      fs::path{YORK_DEV_FONT_DIR},
 #endif

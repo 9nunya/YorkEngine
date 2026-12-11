@@ -69,6 +69,8 @@ namespace york::render {
         // Records the host's UI into the window pass in offscreen mode.
         void setOverlay(OverlayRecorder recorder);
         [[nodiscard]] CapturedImage captureViewport();
+        // Forgets temporal (TAA) history before a frame from another camera.
+        void invalidateTemporalHistory() noexcept;
         // Colour format of the window pass; overlay pipelines are built for it.
         [[nodiscard]] vk::Format getWindowColorFormat() const;
         [[nodiscard]] GpuHandles gpuHandles() const;

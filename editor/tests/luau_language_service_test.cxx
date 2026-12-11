@@ -66,6 +66,25 @@ int main() {
             check(diagnostic.start.line != 3 && diagnostic.start.line != 4,
                   "York globals (Instance, Vector3) must type-check: " + diagnostic.message);
 
+        // Test files require the built-in york/test module.
+        const fs::path testFile = root / "tests" / "sample.test.luau";
+        write(testFile, "");
+        service.setDocument(testFile,
+            "local T = require(\"york/test\")\n"
+            "T.describe(\"suite\", function()\n"
+            "    T.test(\"case\", function(t) t:expect(1):toBe(1) end)\n"
+            "end)\n"
+            "T.\n");
+        for (const auto &diagnostic : service.diagnostics(testFile)) {
+            std::cout << "test-file diagnostic " << diagnostic.start.line + 1 << ": " << diagnostic.message << '\n';
+            // Lines 5+ hold the unfinished `T.` used for completion below.
+            check(diagnostic.start.line >= 4, "require(\"york/test\") must resolve: " + diagnostic.message);
+        }
+        bool offersTest = false;
+        for (const auto &completion : service.complete(testFile, {4, 2}))
+            offersTest = offersTest || completion.label == "describe";
+        check(offersTest, "completion after T. should offer describe");
+
         const std::string hover = service.hover(main, {1, 8});
         check(hover.find("number") != std::string::npos, "hover over answer: " + hover);
 

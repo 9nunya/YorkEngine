@@ -41,6 +41,7 @@ get_property(YORK_MULTI_CONFIG GLOBAL PROPERTY GENERATOR_IS_MULTI_CONFIG)
 if(NOT YORK_MULTI_CONFIG AND CMAKE_BUILD_TYPE STREQUAL "Release")
   set(YORK_PLAYER_RUNTIME "$<TARGET_FILE:york-player>")
   set(YORK_PLAYER_DEPENDENCY york-player)
+  set(YORK_PLAYER_RUNTIME_DIR "$<TARGET_FILE_DIR:york-player>")
 else()
   # Debug editors (and every multi-config generator, e.g. Visual Studio)
   # ship a Release player built by a nested configure of this same tree.
@@ -63,6 +64,7 @@ else()
     endif()
   endforeach()
   set(YORK_PLAYER_BINARY_DIR "${CMAKE_BINARY_DIR}/player-release")
+  set(YORK_PLAYER_RUNTIME "${YORK_PLAYER_BINARY_DIR}/game/york-player${CMAKE_EXECUTABLE_SUFFIX}")
   ExternalProject_Add(york_player_release
     SOURCE_DIR "${CMAKE_SOURCE_DIR}"
     BINARY_DIR "${YORK_PLAYER_BINARY_DIR}"
@@ -79,10 +81,12 @@ else()
       ${YORK_PLAYER_SOURCE_ARGS}
     BUILD_COMMAND "${CMAKE_COMMAND}" --build "${YORK_PLAYER_BINARY_DIR}" --target york-player --config Release
     INSTALL_COMMAND ""
+    # Declared so the runtime bundle below can depend on the file itself.
+    BUILD_BYPRODUCTS "${YORK_PLAYER_RUNTIME}"
     BUILD_ALWAYS ON
     USES_TERMINAL_BUILD ON)
-  set(YORK_PLAYER_RUNTIME "${YORK_PLAYER_BINARY_DIR}/game/york-player${CMAKE_EXECUTABLE_SUFFIX}")
   set(YORK_PLAYER_DEPENDENCY york_player_release)
+  get_filename_component(YORK_PLAYER_RUNTIME_DIR "${YORK_PLAYER_RUNTIME}" DIRECTORY)
 endif()
 set(YORK_SHADER_DIR "${CMAKE_SOURCE_DIR}/visual/shaders")
 target_compile_definitions(YorkEditorCore PRIVATE YORK_DEV_SHADER_DIR="${YORK_SHADER_DIR}")
@@ -93,7 +97,37 @@ target_compile_definitions(YorkEditorCore PRIVATE YORK_DEV_SHADER_DIR="${YORK_SH
 file(GLOB YORK_SHADER_FILES CONFIGURE_DEPENDS
   "${YORK_SHADER_DIR}/*.vert" "${YORK_SHADER_DIR}/*.frag" "${YORK_SHADER_DIR}/*.glsl")
 
+# ---- Embedded runtime ------------------------------------------------------
+# york and york-editor carry the Release player, the engine shaders, the
+# editor fonts and the Luau definitions inside themselves (one GamePack built
+# by york-bundle, embedded by cmake/EmbedRuntime.cmake), so a lone `york` on
+# PATH can still build games. Files beside the binary, when present, still win.
+add_executable(york-bundle tools/york_bundle.cxx)
+target_link_libraries(york-bundle PRIVATE York::Engine)
+target_compile_features(york-bundle PRIVATE cxx_std_20)
+file(GLOB YORK_FONT_FILES CONFIGURE_DEPENDS "${YORK_FONT_DIR}/*")
+set(YORK_RUNTIME_BUNDLE "${CMAKE_BINARY_DIR}/york-runtime.ypak")
+set(YORK_RUNTIME_ENTRIES
+  "york-player${CMAKE_EXECUTABLE_SUFFIX}=${YORK_PLAYER_RUNTIME}"
+  "shaders/=${YORK_SHADER_DIR}"
+  "fonts/=${YORK_FONT_DIR}"
+  "YorkEngine.d.luau=${YORK_LUAU_DEFINITIONS_FILE}")
+if(WIN32)
+  # DLLs a dynamically linked player needs (vcpkg dynamic triplets).
+  list(APPEND YORK_RUNTIME_ENTRIES "*.dll=${YORK_PLAYER_RUNTIME_DIR}")
+endif()
+add_custom_command(OUTPUT "${YORK_RUNTIME_BUNDLE}"
+  COMMAND york-bundle "${YORK_RUNTIME_BUNDLE}" ${YORK_RUNTIME_ENTRIES}
+  DEPENDS york-bundle "${YORK_PLAYER_RUNTIME}" ${YORK_SHADER_FILES} ${YORK_FONT_FILES} "${YORK_LUAU_DEFINITIONS_FILE}"
+  COMMENT "Bundling the york-player runtime"
+  VERBATIM)
+add_custom_target(york_runtime_bundle DEPENDS "${YORK_RUNTIME_BUNDLE}")
+add_dependencies(york_runtime_bundle ${YORK_PLAYER_DEPENDENCY})
+include(EmbedRuntime)
+
 add_executable(york-editor src/main.cxx)
+york_embed_runtime(york-editor "${YORK_RUNTIME_BUNDLE}")
+add_dependencies(york-editor york_runtime_bundle)
 add_dependencies(york-editor ${YORK_PLAYER_DEPENDENCY})
 target_link_libraries(york-editor PRIVATE YorkEditorCore)
 set_property(TARGET york-editor APPEND PROPERTY LINK_DEPENDS ${YORK_SHADER_FILES})
@@ -108,13 +142,14 @@ add_custom_command(TARGET york-editor POST_BUILD
 
 # The york CLI lives with the editor (D5). It never opens a window, but it
 # links the editor core so `york build` packs a real standalone game through
-# the same GameBuilder the editor's Build uses (no source in the output), and
-# finds york-player and shaders beside itself.
+# the same GameBuilder the editor's Build uses (no source in the output). It
+# carries york-player and the shaders inside itself (see Embedded runtime).
 add_executable(york cli/york.cxx)
 target_compile_features(york PRIVATE cxx_std_20)
+york_embed_runtime(york "${YORK_RUNTIME_BUNDLE}")
+add_dependencies(york york_runtime_bundle)
 target_link_libraries(york PRIVATE YorkEditorCore)
-# york-editor's post-build copies york-player and shaders into this directory,
-# which york (built beside it) needs at runtime to pack a game.
+# `york editor` launches the york-editor built beside it.
 add_dependencies(york york-editor)
 
 if(BUILD_TESTING)
@@ -129,6 +164,23 @@ if(BUILD_TESTING)
   add_dependencies(EditorSmokeTest york-editor)
   target_link_libraries(EditorSmokeTest PRIVATE YorkEditorCore)
   target_compile_definitions(EditorSmokeTest PRIVATE YORK_TEST_ASSETS="${CMAKE_SOURCE_DIR}/visual/assets")
+  # `york` copied alone into an empty folder, with an empty user cache, still
+  # builds a working game from the runtime it carries inside itself.
+  add_test(NAME YorkStandaloneBuild
+           COMMAND ${CMAKE_COMMAND} -DYORK=$<TARGET_FILE:york>
+                   "-DPROJECT_MANIFEST=${CMAKE_SOURCE_DIR}/game/projects/york_tests/project.yorkproj"
+                   "-DWORK=${CMAKE_CURRENT_BINARY_DIR}/standalone-build"
+                   -P "${CMAKE_SOURCE_DIR}/cmake/YorkStandaloneBuild.cmake")
+  set_tests_properties(YorkStandaloneBuild PROPERTIES TIMEOUT 600)
   add_test(NAME EditorSmokeTest COMMAND EditorSmokeTest)
   set_tests_properties(EditorSmokeTest PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
 endif()
+
+# ---- Install -----------------------------------------------------------------
+# `cmake --install <build> --prefix <dir>` puts york and york-editor in
+# <dir>/bin. Each carries the player, shaders, fonts and definitions inside
+# itself, so nothing else is installed beside them. See install.sh / install.ps1.
+include(GNUInstallDirs)
+install(TARGETS york york-editor RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}" COMPONENT York)
+# For editors and language servers outside YorkEditor.
+install(FILES "${YORK_LUAU_DEFINITIONS_FILE}" DESTINATION "${CMAKE_INSTALL_DATADIR}/york" COMPONENT York)

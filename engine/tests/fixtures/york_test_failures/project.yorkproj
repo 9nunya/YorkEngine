@@ -1,0 +1,9 @@
+{
+  "schemaVersion": 1,
+  "name": "york_test_failures",
+  "engineVersion": "0.1.0",
+  "entryScript": "src/main.luau",
+  "startupScene": null,
+  "assetRoots": [],
+  "build": {"target": "host", "configuration": "debug"}
+}

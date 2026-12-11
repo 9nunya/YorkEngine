@@ -1,6 +1,9 @@
 #ifndef YORK_ENGINE_GRAPHICS_SERVICE_HXX
 #define YORK_ENGINE_GRAPHICS_SERVICE_HXX
 
+#include <cstdint>
+#include <filesystem>
+#include <functional>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -11,6 +14,16 @@
 #include "render/render_frame.hxx"
 
 namespace york::engine {
+    class CameraInstance;
+
+    // One rendered frame read back to the CPU: 8-bit RGBA, top row first,
+    // alpha forced opaque.
+    struct CameraCapture {
+        std::uint32_t width{};
+        std::uint32_t height{};
+        std::vector<std::uint8_t> rgba;
+    };
+
     // The player's quality choices, as opposed to what a scene authors. A
     // scene says "this place has bloom and depth of field"; these settings say
     // how much of that this machine and this player want, and how the frame is
@@ -87,10 +100,30 @@ namespace york::engine {
         // Narrows what a scene authored down to what the player allows.
         void constrain(render::PostProcessSettings &post) const;
 
+        // ---- Captures (game.Graphics:Capture / Screenshot) ----------------
+        // Renders the World from `camera` (null = the current camera) into a
+        // width x height image (0 = the window's size) and reads it back. The
+        // Engine installs the handler; it throws on a headless Engine.
+        using CaptureHandler = std::function<CameraCapture(const CameraInstance *camera, std::uint32_t width,
+                                                           std::uint32_t height, bool includeUi)>;
+        void setCaptureHandler(CaptureHandler handler);
+        [[nodiscard]] CameraCapture capture(const CameraInstance *camera, std::uint32_t width, std::uint32_t height,
+                                            bool includeUi) const;
+        // Where Image:Save and Screenshot write: relative paths only, kept
+        // inside this directory (the project folder; `york test` points it
+        // at the test output folder). Empty disables saving.
+        void setCaptureDirectory(std::filesystem::path directory);
+        [[nodiscard]] std::filesystem::path captureDirectory() const;
+        // `path` resolved under the capture directory, parent folders
+        // created. Throws for an absolute path, '..', or no directory.
+        [[nodiscard]] std::filesystem::path resolveCapturePath(std::string_view path) const;
+
     private:
         void commit(GraphicsSettings next);
 
         mutable std::mutex mutex_;
+        CaptureHandler captureHandler_;
+        std::filesystem::path captureDirectory_;
         GraphicsSettings settings_;
         bool dirty_{true};   // the first frame applies the initial values
     };

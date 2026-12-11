@@ -521,7 +521,84 @@ namespace york::engine {
             return relative.generic_string();
         }
 
+        struct BuiltinModule {
+            std::string source;
+            std::function<void(lua_State *)> push;
+        };
+
+        [[nodiscard]] static std::string builtinName(std::string_view request) {
+            std::string name{request};
+            if (name.ends_with(".luau")) name.resize(name.size() - 5);
+            return name;
+        }
+
+        // An engine-provided module: cached under "builtin:<name>" so it can
+        // never alias a project file of the same name.
+        int loadBuiltin(lua_State *thread, const std::string &name, const BuiltinModule &builtin) {
+            const std::string key = "builtin:" + name;
+            if (!getModuleCache(thread))
+                throw std::runtime_error("module cache is unavailable");
+            lua_getfield(thread, -1, key.c_str());
+            if (!lua_isnil(thread, -1)) {
+                lua_remove(thread, -2);
+                return 1;
+            }
+            lua_pop(thread, 2);
+
+            if (builtin.push) {
+                const int top = lua_gettop(thread);
+                builtin.push(thread);
+                if (lua_gettop(thread) != top + 1)
+                    throw std::logic_error("native module '" + name + "' must push exactly one value");
+            } else {
+                if (std::find(loading.begin(), loading.end(), key) != loading.end())
+                    throw std::runtime_error("cyclic require of '" + name + "'");
+                size_t bytecodeSize = 0;
+                std::unique_ptr<char, decltype(&std::free)> bytecode{
+                    luau_compile(builtin.source.data(), builtin.source.size(), &compileOptions(), &bytecodeSize),
+                    &std::free};
+                if (!bytecode) throw std::bad_alloc{};
+                lua_State *module = lua_newthread(thread);
+                luaL_sandboxthread(module);
+                const std::string chunkName = "@" + name;
+                lua_pushcfunction(module, errorHandler, "York.traceError");
+                int status = luau_load(module, chunkName.c_str(), bytecode.get(), bytecodeSize, 0);
+                if (status == LUA_OK)
+                    registerChunk(module, name);
+                const bool nested = running;
+                if (!nested) {
+                    running = true;
+                    deadline = std::chrono::steady_clock::now() + budget;
+                }
+                loading.push_back(key);
+                if (status == LUA_OK)
+                    status = lua_pcall(module, 0, 1, 1);
+                loading.pop_back();
+                if (!nested) running = false;
+                if (status != LUA_OK) {
+                    const char *message = lua_tostring(module, -1);
+                    std::string error = message ? message : "unknown module error";
+                    lua_pop(thread, 1);
+                    throw std::runtime_error("module '" + name + "': " + error);
+                }
+                if (lua_isnil(module, -1)) {
+                    lua_pop(module, 1);
+                    lua_pushboolean(module, true);
+                }
+                lua_xmove(module, thread, 1);
+                lua_remove(thread, -2);
+            }
+            if (!getModuleCache(thread))
+                throw std::runtime_error("module cache is unavailable");
+            lua_pushvalue(thread, -2);
+            lua_setfield(thread, -2, key.c_str());
+            lua_pop(thread, 1);
+            return 1;
+        }
+
         int loadModule(lua_State *thread, std::string_view request) {
+            if (const auto builtin = builtins.find(builtinName(request)); builtin != builtins.end())
+                return loadBuiltin(thread, builtin->first, builtin->second);
             if (bytecodeProvider)
                 return loadModuleFromBytecode(thread, moduleKey(request));
             const ModuleLocation location = resolveModule(request);
@@ -1109,6 +1186,7 @@ namespace york::engine {
         std::function<void(std::string_view)> warnHandler;
         std::function<void(std::string_view)> sceneRequest;
         std::function<std::optional<std::string>(std::string_view)> bytecodeProvider;
+        std::map<std::string, BuiltinModule, std::less<>> builtins;
 
         LuauDebugHost *debugHost{};
         std::map<std::string, std::set<int>, std::less<>> breakpoints;
@@ -1220,6 +1298,14 @@ namespace york::engine {
 
     void LuauRuntime::setPrintHandler(std::function<void(std::string_view)> handler) {
         impl_->printHandler = std::move(handler);
+    }
+
+    void LuauRuntime::addBuiltinModule(std::string name, std::string source) {
+        impl_->builtins[impl_->builtinName(name)] = {.source = std::move(source), .push = {}};
+    }
+
+    void LuauRuntime::addNativeModule(std::string name, std::function<void(lua_State *)> push) {
+        impl_->builtins[impl_->builtinName(name)] = {.source = {}, .push = std::move(push)};
     }
 
     void LuauRuntime::setBytecodeProvider(std::function<std::optional<std::string>(std::string_view)> provider) {

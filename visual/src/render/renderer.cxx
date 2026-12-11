@@ -1066,6 +1066,10 @@ namespace york::render {
         overlayRecorder_ = std::move(recorder);
     }
 
+    void Renderer::invalidateTemporalHistory() noexcept {
+        if (postProcess_) postProcess_->invalidateHistory();
+    }
+
     CapturedImage Renderer::captureViewport() {
         if (!lastViewportFrame_)
             throw std::logic_error("no frame has been rendered into a viewport target yet");

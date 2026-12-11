@@ -42,6 +42,17 @@ add_library(YorkEngineLayer STATIC ${ENGINE_SOURCE_FILES})
 target_compile_definitions(YorkEngineLayer PRIVATE YORK_SOURCE_ASSET_DIR="${CMAKE_SOURCE_DIR}/assets")
 add_library(York::Engine ALIAS YorkEngineLayer)
 
+# The york/test Luau module the test runner provides (engine/testing).
+include(EmbedFile)
+york_embed_file(YorkEngineLayer "${CMAKE_CURRENT_SOURCE_DIR}/testing/york_test.luau"
+                york::engine::testing::detail kYorkTestModule)
+
+# `york-test <project.yorkproj> ...`: the Luau test runner on its own (the
+# `york test` command runs the same code). Built in player-only trees too.
+add_executable(york-test tools/york_test_main.cxx)
+target_link_libraries(york-test PRIVATE YorkEngineLayer)
+target_compile_features(york-test PRIVATE cxx_std_20)
+
 target_include_directories(YorkEngineLayer
   PUBLIC
     "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>")
@@ -127,6 +138,26 @@ if(BUILD_TESTING)
   add_executable(HeadlessEngineTest tests/headless_engine_test.cxx)
   target_link_libraries(HeadlessEngineTest PRIVATE YorkEngineLayer)
   add_test(NAME HeadlessEngineTest COMMAND HeadlessEngineTest)
+  # The Luau test framework, end to end: the sample project's suite (every
+  # scenario), the failure fixture (every way a test can fail is reported),
+  # and bit-identical physics across runs and speeds.
+  add_test(NAME YorkTestFramework
+           COMMAND york-test "${CMAKE_SOURCE_DIR}/game/projects/york_tests"
+                   --out "${CMAKE_CURRENT_BINARY_DIR}/york-test-out"
+                   --junit "${CMAKE_CURRENT_BINARY_DIR}/york-test-out/junit.xml")
+  add_test(NAME YorkTestFrameworkFailures
+           COMMAND york-test "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/york_test_failures"
+                   --out "${CMAKE_CURRENT_BINARY_DIR}/york-test-failures-out")
+  set_tests_properties(YorkTestFrameworkFailures PROPERTIES
+    PASS_REGULAR_EXPRESSION "9 tests: 0 passed, 9 failed, 0 skipped")
+  add_test(NAME YorkTestDeterminism
+           COMMAND ${CMAKE_COMMAND} -DYORK_TEST=$<TARGET_FILE:york-test>
+                   "-DPROJECT_DIR=${CMAKE_SOURCE_DIR}/game/projects/york_tests"
+                   "-DFILTER=lands the same way"
+                   -P "${CMAKE_SOURCE_DIR}/cmake/YorkTestDeterminism.cmake")
+  add_executable(CameraCaptureTest tests/camera_capture_test.cxx)
+  target_link_libraries(CameraCaptureTest PRIVATE YorkEngineLayer)
+  add_test(NAME CameraCaptureTest COMMAND CameraCaptureTest)
   add_executable(AudioTest tests/audio_test.cxx)
   target_link_libraries(AudioTest PRIVATE YorkEngineLayer)
   target_compile_definitions(AudioTest PRIVATE

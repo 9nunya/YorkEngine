@@ -1,4 +1,6 @@
 #include "editor/luau_language_service.hxx"
+#include "editor/runtime_bundle.hxx"
+#include "engine/testing/test_runner.hxx"
 #include "editor/executable_path.hxx"
 
 #include <algorithm>
@@ -83,11 +85,19 @@ namespace york::editor {
 
         // Disk plus open buffers, and York's require() rules (mirrors the
         // runtime's resolveModule and lsp/YorkPlatform.cpp).
+        // require("york/test") is built into the runtime, not a project file;
+        // checking it against the same source the runtime embeds keeps test
+        // files free of "unknown require" and gives T.* completion.
+        constexpr std::string_view kTestModuleName = "@york/test";
+
         class ProjectFileResolver final : public Luau::FileResolver {
         public:
             explicit ProjectFileResolver(fs::path sourceRoot) : sourceRoot_{std::move(sourceRoot)} {}
 
             std::optional<Luau::SourceCode> readSource(const Luau::ModuleName &name) override {
+                if (name == kTestModuleName)
+                    return Luau::SourceCode{std::string{engine::testing::testModuleSource()},
+                                            Luau::SourceCode::Module};
                 if (const auto open = documents.find(name); open != documents.end())
                     return Luau::SourceCode{open->second, Luau::SourceCode::Module};
                 if (auto text = readText(name))
@@ -100,6 +110,8 @@ namespace york::editor {
                 const auto *literal = expression ? expression->as<Luau::AstExprConstantString>() : nullptr;
                 if (literal == nullptr || literal->value.size == 0)
                     return std::nullopt;
+                if (std::string_view{literal->value.data, literal->value.size} == "york/test")
+                    return Luau::ModuleInfo{std::string{kTestModuleName}};
                 fs::path relative{std::string{literal->value.data, literal->value.size}};
                 if (relative.is_absolute() || relative.has_root_name() || relative.has_root_directory())
                     return std::nullopt;
@@ -119,6 +131,8 @@ namespace york::editor {
             }
 
             std::string getHumanReadableModuleName(const Luau::ModuleName &name) const override {
+                if (name == kTestModuleName)
+                    return "york/test";
                 const fs::path path{name};
                 std::error_code error;
                 const fs::path relative = fs::relative(path, sourceRoot_, error);
@@ -183,6 +197,8 @@ namespace york::editor {
             candidates.emplace_back(explicitPath);
         if (const fs::path directory = executableDirectory(); !directory.empty())
             candidates.push_back(directory / "YorkEngine.d.luau");
+        if (const auto bundle = runtimeBundleDirectory())
+            candidates.push_back(*bundle / "YorkEngine.d.luau");
 #if defined(YORK_DEV_LUAU_DEFINITIONS)
         candidates.emplace_back(YORK_DEV_LUAU_DEFINITIONS);
 #endif
