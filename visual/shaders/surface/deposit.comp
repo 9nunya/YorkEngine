@@ -1,0 +1,105 @@
+#version 450
+
+// Surface layer, frame step 1 (fluid/surface_layer.hxx): liquid arriving on
+// the surface. Threads below counts.z take the CPU's deposits; the rest read
+// the solver's impact list of this frame (recorded earlier in the same
+// command buffer): every settled film (kind 1) and spray deposit (kind 2) on
+// a collider of the layer's (or the container), on a surface facing up, is
+// added to the cell owning where it lies. A cell whose bed is not known yet
+// asks for it (the bed kernel runs next), from just above the deposit.
+// Volumes become whole units, stochastically rounded (a spray drop is a few
+// units), so the mean is exact. On a coarse level the deposit marks its
+// sub-cell in the cell's footprint (surface/detail.glsl).
+layout(local_size_x = 256) in;
+
+#include "surface/common.glsl"
+
+struct Deposit {
+    vec4 positionVolume; // xyz on the surface (m), w volume (m^3)
+    uvec4 material;      // x material id
+};
+
+layout(std430, set = 0, binding = 0) buffer Cells { uvec4 cells[]; };
+layout(std430, set = 0, binding = 1) readonly buffer Params {
+    Header h;
+    SurfaceMaterial materials[16];
+    GroundShape ground[];
+} P;
+layout(std430, set = 0, binding = 2) readonly buffer Deposits { Deposit deposits[]; };
+layout(std430, set = 0, binding = 3) readonly buffer Impacts { uint impacts[]; };
+layout(std430, set = 0, binding = 4) buffer Report { uint report[]; };
+
+#include "surface/helpers.glsl"
+#include "surface/wide.glsl"
+#include "surface/detail.glsl"
+
+const uint kContainer = 0xFFFFFFFFu;
+const float kFloorNormal = 0.7;
+
+void deposit(vec3 position, float volume, uint material, uint salt) {
+    uint units = stochasticUnits(volume / kUnit, salt, P.h.masks.w);
+    if (units == 0u || material >= 15u)
+        return;
+    uint level;
+    ivec2 c;
+    if (!ownerOf(position.xz, level, c)) {
+        addWide(kLostLo, units);
+        return;
+    }
+    uint index = indexOf(level, c);
+    atomicAdd(cells[index].x, units);
+    uint meta = cells[index].w;
+    // Dry: it takes this liquid (two arriving at once on a dry cell is rare
+    // enough to ignore).
+    if (materialOf(meta) == kNone)
+        atomicOr(cells[index].w, material + 1u);
+    atomicOr(cells[index].w, 0xFFu << 16);
+    if (level > 0u) {
+        // Its sub-cell in the coarse cell's footprint.
+        uint bit = subBit(level, c, position.xz);
+        uint at = detailBase(index) + (bit >> 7);
+        uint word = (bit >> 5) & 3u;
+        uint value = 1u << (bit & 31u);
+        if (word == 0u)
+            atomicOr(cells[at].x, value);
+        else if (word == 1u)
+            atomicOr(cells[at].y, value);
+        else if (word == 2u)
+            atomicOr(cells[at].z, value);
+        else
+            atomicOr(cells[at].w, value);
+    }
+    if ((meta & kValid) == 0u) {
+        atomicMax(cells[index].y, orderedBits(position.y + kProbe));
+        atomicOr(cells[index].w, kNeeded | kDeposited);
+    }
+}
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    uint cpu = P.h.counts.z;
+    if (i < cpu) {
+        Deposit d = deposits[i];
+        deposit(d.positionVolume.xyz, d.positionVolume.w, d.material.x, i * 2654435761u + 17u);
+        return;
+    }
+    if (P.h.counts.w == 0u)
+        return;
+    uint j = i - cpu;
+    // impacts[4]: this frame's count, possibly past the list's capacity.
+    if (j >= min(impacts[4], P.h.impact.y))
+        return;
+    uint at = P.h.impact.x + j * 12u;
+    uint kind = impacts[at + 11u];
+    if (kind != 1u && kind != 2u)
+        return;
+    uint collider = impacts[at + 9u];
+    if (collider != kContainer) {
+        if (collider >= 128u || ((P.h.layerColliders[collider >> 5] >> (collider & 31u)) & 1u) == 0u)
+            return;
+    }
+    if (uintBitsToFloat(impacts[at + 5u]) < kFloorNormal)
+        return;
+    vec3 position = vec3(uintBitsToFloat(impacts[at]), uintBitsToFloat(impacts[at + 1u]), uintBitsToFloat(impacts[at + 2u]));
+    deposit(position, uintBitsToFloat(impacts[at + 7u]), impacts[at + 8u], j * 2246822519u + 7u);
+}

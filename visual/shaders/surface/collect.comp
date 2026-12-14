@@ -1,0 +1,202 @@
+#version 450
+
+// Surface layer, frame step 3 (fluid/surface_layer.hxx): the report and the
+// grass stain map from every cell.
+//   totals   volume per material (the cells' and their spills not handed back),
+//            residue per material, wet cells, the wet bounds, the deepest
+//   spills   each cell's spilled units as a record (where it ran over the
+//            edge, which way, how much); past masks.y records a cell keeps
+//            its spill for a later frame
+//   stain    level 1's map: a packed RGBA8 per cell (linear colour,
+//            amount) of the staining liquid or residue on it, written by
+//            the level 1 cell's thread (under level 0, the strongest of the
+//            level 0 cells it covers). Only the rectangles a frame runs over
+//            are rewritten: elsewhere nothing has changed.
+layout(local_size_x = 256) in;
+
+#include "surface/common.glsl"
+
+layout(std430, set = 0, binding = 0) readonly buffer Cells { uvec4 cells[]; };
+layout(std430, set = 0, binding = 1) buffer Spill { uint spill[]; };
+layout(std430, set = 0, binding = 2) readonly buffer Params {
+    Header h;
+    SurfaceMaterial materials[16];
+    GroundShape ground[];
+} P;
+layout(std430, set = 0, binding = 3) buffer Report { uint report[]; };
+layout(std430, set = 0, binding = 4) buffer Stain { uint stain[]; };
+
+layout(push_constant) uniform Push {
+    ivec4 region; // x, y the rectangle's first cell (i, j); z its width; w its cells
+    uvec4 pass;   // x level, y substep, z dt (float bits), w 0
+} p;
+
+#include "surface/helpers.glsl"
+#include "surface/region.glsl"
+
+const vec2 kDirections[4] = vec2[](vec2(1, 0), vec2(-1, 0), vec2(0, 1), vec2(0, -1));
+// How fast liquid leaves over a ledge (m/s): it falls from there.
+const float kSpillSpeed = 0.25;
+
+// Volume (lo, hi) per material, then residue: 64 words.
+shared uint sums[64];
+shared uint sBounds[6];
+shared uint sWet;
+shared uint sDamp;
+shared uint sDeepest;
+
+void addShared(uint slot, uint value) {
+    if (value == 0u)
+        return;
+    uint old = atomicAdd(sums[slot], value);
+    if (old + value < old)
+        atomicAdd(sums[slot + 1u], 1u);
+}
+
+uint pack(vec3 colour, float amount) {
+    uvec4 b = uvec4(clamp(vec4(colour, amount), 0.0, 1.0) * 255.0 + 0.5);
+    return b.r | (b.g << 8) | (b.b << 16) | (b.a << 24);
+}
+
+// The stain one cell shows: (colour, amount 0..1).
+vec4 stainOf(uvec4 cell, uint level) {
+    uint material = materialOf(cell.w);
+    uint residueMaterial = (cell.w >> 4) & kMaterialMask;
+    float wet = 0.0, dry = 0.0;
+    if (material != kNone && cell.x > 0u)
+        wet = clamp(depthOf(cell.x, level) / 0.002, 0.0, 1.0) * P.materials[material - 1u].b.y;
+    if (residueMaterial != kNone)
+        dry = clamp(depthOf(cell.z, level) / 0.0004, 0.0, 1.0) * P.materials[residueMaterial - 1u].b.y;
+    if (max(wet, dry) <= 0.004)
+        return vec4(0.0);
+    return wet >= dry ? vec4(P.materials[material - 1u].stain.rgb, wet)
+                      : vec4(P.materials[residueMaterial - 1u].dried.rgb, dry);
+}
+
+// Level 1's stain map entry for cell c (level 1): its own, or under level
+// 0, the strongest of the level 0 cells it covers.
+void writeStain(uint index, ivec2 c) {
+    vec4 best = vec4(0.0);
+    if (inHole(1u, c)) {
+        int r = int(P.h.levels[0].dims.z);
+        ivec2 first = (c - P.h.levels[1].hole.xy) * r;
+        for (int k = 0; k < r * r; ++k) {
+            vec4 s = stainOf(cells[indexOf(0u, first + ivec2(k % r, k / r))], 0u);
+            if (s.a > best.a)
+                best = s;
+        }
+    } else {
+        best = stainOf(cells[index], 1u);
+    }
+    stain[uint(c.y) * P.h.levels[1].dims.x + uint(c.x)] = best.a > 0.0 ? pack(best.rgb, best.a) : 0u;
+}
+
+void process(uint index, uint level, ivec2 c) {
+    uvec4 cell = cells[index];
+    uint word = spill[index];
+    uint spilled = word & kSpillUnits;
+    uint material = materialOf(cell.w);
+    uint wetness = (cell.w >> 16) & 0xFFu;
+    if (cell.x == 0u && spilled == 0u && cell.z == 0u && wetness == 0u)
+        return;
+    // Spilled units recorded below leave the layer (the caller has them).
+    uint held = cell.x;
+    uint residueMaterial = (cell.w >> 4) & kMaterialMask;
+    if (residueMaterial != kNone)
+        addShared(32u + 2u * (residueMaterial - 1u), cell.z);
+    float size = P.h.levels[level].place.z;
+    vec2 centre = centreOf(level, c);
+    float depth = depthOf(cell.x, level);
+    float bed = uintBitsToFloat(cell.y);
+    if (cell.x == 0u && wetness > 0u)
+        atomicAdd(sDamp, 1u);
+    if (cell.x > 0u) {
+        atomicAdd(sWet, 1u);
+        atomicMax(sDeepest, floatBitsToUint(depth));
+    }
+    // The bounds hold the damp cells too: they are drawn (darkened) and
+    // stepped (drying) as well.
+    if (cell.x > 0u || wetness > 0u) {
+        if ((cell.w & kValid) != 0u && (cell.w & kHole) == 0u) {
+            vec3 lo = vec3(centre.x - 0.5 * size, bed, centre.y - 0.5 * size);
+            vec3 hi = vec3(centre.x + 0.5 * size, bed + depth, centre.y + 0.5 * size);
+            for (int k = 0; k < 3; ++k) {
+                atomicMax(sBounds[k], ~orderedBits(lo[k]));
+                atomicMax(sBounds[3 + k], orderedBits(hi[k]));
+            }
+        }
+    }
+    if (spilled > 0u && material == kNone) {
+        // Its liquid was cleared.
+        spill[index] = 0u;
+        spilled = 0u;
+    }
+    if (spilled > 0u && material != kNone) {
+        uint slot = atomicAdd(report[kSpillCount], 1u);
+        if (slot < P.h.masks.y) {
+            vec2 away = vec2(0.0);
+            uint mask = word >> 28;
+            for (uint d = 0u; d < 4u; ++d)
+                if ((mask & (1u << d)) != 0u)
+                    away += kDirections[d];
+            if (dot(away, away) > 0.0)
+                away = normalize(away);
+            vec2 at = centre + away * (0.5 * size + 0.004);
+            uint base = kReportHeader + slot * kSpillWords;
+            report[base + 0u] = floatBitsToUint(at.x);
+            report[base + 1u] = floatBitsToUint(bed + depth + 0.004);
+            report[base + 2u] = floatBitsToUint(at.y);
+            report[base + 3u] = spilled;
+            report[base + 4u] = floatBitsToUint(away.x * kSpillSpeed);
+            report[base + 5u] = floatBitsToUint(-0.1);
+            report[base + 6u] = floatBitsToUint(away.y * kSpillSpeed);
+            report[base + 7u] = material - 1u;
+            spill[index] = word & ~kSpillUnits;
+            spilled = 0u;
+        }
+    }
+    if (material != kNone)
+        addShared(2u * (material - 1u), held + spilled);
+}
+
+void main() {
+    uint t = gl_LocalInvocationID.x;
+    if (t < 64u)
+        sums[t] = 0u;
+    if (t < 6u)
+        sBounds[t] = 0u;
+    if (t == 0u) {
+        sWet = 0u;
+        sDamp = 0u;
+        sDeepest = 0u;
+    }
+    barrier();
+    uint index, level;
+    ivec2 c;
+    if (regionCell(index, level, c)) {
+        if (level == 1u)
+            writeStain(index, c);
+        if (!inHole(level, c))
+            process(index, level, c);
+    }
+    barrier();
+    if (t < 64u && (t & 1u) == 0u) {
+        uint lo = sums[t];
+        uint hi = sums[t + 1u];
+        uint word = t < 32u ? kVolume + t : kResidue + (t - 32u);
+        if (lo != 0u || hi != 0u) {
+            uint old = atomicAdd(report[word], lo);
+            atomicAdd(report[word + 1u], hi + (old + lo < old ? 1u : 0u));
+        }
+    }
+    if (t < 6u && sBounds[t] != 0u)
+        atomicMax(report[kBounds + t], sBounds[t]);
+    if (t == 0u) {
+        if (sWet != 0u)
+            atomicAdd(report[kWetCells], sWet);
+        if (sDamp != 0u)
+            atomicAdd(report[kDampCells], sDamp);
+        if (sDeepest != 0u)
+            atomicMax(report[kMaxDepth], sDeepest);
+    }
+}

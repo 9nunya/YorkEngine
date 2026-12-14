@@ -1,0 +1,264 @@
+#version 450
+
+// Surface layer, substep step 2 (fluid/surface_layer.hxx): each cell's
+// volume after the flux pass, in whole units: its own outflow (to every
+// side, spills included) leaves, and what its same-level neighbours sent it
+// arrives (the other levels' transfers were added in the flux pass). Then:
+//   evaporation  its material's rate (m/s of depth) over the cell's area
+//   soaking      the bed's porosity times kSoakRate
+//   residue      the solids fraction of both stays behind, dry
+//   wetness      255 while wet, fading over kWetTime once dry (the darkened
+//                ground a puddle leaves)
+//   clearing     the liquid and residue of a cleared material go
+//   footprint    on a coarse level, where in the cell the liquid lies
+//                (surface/detail.glsl): grown when it holds more than a pool
+//                depth over its footprint (liquid flowing in, or none
+//                marked yet), first over the sub-cells next to the wet ones,
+//                then toward the wetter neighbouring cells; forgotten once
+//                the cell is dry and no longer darkened. Residue lies where
+//                the liquid did.
+// Amounts are stochastically rounded, so the mean rate is exact. What
+// evaporated and soaked in is summed per material into the report.
+layout(local_size_x = 256) in;
+
+#include "surface/common.glsl"
+
+layout(std430, set = 0, binding = 0) buffer Cells { uvec4 cells[]; };
+layout(std430, set = 0, binding = 1) readonly buffer Flow { vec4 flow[]; };
+layout(std430, set = 0, binding = 2) readonly buffer Outs { uvec4 outs[]; };
+layout(std430, set = 0, binding = 3) readonly buffer Spill { uint spill[]; };
+layout(std430, set = 0, binding = 4) readonly buffer Params {
+    Header h;
+    SurfaceMaterial materials[16];
+    GroundShape ground[];
+} P;
+layout(std430, set = 0, binding = 5) buffer Report { uint report[]; };
+
+layout(push_constant) uniform Push {
+    ivec4 region; // x, y the rectangle's first cell (i, j); z its width; w its cells
+    uvec4 pass;   // x level, y substep, z dt (float bits), w 0
+} p;
+
+#include "surface/helpers.glsl"
+#include "surface/region.glsl"
+#include "surface/wide.glsl"
+#include "surface/detail.glsl"
+
+const ivec2 kDirections[4] = ivec2[](ivec2(1, 0), ivec2(-1, 0), ivec2(0, 1), ivec2(0, -1));
+const float kSoakRate = 5.0e-6; // SurfaceLayer::kSoakRate
+const float kWetTime = 90.0;    // s a dried surface stays darkened
+
+// Per-workgroup sums before one global add: evaporated then soaked, a low
+// and a high word per material.
+shared uint sums[64];
+
+void addShared(uint slot, uint value) {
+    if (value == 0u)
+        return;
+    uint old = atomicAdd(sums[slot], value);
+    if (old + value < old)
+        atomicAdd(sums[slot + 1u], 1u);
+}
+
+
+// The liquid's footprint in a coarse cell grown to hold `units` at its
+// material's pool depth: the sub-cells already wet first, then those next to
+// them, then the ones toward the wetter neighbouring cells (the depths of
+// the 3 x 3 cells round it, interpolated), a little noise breaking ties so
+// no edge runs along the grid.
+float growWeight(uint b, uint r, ivec2 c, float d[9], uint old[8]) {
+    ivec2 s = ivec2(int(b % r), int(b / r));
+    vec2 at = (vec2(s) + 0.5) / float(r) - 0.5; // -0.5..0.5 across the cell
+    int dx = at.x < 0.0 ? -1 : 1;
+    int dy = at.y < 0.0 ? -1 : 1;
+    vec2 f = abs(at);
+    float near = mix(d[4], d[4 + dx], f.x);
+    float far = mix(d[4 + 3 * dy], d[4 + 3 * dy + dx], f.x);
+    float w = mix(near, far, f.y);
+    bool next = (s.x > 0 && maskHas(old, b - 1u)) || (s.x + 1 < int(r) && maskHas(old, b + 1u)) ||
+                (s.y > 0 && maskHas(old, b - r)) || (s.y + 1 < int(r) && maskHas(old, b + r));
+    return w + (maskHas(old, b) ? 4.0 : 0.0) + (next ? 2.0 : 0.0) +
+           0.35 * random01(b, hash32(uint(c.x) * 73856093u ^ uint(c.y) * 19349663u));
+}
+
+void grow(uint level, ivec2 c, uint units, float poolDepth, inout uint mask[8]) {
+    uint r = subPerSide(level);
+    float sub = P.h.levels[level].place.z / float(r);
+    uint want = uint(clamp(round(float(units) * kUnit / (max(poolDepth, 1.0e-5) * sub * sub)), 1.0, float(r * r)));
+    float d[9];
+    float deepest = 1.0e-12;
+    for (int k = 0; k < 9; ++k) {
+        ivec2 n = c + ivec2(k % 3 - 1, k / 3 - 1);
+        d[k] = 0.0;
+        if (inSquare(level, n) && !inHole(level, n))
+            d[k] = depthOf(cells[indexOf(level, n)].x, level);
+        deepest = max(deepest, d[k]);
+    }
+    for (int k = 0; k < 9; ++k)
+        d[k] /= deepest;
+    uint old[8] = mask;
+    // The threshold passing `want` sub-cells, by bisection.
+    float lo = -1.0, hi = 8.0;
+    for (int iteration = 0; iteration < 18; ++iteration) {
+        float t = 0.5 * (lo + hi);
+        uint count = 0u;
+        for (uint b = 0u; b < r * r; ++b)
+            if (growWeight(b, r, c, d, old) > t)
+                ++count;
+        if (count >= want)
+            lo = t;
+        else
+            hi = t;
+    }
+    for (uint w = 0u; w < kMaskWords; ++w)
+        mask[w] = 0u;
+    for (uint b = 0u; b < r * r; ++b)
+        if (growWeight(b, r, c, d, old) > lo)
+            mask[b >> 5] |= 1u << (b & 31u);
+}
+
+void footprint(uint index, uint level, ivec2 c, uint volume, uint material, uint residue, uint wetness) {
+    uint base = detailBase(index);
+    uvec4 l0 = cells[base], l1 = cells[base + 1u], r0 = cells[base + 2u], r1 = cells[base + 3u];
+    uint liquid[8] = uint[8](l0.x, l0.y, l0.z, l0.w, l1.x, l1.y, l1.z, l1.w);
+    uint dried[8] = uint[8](r0.x, r0.y, r0.z, r0.w, r1.x, r1.y, r1.z, r1.w);
+    uint r = subPerSide(level);
+    uint pop = maskPop(liquid);
+    if (volume > 0u && material != kNone) {
+        float sub = P.h.levels[level].place.z / float(r);
+        float poolDepth = P.materials[material - 1u].a.x;
+        if (pop == 0u || (pop < r * r && float(volume) * kUnit > 2.0 * poolDepth * float(pop) * sub * sub))
+            grow(level, c, volume, poolDepth, liquid);
+    } else if (wetness == 0u) {
+        for (uint w = 0u; w < kMaskWords; ++w)
+            liquid[w] = 0u;
+    }
+    if (residue == 0u) {
+        for (uint w = 0u; w < kMaskWords; ++w)
+            dried[w] = 0u;
+    } else if (maskPop(dried) == 0u) {
+        // Residue lies where the liquid it dried from did (anywhere in the
+        // cell when that is not known).
+        bool known = maskPop(liquid) > 0u;
+        for (uint b = 0u; b < r * r; ++b)
+            if (!known || maskHas(liquid, b))
+                dried[b >> 5] |= 1u << (b & 31u);
+    }
+    uvec4 nl0 = uvec4(liquid[0], liquid[1], liquid[2], liquid[3]);
+    uvec4 nl1 = uvec4(liquid[4], liquid[5], liquid[6], liquid[7]);
+    uvec4 nr0 = uvec4(dried[0], dried[1], dried[2], dried[3]);
+    uvec4 nr1 = uvec4(dried[4], dried[5], dried[6], dried[7]);
+    if (nl0 != l0) cells[base] = nl0;
+    if (nl1 != l1) cells[base + 1u] = nl1;
+    if (nr0 != r0) cells[base + 2u] = nr0;
+    if (nr1 != r1) cells[base + 3u] = nr1;
+}
+
+void process(uint index, uint level, ivec2 c) {
+    uvec4 cell = cells[index];
+    if (inHole(level, c))
+        return;
+    uint material = materialOf(cell.w);
+    uvec4 own = (cell.x > 0u || (cell.w & kFlowing) != 0u) ? outs[index] : uvec4(0u);
+    uint leaving = own.x + own.y + own.z + own.w;
+    uint arriving = 0u;
+    uint biggest = 0u;
+    uint biggestMaterial = kNone;
+    for (uint d = 0u; d < 4u; ++d) {
+        ivec2 n = c + kDirections[d];
+        if (!inSquare(level, n) || inHole(level, n))
+            continue;
+        uint ni = indexOf(level, n);
+        uvec4 nc = cells[ni];
+        if (nc.x == 0u && (nc.w & kFlowing) == 0u)
+            continue;
+        uint toward = d ^ 1u;
+        uint units = outs[ni][toward];
+        if (units == 0u || ((spill[ni] >> 28) & (1u << toward)) != 0u)
+            continue;
+        arriving += units;
+        if (units > biggest) {
+            biggest = units;
+            biggestMaterial = materialOf(nc.w);
+        }
+    }
+    if (cell.x == 0u && arriving == 0u && cell.z == 0u && (cell.w & (0xFFu << 16)) == 0u &&
+        (cell.w & kFlowing) == 0u)
+        return;
+
+    // A cell whose spill is not collected yet keeps its material for it.
+    bool spilling = (spill[index] & kSpillUnits) != 0u;
+    uint kept = cell.x - min(leaving, cell.x);
+    uint volume = kept + arriving;
+    if (biggest > kept)
+        material = biggestMaterial;
+    if (volume == 0u && !spilling)
+        material = kNone;
+
+    float size = P.h.levels[level].place.z;
+    float area = size * size;
+    float dt = uintBitsToFloat(p.pass.z);
+    uint salt = P.h.masks.w ^ (p.pass.y * 0x85EBCA6Bu);
+    uint residue = cell.z;
+    uint residueMaterial = (cell.w >> 4) & kMaterialMask;
+    if (volume > 0u && material != kNone) {
+        SurfaceMaterial m = P.materials[material - 1u];
+        uint evaporated = min(stochasticUnits(m.a.w * dt * area / kUnit, index * 3u, salt), volume);
+        volume -= evaporated;
+        float porosity = float(cell.w >> 24) / 255.0;
+        uint soaked = min(stochasticUnits(porosity * kSoakRate * dt * area / kUnit, index * 3u + 1u, salt), volume);
+        volume -= soaked;
+        uint dried = stochasticUnits(float(evaporated + soaked) * m.b.x, index * 3u + 2u, salt);
+        if (dried > 0u) {
+            residue += dried;
+            residueMaterial = material;
+        }
+        addShared(2u * (material - 1u), evaporated);
+        addShared(32u + 2u * (material - 1u), soaked);
+        if (volume == 0u && !spilling)
+            material = kNone;
+    }
+    uint cleared = P.h.masks.x;
+    if (material != kNone && ((cleared >> (material - 1u)) & 1u) != 0u) {
+        // (its uncollected spill is collected and dropped by the caller)
+        volume = 0u;
+        material = kNone;
+    }
+    if (residueMaterial != kNone && ((cleared >> (residueMaterial - 1u)) & 1u) != 0u) {
+        residue = 0u;
+        residueMaterial = kNone;
+    }
+    uint wetness = (cell.w >> 16) & 0xFFu;
+    if (volume > 0u)
+        wetness = 255u;
+    else
+        wetness -= min(wetness, stochasticUnits(255.0 * dt / kWetTime, index * 3u + 1u, salt ^ 0x51u));
+    uint meta = cell.w & (kValid | kHole | kNeeded | kDeposited | (0xFFu << 24));
+    meta |= material | (residueMaterial << 4) | (wetness << 16);
+    if (volume > 0u || leaving > 0u)
+        meta |= kFlowing;
+    cells[index] = uvec4(volume, cell.y, residue, meta);
+    if (level > 0u)
+        footprint(index, level, c, volume, material, residue, wetness);
+}
+
+void main() {
+    uint t = gl_LocalInvocationID.x;
+    if (t < 64u)
+        sums[t] = 0u;
+    barrier();
+    uint index, level;
+    ivec2 c;
+    if (regionCell(index, level, c))
+        process(index, level, c);
+    barrier();
+    if (t < 64u && (t & 1u) == 0u) {
+        uint lo = sums[t];
+        uint hi = sums[t + 1u];
+        uint word = t < 32u ? kEvaporated + t : kSoaked + (t - 32u);
+        if (lo != 0u || hi != 0u) {
+            uint old = atomicAdd(report[word], lo);
+            atomicAdd(report[word + 1u], hi + (old + lo < old ? 1u : 0u));
+        }
+    }
+}

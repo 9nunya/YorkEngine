@@ -2,6 +2,7 @@
 
 #include <stdexcept>
 
+#include "platform/boot_timeline.hxx"
 #include "render/vulkan_loader.hxx"
 
 namespace york::render {
@@ -35,16 +36,29 @@ namespace york::render {
             throw std::logic_error("VisualEngine initialization has already been attempted");
         initializationAttempted_ = true;
 
+        namespace boot = platform::boot;
+        boot::mark("renderer: begin");
         initializeVulkanLoader();
         device_.initialize();
+        boot::mark("renderer: device + surface");
         uniformRegistry_.registerUniformBuffer<FrameUniforms>({
             .binding = 0,
             .stage = ShaderStage::VertexAndFragment,
         });
-        pipeline_.initialize();
+        // Swapchain first: it only needs the colour format, and once it exists
+        // the window can show a flat colour instead of an undrawn surface for the
+        // seconds the shaders and pipelines take.
+        pipeline_.prepareFormats();
         swapchain_.initialize(pipeline_.getColorFormat());
+        boot::mark("renderer: swapchain");
+        swapchain_.presentClear({0.010f, 0.010f, 0.014f, 1.0f});
+        boot::mark("renderer: first frame presented (clear)");
+        pipeline_.initialize();
+        boot::mark("renderer: forward pipeline (shaders)");
         assets_.initialize();
+        boot::mark("renderer: asset store");
         renderer_.initialize();
+        boot::mark("renderer: passes (post, shadows, sky, ui)");
         initialized_ = true;
     }
 
@@ -67,6 +81,9 @@ namespace york::render {
     void VisualEngine::renderFrame(const RenderFrame &frame) {
         if (!initialized_)
             throw std::logic_error("initialize VisualEngine before rendering");
+        // Before anything below can skip the frame, so no liquid is lost.
+        if (frame.liquid != nullptr)
+            renderer_.applyLiquid(*frame.liquid);
         const auto [width, height] = window_.framebufferSize();
         if (width <= 0 || height <= 0)
             return;
@@ -88,6 +105,12 @@ namespace york::render {
             return true;
         });
         renderer_.drawFrame(assets_, frame);
+    }
+
+    void VisualEngine::stepLiquid(const fluid::LiquidFrame &frame) {
+        if (!initialized_)
+            throw std::logic_error("initialize VisualEngine before stepping its liquid");
+        renderer_.stepLiquid(frame);
     }
 
     void VisualEngine::setShadowMapSize(const uint32_t size) {

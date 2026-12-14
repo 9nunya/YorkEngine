@@ -610,7 +610,7 @@ from the World; the renderer consumes it. Gameplay never talks to Vulkan.
 - `MeshPart` meshes, including CPU-skinned meshes posed by `Animator`.
 - `Light` instances, the sun/moon, shadows, and the environment sky.
 - `Terrain`, `Forest` (instanced LOD trees), and `Grass`.
-- `Fluid` particles.
+- `Fluid` liquids, simulated on the GPU.
 - Screen-space effects and `Vignette` overlays.
 - In-game UI from `ScreenGui` and its descendants.
 
@@ -808,13 +808,17 @@ before the frame is rendered, unlike `RunService.Heartbeat`.
 ```luau
 mesh:SetJointPFrame("RightUpperArm", aimFrame)
 mesh:SetHandCurl("RightHand", 0.8, 1)
-mesh:PaintSkin(point, 0.15, Color3.new(0.7, 0.05, 0.05), 1)
+mesh:Stain(point, 0.05, Color3.new(0.55, 0.03, 0.04), 0.8, 1)
 ```
 
 `GetJointNames`, `GetJointPFrame`, `GetJointWorldPFrame`,
 `GetClosestSkinVertex`, and `GetSkinVertexWorldPFrame` read the current pose.
-`ResetPose` returns to bind pose. `PaintSkin` multiplies a soft colour patch
-into the skin; `ClearSkinPaint` removes it.
+`ResetPose` returns to bind pose. `Stain` lays a soft, irregular patch (blood,
+mud, water) into the part's own stain texture, painted through its first UV
+set, so it shows on whatever MeshPart it hits: skin, a garment, a prop. Wet
+stains glisten, darken absorbent cloth and spread through it, then dry.
+`ClearStains` wipes them; `StainResolution` (0 turns stains off) and
+`StainAbsorbency` tune the texture per part.
 
 ## Reading blended results
 
@@ -1043,6 +1047,26 @@ Every game gets an engine-owned overlay: **F9** opens the debug panel (output, w
 errors, network). Kick and error notices appear as modals/toasts. Games can switch off the
 optional ones with `game.ShellService:SetEnabled(Enum.ShellUi.KickNotice, false)`; the debug panel
 cannot be disabled. See `Enum.ShellUi` for the full list.
+
+## Loading screens
+
+The window opens at once and the engine loads behind it. A default loading screen (progress bar
+and stage text) shows while it boots. To draw your own, switch it off from the entry script and
+build your UI from `game.Loading` and `game.Assets`:
+
+```luau
+game.ShellService:SetEnabled(Enum.ShellUi.LoadingScreen, false)
+local gui = Instance.new("ScreenGui")
+gui.ResetOnLoad = false          -- survives scene changes
+gui.Parent = game.World
+-- game.Loading:GetProgress(), :GetStage(), :IsReady(), .Ready
+-- game.Loading:IsSceneLoading(), :GetSceneProgress(), .SceneLoaded
+-- game.Assets:Load(id) -> handle (:GetProgress(), :Wait()), :GetMemory(), :SetBudget()
+```
+
+With the default screen off, boot does not wait for every asset: they stream in behind your UI.
+`LoadScene` starts the scene's assets first and swaps once they have arrived, so the old scene
+and your loading UI keep running meanwhile.
 )DOC"
             },
             {
@@ -1216,29 +1240,49 @@ leaves blood that persists until `ClearStains`.
 
 ## Fluid
 
-A `Fluid` is one particle liquid, stepped with physics against parts and
-Terrain and drawn as drops.
+A `Fluid` is a body of liquid. Every Fluid in the World is simulated together
+on the GPU (MLS-MPM at 7.5 mm particles) against the parts, MeshParts and
+Terrain near it, and drawn as one liquid surface. A `FluidMaterial` says what
+it is: set its `Preset` (`Water`, `Blood`, `Honey`, `Gelatin`, `Oil`, `Mud`)
+or its physical properties in real units.
 
 ```luau
 local blood = Instance.new("Fluid")
-blood.Color = Color3.new(0.45, 0.02, 0.02)
-blood.Viscosity = 0.3
-blood.ParticleRadius = 0.035
-blood.MaxParticles = 4000
-blood.ImpactSpeed = 3
+local material = Instance.new("FluidMaterial")
+material.Preset = "Blood"
+material.Parent = blood
+blood.ShutterTime = 0.02
 blood.Parent = game.World
 
-blood:Emit(hitPoint, direction * 4, 120, 0.2, 2)
+-- An arterial spurt: a jet 3 mm across for a fifth of a second.
+blood:EmitStream(wound, direction * 3, 0.003, 4e-6, 0.2)
+-- Spatter: 2 ml thrown within 0.4 rad of the direction.
+blood:Emit(wound, direction * 4, 2e-6, 0.4)
+-- Mist: 0.3 ml of droplets 0.3-1.5 mm across, a wide cone.
+blood:EmitSpray(wound, direction * 6, 3e-7, 0.6, 0.0003, 0.0015)
 
-local impacts = blood:TakeImpacts()
-for _, impact in impacts do
-    print(impact.Position, impact.Speed, impact.Part)
-end
+blood.Impacted:Connect(function(position, normal, speed, volume, hit)
+    print(position, speed, volume, hit)
+end)
 ```
 
-`EmitBox(minimum, maximum, velocity)` fills a box at rest spacing.
-`GetParticleCount`, `GetParticles(max)`, and `Clear` manage the body.
-`Lifetime = 0` keeps particles until they leave the world.
+`EmitBox(frame, size, velocity)` fills a box at rest density (a block of
+gelatin). `EmitSpray(origin, velocity, volume, spread, minDiameter,
+maxDiameter)` throws droplets finer than the liquid's particles (0.3-3 mm by
+default): they fly with air drag, streak with `ShutterTime`, merge when they
+meet, join the liquid they fall into and fire `Impacted` and stain where they
+strike a surface. With `SprayBreakup` on (the default), fast drops of the
+liquid that fly off on their own break up into spray of the same volume.
+`GetSprayCount()` counts droplets in flight. `Clear()` removes it all; `GetParticleCount()` is one to two frames
+late. Liquid that settles thinner than a particle on the ground (or what
+its spray leaves there) becomes part of a surface layer round the camera: a
+smooth pool or film that runs downhill, merges, spills over edges back into
+the liquid, soaks into porous ground and evaporates. On walls it runs down in
+streaks. With `Stains` on, MeshParts it strikes (with a `StainResolution`) are
+stained in its colour, and its pools and streaks dry to a residue that tints
+grass; off, they only evaporate.
+At most 15 Fluids hold liquid at once. Without a GPU, emits are accepted and
+nothing is simulated.
 
 ## Vignette and camera effects
 
@@ -1819,8 +1863,8 @@ end
 ```
 
 `GetClosestSkinVertex` and `GetSkinVertexWorldPFrame` map a world point to a
-stable vertex and back; useful for hit effects and blood. `PaintSkin` tints a
-soft patch that follows the skeleton until cleared.
+stable vertex and back; useful for hit effects and blood. `Stain` lays blood
+on the part, and it follows the skeleton until `ClearStains`.
 
 ## Troubleshooting
 
@@ -2267,19 +2311,17 @@ both when resetting a scene.
 
 ```luau
 local fluid = Instance.new("Fluid")
-fluid.Color = Color3.new(0.4, 0.02, 0.02)
-fluid.Viscosity = 0.3
-fluid.ParticleRadius = 0.035
-fluid.MaxParticles = 3000
-fluid.ImpactSpeed = 2.5
+local honey = Instance.new("FluidMaterial")
+honey.Preset = "Honey"
+honey.Parent = fluid
 fluid.Parent = game.World
 
-local origin = Vector3.new(0, 8, 0)
-fluid:Emit(origin, Vector3.new(1, 0, 0), 200, 0.4, 2)
+-- A slow pour: 8 mm across, 20 ml a second, for four seconds.
+fluid:EmitStream(Vector3.new(0, 2, 0), Vector3.new(0, -1, 0), 0.008, 2e-5, 4)
 ```
 
-The liquid steps with physics against parts and terrain. `TakeImpacts` returns
-first touches since the last call; use them to stain grass or spawn decals.
+The liquid is simulated on the GPU against parts and terrain. `Impacted`
+fires where it strikes something; use it to stain grass or play sounds.
 
 ## 5. Screen effects
 
@@ -2311,7 +2353,7 @@ changing resolution.
 
 - Grass density and radius are fill-rate costs; start low and raise.
 - Forest draw distance and billboard distance trade silhouettes for fill.
-- Fluid `MaxParticles` and `ParticleRadius` control simulation and draw cost.
+- Fluid `MaxParticles` bounds simulation and draw cost (65536 particles per World at most).
 - Use the editor's physics debug draw to check terrain and tree collisions.
 )DOC"
             },
@@ -2861,7 +2903,7 @@ in the API navigation. It returns the typed class.
 Classes are grouped by what they do:
 
 - **World**: World, Folder, Model, Part, MeshPart, Attachment, Camera, Light,
-  Sound, Terrain, Forest, Grass, Fluid.
+  Sound, Terrain, Forest, Grass, Fluid, FluidMaterial.
 - **Constraints**: Weld, BallSocket, Hinge, Prismatic, Spring, Motor.
 - **Effects**: Vignette, Bloom, Exposure, SunRays, DepthOfField,
   AmbientOcclusion, MotionBlur.
@@ -2874,7 +2916,7 @@ Classes are grouped by what they do:
 ## Types
 
 `export type` aliases describe strings and tables: `BodyMode`, `ScaleType`,
-`TextXAlignment`, `AutomaticSize`, `ActionBinding`, `FluidImpact`, and others.
+`TextXAlignment`, `AutomaticSize`, `ActionBinding`, and others.
 They appear under **Types** in the API navigation and are accepted anywhere
 the signatures mention them.
 

@@ -1,4 +1,7 @@
+#include <chrono>
 #include <cmath>
+#include <thread>
+#include "engine/physics/detail/workers.hxx"
 #include <iostream>
 #include <memory>
 #include <random>
@@ -29,6 +32,18 @@ namespace {
         description.mode = mode;
         description.colliders.push_back(Collider{.geometry = std::move(shape)});
         return makeRigidBody(description, PFrame{.position = position});
+    }
+
+    void testWorkerCompletion() {
+        detail::Workers workers{4};
+        std::vector<unsigned> visited(51);
+        for (unsigned pass = 1; pass <= 32; ++pass) {
+            workers.parallelFor(visited.size(), [&](std::size_t begin, std::size_t end) {
+                if (begin == 3) std::this_thread::sleep_for(std::chrono::milliseconds{1});
+                for (auto i = begin; i < end; ++i) ++visited[i];
+            });
+            for (auto n : visited) check(n == pass, "worker completion lost or repeated a chunk");
+        }
     }
 
     void testCollisionPairs() {
@@ -582,6 +597,7 @@ namespace {
 
 int main() {
     try {
+        testWorkerCompletion();
         testCollisionPairs();
         testSelfCollisionFilter();
         testCapsuleBoxClosestPoint();

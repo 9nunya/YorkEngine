@@ -8,6 +8,7 @@
 #include <utility>
 #include <vector>
 
+#include "engine/fluid/fluid_instance.hxx"
 #include "engine/physics/simulation.hxx"
 #include "engine/physics/instances/constraints/constraint.hxx"
 #include "lua.h"
@@ -57,11 +58,23 @@ namespace york::engine {
             Event<Instance *>::Connection destroying;
         };
 
+        struct ImpactedSignal {
+            FluidInstance *owner{};
+            std::shared_ptr<Signal> signal;
+            Event<const FluidImpact &>::Connection impacted;
+            Event<Instance *>::Connection destroying;
+        };
+
         ~Impl() {
             before.disconnect();
             after.disconnect();
             for (auto &entry : brokenSignals) {
                 entry.broken.disconnect();
+                entry.destroying.disconnect();
+                invalidateSignal(*entry.signal);
+            }
+            for (auto &entry : impactedSignals) {
+                entry.impacted.disconnect();
                 entry.destroying.disconnect();
                 invalidateSignal(*entry.signal);
             }
@@ -97,6 +110,34 @@ namespace york::engine {
             entry.broken = constraint.Broken.connect([this, signal] { dispatch(*signal, std::nullopt); });
             entry.destroying = constraint.Destroying.connect([this, signal](Instance *) { invalidateSignal(*signal); });
             brokenSignals.push_back(std::move(entry));
+            pushSignal(thread, signal);
+        }
+
+        void pushImpacted(lua_State *thread, FluidInstance &fluid, PushInstance pushInstance) {
+            std::erase_if(impactedSignals, [](const ImpactedSignal &entry) { return !entry.signal->alive; });
+            for (const auto &entry : impactedSignals) {
+                if (entry.owner == &fluid) {
+                    pushSignal(thread, entry.signal);
+                    return;
+                }
+            }
+            auto signal = std::make_shared<Signal>(state);
+            ImpactedSignal entry;
+            entry.owner = &fluid;
+            entry.signal = signal;
+            entry.impacted = fluid.Impacted.connect([this, signal, push = std::move(pushInstance)](const FluidImpact &impact) {
+                const scripting::detail::PushArguments arguments = [&impact, &push](lua_State *target) {
+                    lua_pushvector(target, impact.position.x, impact.position.y, impact.position.z);
+                    lua_pushvector(target, impact.normal.x, impact.normal.y, impact.normal.z);
+                    lua_pushnumber(target, impact.speed);
+                    lua_pushnumber(target, impact.volume);
+                    push(target, impact.hit);
+                    return 5;
+                };
+                dispatchSignal(*signal, invoke, arguments, diagnostics);
+            });
+            entry.destroying = fluid.Destroying.connect([signal](Instance *) { invalidateSignal(*signal); });
+            impactedSignals.push_back(std::move(entry));
             pushSignal(thread, signal);
         }
 
@@ -155,6 +196,7 @@ namespace york::engine {
         std::shared_ptr<Signal> heartbeatSignal;
         std::shared_ptr<Signal> preRenderSignal;
         std::vector<BrokenSignal> brokenSignals;
+        std::vector<ImpactedSignal> impactedSignals;
         Event<float>::Connection before;
         Event<float>::Connection after;
         std::vector<std::string> diagnostics;
@@ -167,5 +209,8 @@ namespace york::engine {
     void RunServiceBridge::heartbeat(float deltaSeconds) { impl_->dispatch(*impl_->heartbeatSignal, deltaSeconds); }
     void RunServiceBridge::preRender(float deltaSeconds) { impl_->dispatch(*impl_->preRenderSignal, deltaSeconds); }
     void RunServiceBridge::pushBroken(lua_State *thread, Constraint &constraint) { impl_->pushBroken(thread, constraint); }
+    void RunServiceBridge::pushImpacted(lua_State *thread, FluidInstance &fluid, PushInstance pushInstance) {
+        impl_->pushImpacted(thread, fluid, std::move(pushInstance));
+    }
     std::vector<std::string> RunServiceBridge::takeDiagnostics() { return std::exchange(impl_->diagnostics, {}); }
 }

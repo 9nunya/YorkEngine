@@ -16,6 +16,21 @@ namespace york::engine::physics::detail {
     // bodies and must be discarded when bodies or collider descriptions change.
     using ContactCache = std::vector<Contact>;
 
+    // Scratch shared across a tick's substeps. Static colliders (including
+    // the terrain patches) cannot change until the next tick.
+    struct SubstepCache {
+        std::vector<Aabb> boxes;
+        std::vector<std::span<const Aabb>> byBody;
+        std::vector<RigidBody *> pointers;
+        std::vector<std::uint64_t> suppressed;
+        bool filtersDirty{true};
+
+        void beginTick() {
+            byBody.clear();
+            filtersDirty = true;
+        }
+    };
+
     struct SolverDiagnostics {
         std::size_t candidatePairs{};
         std::size_t contactPoints{};
@@ -32,7 +47,7 @@ namespace york::engine::physics::detail {
     void simulateSubstep(std::vector<SolverBody> &bodies, glm::vec3 gravity,
                          float deltaTime, unsigned iterations, ContactCache &cache,
                          SolverDiagnostics &diagnostics, std::vector<SolverConstraint *> &constraints,
-                         Workers &workers, bool useSimd);
+                         Workers &workers, bool useSimd, SubstepCache &scratch);
 }
 
 #endif // YORK_PHYSICS_SOLVER_HXX

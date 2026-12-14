@@ -1,6 +1,7 @@
 #include "engine/render/mesh_part_instance.hxx"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <limits>
@@ -21,12 +22,11 @@ namespace york::engine {
         std::vector<uint32_t> particleOf; // per vertex
         std::vector<uint32_t> seed;       // per particle: an outer vertex at its position
         std::vector<float> maxDistance;   // per particle, model units
-        struct Edge { uint32_t a, b; float rest; };
+        struct Edge { uint32_t a, b; float rest, shareA; };
         std::vector<Edge> edges;          // model units
         std::vector<glm::vec3> base;      // per vertex: skinned position, model space
         std::vector<glm::vec3> position, previous, target, normal, offset;
-        std::vector<glm::vec3> goal, fall; // per-step scratch, kept to avoid reallocating
-        std::vector<float> inverseMass;    // 1 free, 0 pinned
+        std::vector<glm::vec3> goal, fall, substepGoal; // per-step scratch, kept to avoid reallocating
         glm::vec3 origin{0.0f};
         glm::vec2 motion{0.0f};
         bool primed{false};
@@ -59,13 +59,12 @@ namespace york::engine {
         skinMatrices_.clear();
         deformed_.clear();
         handVertices_.clear();
-        skinPaint_.clear();
         handCurls_.clear();
+        curlsDirty_ = false;
         hiders_.clear();
         hiddenCount_.clear();
         cloth_.reset();
         if (skin_) {
-            skinPaint_.assign(skin_->vertices.size(), glm::vec4{1.0f});
             hiddenCount_.assign(skin_->vertices.size(), 0);
             pose_ = skin_->skeleton->restPose();
             modelMatrices_.resize(pose_.size());
@@ -142,9 +141,8 @@ namespace york::engine {
         updateModelMatrices();
         skin_->skeleton->skinMatrices(modelMatrices_, skinMatrices_);
         const auto *before = deformed_.data();
-        if (handCurls_.empty()) {
-            skinVertices(*skin_, skinMatrices_, deformed_);
-        } else {
+        // Curl is a bind-space edit. Moving bones alone cannot change it.
+        if (curlsDirty_) {
             handVertices_ = skin_->vertices;
             for (const HandCurl &curl : handCurls_) {
                 if (curl.amount <= 0.0f) continue;
@@ -170,8 +168,9 @@ namespace york::engine {
                     vertex.tangent = glm::vec4{glm::normalize(direction * glm::vec3{vertex.tangent}), vertex.tangent.w};
                 }
             }
-            skinVertices(*skin_, skinMatrices_, deformed_, handVertices_);
+            curlsDirty_ = false;
         }
+        skinVertices(*skin_, skinMatrices_, deformed_, handVertices_);
         if (cloth_) {
             cloth_->base.resize(deformed_.size());
             for (std::size_t i = 0; i < deformed_.size(); ++i) cloth_->base[i] = deformed_[i].position;
@@ -208,29 +207,99 @@ namespace york::engine {
         return compose(worldPFrame(), PFrame{v.position * size(), orientation});
     }
 
-    void MeshPartInstance::paintSkin(const glm::vec3 point, const float radius, const glm::vec3 tint, const float strength) {
-        if (!skin_) throw std::invalid_argument("PaintSkin requires a skinned mesh");
-        const auto finite = [](glm::vec3 v) { return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z); };
-        if (!finite(point) || !finite(tint) || !std::isfinite(radius) || radius <= 0.0f ||
-            !std::isfinite(strength) || strength < 0.0f || strength > 1.0f ||
-            glm::any(glm::lessThan(tint, glm::vec3{0.0f})) || glm::any(glm::greaterThan(tint, glm::vec3{1.0f})))
-            throw std::invalid_argument("invalid skin paint");
-        updateSkinning();
-        const auto closest = closestSkinVertex(point);
-        if (!closest) return;
-        const glm::vec3 centre = deformed_[*closest].position * size();
-        const glm::vec3 normal = deformed_[*closest].normal;
-        for (std::size_t i = 0; i < deformed_.size(); ++i) {
-            const auto &vertex = deformed_[i];
-            const glm::vec3 d = vertex.position * size() - centre;
-            const float distance = glm::length(d);
-            // Reject the opposite surface of thin limbs.
-            if (distance >= radius || glm::dot(vertex.normal, normal) < 0.2f) continue;
-            const float t = 1.0f - distance / radius;
-            const float fade = t * t * (3.0f - 2.0f * t) * strength;
-            skinPaint_[i] *= glm::vec4{glm::mix(glm::vec3{1.0f}, tint, fade), 1.0f};
-            deformed_[i].color = vertexColor(i);
+    namespace {
+        // Process-wide, so two parts never share an atlas.
+        std::atomic<uint64_t> nextStainSurface{1};
+    }
+
+    void MeshPartInstance::stain(const glm::vec3 worldPoint, const float radius, const glm::vec3 color,
+                                 const float amount, const float wetness) {
+        const auto finite = [](const glm::vec3 v) { return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z); };
+        if (!finite(worldPoint) || !std::isfinite(radius) || radius <= 0.0f)
+            throw std::invalid_argument("a stain needs a finite point and a positive radius");
+        if (!finite(color) || glm::any(glm::lessThan(color, glm::vec3{0.0f})) ||
+            glm::any(glm::greaterThan(color, glm::vec3{1.0f})))
+            throw std::invalid_argument("stain colour components must be between 0 and 1");
+        if (!std::isfinite(amount) || amount < 0.0f || amount > 1.0f ||
+            !std::isfinite(wetness) || wetness < 0.0f || wetness > 1.0f)
+            throw std::invalid_argument("stain amount and wetness must be between 0 and 1");
+        if (stainResolution() == 0 || pendingStains_.size() >= kMaxPendingStains)
+            return;
+        // Model space: the inverse of the transform the part is drawn with.
+        const glm::mat4 world = glm::scale(worldPFrame().matrix(), size());
+        glm::vec3 local{glm::inverse(world) * glm::vec4{worldPoint, 1.0f}};
+        if (skin_) {
+            // Onto the surface, just outside it: a hit on the body lies under
+            // a garment's shell, and the splat weighs texels by whether they
+            // face the impact, so a centre inside would stain nothing.
+            updateSkinning();
+            float best = std::numeric_limits<float>::max();
+            const types::Vertex *closest = nullptr;
+            for (const types::Vertex &vertex : deformed_) {
+                const glm::vec3 delta = (vertex.position - local) * size();
+                const float distance = glm::dot(delta, delta);
+                if (distance < best) { best = distance; closest = &vertex; }
+            }
+            constexpr float kSnapReach = 0.08f; // m beyond the radius
+            constexpr float kOutside = 0.002f;  // m off the surface
+            if (closest != nullptr && std::sqrt(best) < radius + kSnapReach) {
+                const glm::vec3 normal = closest->normal / size();
+                const float length = glm::length(normal);
+                local = closest->position;
+                if (length > 1.0e-8f)
+                    local += (normal / length) * kOutside / size();
+            }
         }
+        const bool wasEmpty = pendingStains_.empty() && !stainClear_;
+        pendingStains_.push_back({.localPoint = local, .radius = radius, .color = color,
+                                  .amount = amount, .wetness = wetness});
+        if (stainSurface_ == 0) {
+            stainSurface_ = nextStainSurface.fetch_add(1);
+            // The cached render item has to carry the new surface.
+            VisualChanged.fire();
+        }
+        if (wasEmpty)
+            StainsPending.fire();
+    }
+
+    void MeshPartInstance::clearStains() {
+        pendingStains_.clear();
+        if (stainSurface_ == 0 || stainClear_)
+            return;
+        stainClear_ = true;
+        StainsPending.fire();
+    }
+
+    bool MeshPartInstance::takeStains(std::vector<render::StainImpact> &out) {
+        out.insert(out.end(), pendingStains_.begin(), pendingStains_.end());
+        pendingStains_.clear();
+        return std::exchange(stainClear_, false);
+    }
+
+    uint32_t MeshPartInstance::stainResolution() const noexcept {
+        return stainResolution_.value_or(skin_ ? 512u : 256u);
+    }
+
+    void MeshPartInstance::setStainResolution(const uint32_t resolution) {
+        if (resolution != 0 && (resolution < 16 || resolution > 4096))
+            throw std::invalid_argument("StainResolution must be 0 (off) or between 16 and 4096 texels");
+        if (stainResolution_ == resolution)
+            return;
+        stainResolution_ = resolution;
+        VisualChanged.fire();
+    }
+
+    float MeshPartInstance::stainAbsorbency() const noexcept {
+        return stainAbsorbency_.value_or(cloth_ ? 0.5f : 0.15f);
+    }
+
+    void MeshPartInstance::setStainAbsorbency(const float absorbency) {
+        if (!std::isfinite(absorbency) || absorbency < 0.0f || absorbency > 1.0f)
+            throw std::invalid_argument("StainAbsorbency must be between 0 and 1");
+        if (stainAbsorbency_ == absorbency)
+            return;
+        stainAbsorbency_ = absorbency;
+        VisualChanged.fire();
     }
 
     void MeshPartInstance::setHandCurl(const std::string_view name, const float amount, const float direction) {
@@ -246,22 +315,19 @@ namespace york::engine {
                 if (curl.amount != amount || curl.direction != direction) {
                     curl.amount = amount;
                     curl.direction = direction;
+                    curlsDirty_ = true;
                     poseDirty_ = true;
                 }
                 return;
             }
         }
         handCurls_.push_back({*joint, amount, direction});
+        curlsDirty_ = true;
         poseDirty_ = true;
     }
 
-    void MeshPartInstance::clearSkinPaint() {
-        std::fill(skinPaint_.begin(), skinPaint_.end(), glm::vec4{1.0f});
-        refreshColors();
-    }
-
     glm::vec4 MeshPartInstance::vertexColor(const std::size_t index) const {
-        glm::vec4 color = skinPaint_[index];
+        glm::vec4 color{1.0f};
         // A negative alpha is the hidden-skin flag standard.frag discards on
         // (vertex colours are float; real vertex alpha is never negative).
         if (index < hiddenCount_.size() && hiddenCount_[index] > 0) color.a = -1.0f;
@@ -465,9 +531,12 @@ namespace york::engine {
                 if (a == b) continue;
                 if (a > b) std::swap(a, b);
                 if (!seen.insert((static_cast<uint64_t>(a) << 32) | b).second) continue;
-                if (cloth->maxDistance[a] <= 1.0e-4f && cloth->maxDistance[b] <= 1.0e-4f) continue;
+                const bool freeA = cloth->maxDistance[a] > 1.0e-4f;
+                const bool freeB = cloth->maxDistance[b] > 1.0e-4f;
+                if (!freeA && !freeB) continue;
                 const float rest = glm::length(vertices[cloth->seed[a]].position - vertices[cloth->seed[b]].position);
-                cloth->edges.push_back({a, b, rest});
+                const float shareA = freeA == freeB ? 0.5f : static_cast<float>(freeA);
+                cloth->edges.push_back({a, b, rest, shareA});
             }
         }
         const std::size_t count = cloth->seed.size();
@@ -478,12 +547,12 @@ namespace york::engine {
         cloth->offset.assign(count, glm::vec3{0.0f});
         cloth->goal.resize(count);
         cloth->fall.resize(count);
-        cloth->inverseMass.resize(count);
-        for (std::size_t p = 0; p < count; ++p) cloth->inverseMass[p] = cloth->maxDistance[p] > 1.0e-4f ? 1.0f : 0.0f;
         cloth_ = std::move(cloth);
         setClothSettings(settings);
         poseDirty_ = true;
         updateSkinning();
+        // The default StainAbsorbency follows whether the part is cloth.
+        if (!stainAbsorbency_) VisualChanged.fire();
         return true;
     }
 
@@ -491,6 +560,7 @@ namespace york::engine {
         if (!cloth_) return;
         cloth_.reset();
         poseDirty_ = true;
+        if (!stainAbsorbency_) VisualChanged.fire();
     }
 
     std::size_t MeshPartInstance::clothParticleCount() const noexcept { return cloth_ ? cloth_->seed.size() : 0; }
@@ -567,8 +637,9 @@ namespace york::engine {
             const float depth = glm::dot(x - at, n);
             if (depth < -inward) x -= n * (depth + inward);
             const glm::vec3 d = x - at;
-            const float length = glm::length(d);
-            if (length > reach) x = at + d * (reach / length);
+            const float distance2 = glm::dot(d, d);
+            if (distance2 > reach * reach)
+                x = at + d * (reach * glm::inversesqrt(distance2));
         };
 
         // Gravity, less the gravity the garment's drape already holds: the
@@ -582,11 +653,12 @@ namespace york::engine {
             for (std::size_t p = 0; p < count; ++p) {
                 if (c.maxDistance[p] <= 1.0e-4f) continue;
                 const types::SkinVertex &influence = skin_->influences[c.seed[p]];
-                glm::mat3 blended{0.0f};
+                // Gravity uses only the negative Y column of the blend.
+                glm::vec3 column{0.0f};
                 for (int slot = 0; slot < 4; ++slot)
                     if (influence.weights[slot] > 0.0f && influence.joints[slot] < skinMatrices_.size())
-                        blended += glm::mat3{skinMatrices_[influence.joints[slot]]} * influence.weights[slot];
-                const glm::vec3 baked = blended * down;
+                        column += glm::vec3{skinMatrices_[influence.joints[slot]][1]} * influence.weights[slot];
+                const glm::vec3 baked = -column;
                 const float length = glm::length(baked);
                 const glm::vec3 bakedWorld = length > 1.0e-6f ? frame.rotation * (baked / length) : down;
                 fall[p] = (down - bakedWorld) * k.gravity;
@@ -601,10 +673,12 @@ namespace york::engine {
             const float h = dt / static_cast<float>(substeps);
             const float keep = std::pow(1.0f - k.damping, h * 60.0f);
             const float pull = 1.0f - std::pow(1.0f - k.shape, h * 60.0f);
+            c.substepGoal.resize(count);
             for (int s = 1; s <= substeps; ++s) {
                 const float t0 = static_cast<float>(s - 1) / substeps, t1 = static_cast<float>(s) / substeps;
                 for (std::size_t p = 0; p < count; ++p) {
                     const glm::vec3 from = glm::mix(c.target[p], goal[p], t0), to = glm::mix(c.target[p], goal[p], t1);
+                    c.substepGoal[p] = to;
                     if (c.maxDistance[p] <= 1.0e-4f) { c.position[p] = c.previous[p] = to; continue; }
                     // Part of the body's motion carries the cloth with it;
                     // the rest it must catch up with (inertia).
@@ -620,21 +694,19 @@ namespace york::engine {
                 }
                 for (int iteration = 0; iteration < k.iterations; ++iteration) {
                     for (const auto &edge : c.edges) {
-                        const float wa = c.inverseMass[edge.a], wb = c.inverseMass[edge.b];
-                        const float w = wa + wb;
                         glm::vec3 &xa = c.position[edge.a];
                         glm::vec3 &xb = c.position[edge.b];
                         const glm::vec3 d = xb - xa;
-                        const float length = glm::length(d);
-                        if (length < 1.0e-9f) continue;
+                        const float length2 = glm::dot(d, d);
+                        if (length2 < 1.0e-18f) continue;
                         const float rest = edge.rest * scale;
-                        float error = length - rest;
-                        error *= error < 0.0f ? k.compression : k.stretch;
-                        const glm::vec3 correction = d * (error / (length * w));
-                        xa += correction * wa;
-                        xb -= correction * wb;
+                        const float strain = 1.0f - rest * glm::inversesqrt(length2);
+                        const float stiffness = strain < 0.0f ? k.compression : k.stretch;
+                        const glm::vec3 correction = d * (strain * stiffness);
+                        xa += correction * edge.shareA;
+                        xb -= correction * (1.0f - edge.shareA);
                     }
-                    for (std::size_t p = 0; p < count; ++p) limit(p, glm::mix(c.target[p], goal[p], t1));
+                    for (std::size_t p = 0; p < count; ++p) limit(p, c.substepGoal[p]);
                 }
             }
         } else {
@@ -675,6 +747,11 @@ namespace york::engine {
         render::RenderItem item = BasePart::visualTransform();
         if (skin_)
             item.deformedVertices = deformed_;
+        // Impacts are attached per frame (VisualScene::takeStains), never
+        // here: this item is cached between frames.
+        item.stainSurface = stainSurface_;
+        item.stainResolution = stainResolution();
+        item.stainAbsorbency = stainAbsorbency();
         return item;
     }
 }

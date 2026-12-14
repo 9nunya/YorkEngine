@@ -1,0 +1,25 @@
+#version 450
+
+// Exclusive scan, pass 1 of 3 (compute/scan.hxx): the sum of each block of
+// 1024 values (256 threads x 4), one per workgroup.
+layout(local_size_x = 256) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer Input { uint values[]; };
+layout(std430, set = 0, binding = 1) writeonly buffer Sums { uint sums[]; };
+
+layout(push_constant) uniform Push {
+    uint count;
+} p;
+
+#include "compute/workgroup_scan.glsl"
+
+void main() {
+    uint base = gl_WorkGroupID.x * 1024u + gl_LocalInvocationID.x * 4u;
+    uint sum = 0u;
+    for (uint k = 0u; k < 4u; ++k)
+        if (base + k < p.count)
+            sum += values[base + k];
+    uint total = workgroupReduce(sum);
+    if (gl_LocalInvocationID.x == 0u)
+        sums[gl_WorkGroupID.x] = total;
+}

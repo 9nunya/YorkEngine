@@ -7,7 +7,6 @@ layout(location = 1) in vec2 inUv0;
 layout(location = 2) in vec3 inNormal;
 
 #include "frame_uniforms.glsl"
-#include "wind.glsl"
 #include "grass_instance.glsl"
 
 layout(push_constant) uniform GrassShadowBatch {

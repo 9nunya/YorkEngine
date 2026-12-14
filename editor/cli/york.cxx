@@ -21,6 +21,7 @@
 extern char **environ;
 #endif
 
+#include "platform/boot_timeline.hxx"
 #include "engine/core/engine.hxx"
 #include "engine/image/png_writer.hxx"
 #include "engine/testing/test_runner.hxx"
@@ -179,14 +180,18 @@ namespace {
         // higher). YORK_PHYSICS_SUBSTEPS=8 restores the old feel.
         settings.substeps = 4;
         engine.simulation().setSettings(settings);
-        const auto diagnostic = engine.startProject(project);
-        if (!diagnostic.empty())
-            throw std::runtime_error(diagnostic);
-        engine.run();
+        // Window first: it answers events while the engine and the game boot.
+        engine.runWithBoot([&] {
+            engine.prefetchProject(project);   // the game's assets decode while the renderer starts
+            const auto diagnostic = engine.startProject(project);
+            if (!diagnostic.empty())
+                throw std::runtime_error(diagnostic);
+        });
     }
 }
 
 int main(int argc, char **argv) {
+    york::platform::boot::begin();
     // Engines read their GLSL from the shaders beside this binary or the ones
     // it carries inside itself, so it runs from wherever it is installed.
     if (const auto shaders = york::editor::GameBuilder::findShaders(); !shaders.empty())

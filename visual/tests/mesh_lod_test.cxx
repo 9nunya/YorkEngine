@@ -73,6 +73,10 @@ namespace {
     void testSkipsSmallAndSkinned() {
         check(buildMeshLods(sphere(6, 8, 1.0f)).lods.empty(), "tiny mesh gets no levels");
         MeshData skinned = sphere(64, 96, 1.0f);
+        auto instanced = skinned;
+        instanced.generateLods = false;
+        const auto base = buildMeshLods(instanced);
+        check(base.lods.empty() && base.indices == instanced.indices, "instanced upload keeps only authored indices");
         skinned.skin.resize(skinned.vertices.size());
         check(buildMeshLods(skinned).lods.empty(), "skinned mesh keeps full detail");
         check(buildMeshLods(MeshData{}).lods.empty(), "empty mesh is safe");

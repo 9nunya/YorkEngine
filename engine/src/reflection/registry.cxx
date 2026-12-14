@@ -18,6 +18,7 @@
 #include "engine/core/positional_instance.hxx"
 #include "engine/core/world/world.hxx"
 #include "engine/fluid/fluid_instance.hxx"
+#include "engine/fluid/fluid_material.hxx"
 #include "engine/physics/instances/attachment.hxx"
 #include "engine/physics/instances/constraints/ball_socket_constraint.hxx"
 #include "engine/physics/instances/constraints/constraint.hxx"
@@ -448,6 +449,30 @@ namespace york::engine::reflection {
                 part->setMeshAsset(assetId, mesh.value_or(render::MeshId{}), std::move(skin));
             };
             info.properties.push_back(std::move(mesh));
+            // Stain atlases: left out of scenes until set, so the defaults
+            // (by skinned / cloth) still apply on load.
+            PropertyInfo stainResolution = withRange(property<MeshPartInstance>(
+                "StainResolution", "Appearance", PropertyType::Number,
+                [](const MeshPartInstance &i) -> PropertyValue { return static_cast<double>(i.stainResolution()); },
+                [](MeshPartInstance &i, const PropertyValue &v) {
+                    const float texels = asFloat(v);
+                    if (!std::isfinite(texels) || texels < 0.0f || texels != std::floor(texels))
+                        throw std::invalid_argument("StainResolution must be a whole number of texels");
+                    i.setStainResolution(static_cast<uint32_t>(texels));
+                }, "px"), 0.0, 4096.0, 16.0);
+            stainResolution.authored = [](const Instance &i) {
+                return static_cast<const MeshPartInstance &>(i).stainResolutionAuthored();
+            };
+            info.properties.push_back(std::move(stainResolution));
+            PropertyInfo stainAbsorbency = withRange(property<MeshPartInstance>(
+                "StainAbsorbency", "Appearance", PropertyType::Number,
+                [](const MeshPartInstance &i) -> PropertyValue { return static_cast<double>(i.stainAbsorbency()); },
+                [](MeshPartInstance &i, const PropertyValue &v) { i.setStainAbsorbency(asFloat(v)); }),
+                0.0, 1.0, 0.01);
+            stainAbsorbency.authored = [](const Instance &i) {
+                return static_cast<const MeshPartInstance &>(i).stainAbsorbencyAuthored();
+            };
+            info.properties.push_back(std::move(stainAbsorbency));
             return info;
         }
 
@@ -1125,70 +1150,69 @@ namespace york::engine::reflection {
             return info;
         }
 
+        ClassInfo fluidMaterialClass() {
+            using M = FluidMaterialInstance;
+            ClassInfo info{.name = "FluidMaterial", .base = "Instance", .insertCategory = "Environment",
+                           .create = factory<M>("FluidMaterial"), .matches = isA<M>()};
+            // First, so a saved Custom material's own values are set after it.
+            info.properties.push_back(withOptions(property<M>(
+                "Preset", "FluidMaterial", PropertyType::Enum,
+                [](const M &i) -> PropertyValue { return i.preset(); },
+                [](M &i, const PropertyValue &v) { i.setPreset(asString(v)); }),
+                {std::begin(M::kPresets), std::end(M::kPresets)}));
+            info.properties.push_back(ranged<M>("Density", "Physics", &M::density, &M::setDensity, 1, 4000, 1, "kg/m^3"));
+            info.properties.push_back(ranged<M>("Viscosity", "Physics", &M::viscosity, &M::setViscosity, 0, 1000, 0.001, "Pa*s"));
+            info.properties.push_back(ranged<M>("YieldStress", "Physics", &M::yieldStress, &M::setYieldStress, 0, 1.0e5, 1, "Pa"));
+            info.properties.push_back(ranged<M>("Elasticity", "Physics", &M::elasticity, &M::setElasticity, 0, 1.0e6, 10, "Pa"));
+            info.properties.push_back(ranged<M>("SurfaceTension", "Physics", &M::surfaceTension, &M::setSurfaceTension,
+                                                0, 1, 0.001, "N/m"));
+            info.properties.push_back(property<M>(
+                "Color", "Look", PropertyType::Color,
+                [](const M &i) -> PropertyValue { return i.color(); },
+                [](M &i, const PropertyValue &v) { i.setColor(asVector(v)); }));
+            info.properties.push_back(ranged<M>("Absorption", "Look", &M::absorption, &M::setAbsorption, 0, 10000, 0.5, "1/m"));
+            info.properties.push_back(ranged<M>("Opacity", "Look", &M::opacity, &M::setOpacity, 0, 1, 0.01));
+            info.properties.push_back(ranged<M>("IndexOfRefraction", "Look", &M::indexOfRefraction,
+                                                &M::setIndexOfRefraction, 1, 2.5, 0.01));
+            info.properties.push_back(ranged<M>("Roughness", "Look", &M::roughness, &M::setRoughness, 0, 1, 0.01));
+            return info;
+        }
+
         ClassInfo fluidClass() {
             using F = FluidInstance;
             ClassInfo info{.name = "Fluid", .base = "Instance", .insertCategory = "Environment",
                            .create = factory<F>("Fluid"), .matches = isA<F>()};
+            PropertyInfo material = property<F>(
+                "Material", "Fluid", PropertyType::InstanceRef,
+                [](const F &i) -> PropertyValue { return static_cast<Instance *>(i.material()); },
+                [](F &i, const PropertyValue &v) {
+                    Instance *target = asInstance(v);
+                    auto *fluidMaterial = dynamic_cast<FluidMaterialInstance *>(target);
+                    if (target != nullptr && fluidMaterial == nullptr)
+                        throw std::invalid_argument("Material must be a FluidMaterial");
+                    i.setMaterial(fluidMaterial);
+                });
+            material.referenceClass = "FluidMaterial";
+            info.properties.push_back(std::move(material));
+            info.properties.push_back(ranged<F>("ParticleSize", "Fluid", &F::particleSize, &F::setParticleSize,
+                                                0.001, 0.1, 0.0005, "m"));
+            info.properties.push_back(rangedInt<F>("MaxParticles", "Fluid", &F::maxParticles, &F::setMaxParticles, 0,
+                                                   F::kMaxParticlesLimit));
+            info.properties.push_back(ranged<F>("Lifetime", "Fluid", &F::lifetime, &F::setLifetime, 0, 1.0e6, 0.1, "s"));
             info.properties.push_back(property<F>(
-                "Enabled", "Fluid", PropertyType::Bool,
-                [](const F &i) -> PropertyValue { return i.enabled(); },
-                [](F &i, const PropertyValue &v) { i.setEnabled(asBool(v)); }));
-            info.properties.push_back(property<F>(
-                "Color", "Fluid", PropertyType::Color,
-                [](const F &i) -> PropertyValue { return i.color(); },
-                [](F &i, const PropertyValue &v) { i.setColor(asVector(v)); }));
-            info.properties.push_back(ranged<F>("Viscosity", "Fluid", &F::viscosity, &F::setViscosity, 0, 1, 0.01));
-            info.properties.push_back(ranged<F>("Drag", "Fluid", &F::drag, &F::setDrag, 0, 50, 0.05, "1/s"));
-            info.properties.push_back(ranged<F>("Cohesion", "Fluid", &F::cohesion, &F::setCohesion, 0, 1, 0.01));
-            info.properties.push_back(ranged<F>("Restitution", "Fluid", &F::restitution, &F::setRestitution, 0, 1, 0.01));
-            info.properties.push_back(ranged<F>("Friction", "Fluid", &F::friction, &F::setFriction, 0, 1, 0.01));
-            info.properties.push_back(ranged<F>("Adhesion", "Fluid", &F::adhesion, &F::setAdhesion, 0, 1, 0.01));
-            info.properties.push_back(ranged<F>("ParticleRadius", "Simulation", &F::particleRadius, &F::setParticleRadius,
-                                                0.002, 0.5, 0.001, "m"));
-            info.properties.push_back(rangedInt<F>("MaxParticles", "Simulation", &F::maxParticles, &F::setMaxParticles, 0, 200000));
-            info.properties.push_back(ranged<F>("Lifetime", "Simulation", &F::lifetime, &F::setLifetime, 0, 1.0e6, 0.1, "s"));
-            info.properties.push_back(ranged<F>("ImpactSpeed", "Simulation", &F::impactSpeed, &F::setImpactSpeed, 0, 100, 0.05, "m/s"));
-            info.properties.push_back(rangedInt<F>("SolverIterations", "Simulation", &F::solverIterations,
-                                                   &F::setSolverIterations, 0, 8));
-            info.properties.push_back(property<F>(
-                "KillOnImpact", "Simulation", PropertyType::Bool,
-                [](const F &i) -> PropertyValue { return i.killOnImpact(); },
-                [](F &i, const PropertyValue &v) { i.setKillOnImpact(asBool(v)); }));
-            info.properties.push_back(ranged<F>("RenderScale", "Look", &F::renderScale, &F::setRenderScale, 0.1, 8, 0.05));
-            info.properties.push_back(ranged<F>("Stretch", "Look", &F::stretch, &F::setStretch, 0, 0.5, 0.005, "s"));
-            info.properties.push_back(ranged<F>("ColorDepth", "Look", &F::colorDepth, &F::setColorDepth, 0.0001, 100, 0.001, "m"));
-            info.properties.push_back(ranged<F>("Opacity", "Look", &F::opacity, &F::setOpacity, 0, 1, 0.01));
-            info.properties.push_back(ranged<F>("Roughness", "Look", &F::roughness, &F::setRoughness, 0, 1, 0.01));
-            info.properties.push_back(property<F>(
-                "Albedo", "Look", PropertyType::Color,
-                [](const F &i) -> PropertyValue { return i.albedo(); },
-                [](F &i, const PropertyValue &v) { i.setAlbedo(asVector(v)); }));
-            info.properties.push_back(ranged<F>("Scattering", "Look", &F::scattering, &F::setScattering, 0, 10000, 1, "1/m"));
-            info.properties.push_back(ranged<F>("Reflectance", "Look", &F::reflectance, &F::setReflectance, 0, 1, 0.005));
-            info.properties.push_back(ranged<F>("Refraction", "Look", &F::refraction, &F::setRefraction, 0, 20, 0.05));
-            info.properties.push_back(ranged<F>("Smoothing", "Look", &F::smoothing, &F::setSmoothing, 0, 10, 0.1));
-            info.properties.push_back(ranged<F>("StretchLimit", "Look", &F::stretchLimit, &F::setStretchLimit, 1, 200, 1));
+                "SprayBreakup", "Fluid", PropertyType::Bool,
+                [](const F &i) -> PropertyValue { return i.sprayBreakup(); },
+                [](F &i, const PropertyValue &v) { i.setSprayBreakup(asBool(v)); }));
             info.properties.push_back(property<F>(
                 "CastShadows", "Look", PropertyType::Bool,
                 [](const F &i) -> PropertyValue { return i.castShadows(); },
                 [](F &i, const PropertyValue &v) { i.setCastShadows(asBool(v)); }));
+            info.properties.push_back(ranged<F>("ShutterTime", "Look", &F::shutterTime, &F::setShutterTime, 0, 0.5, 0.001, "s"));
+            info.properties.push_back(ranged<F>("MaxStretch", "Look", &F::maxStretch, &F::setMaxStretch, 1, 24, 0.5));
             info.properties.push_back(property<F>(
                 "Stains", "Stains", PropertyType::Bool,
                 [](const F &i) -> PropertyValue { return i.stainsEnabled(); },
                 [](F &i, const PropertyValue &v) { i.setStainsEnabled(asBool(v)); }));
-            info.properties.push_back(ranged<F>("StainThickness", "Stains", &F::stainThickness, &F::setStainThickness,
-                                                0.00001, 0.05, 0.0001, "m"));
-            info.properties.push_back(ranged<F>("SpreadTime", "Stains", &F::spreadTime, &F::setSpreadTime, 0.01, 600, 0.05, "s"));
-            info.properties.push_back(ranged<F>("DryTime", "Stains", &F::dryTime, &F::setDryTime, 0, 1.0e6, 1, "s"));
-            info.properties.push_back(ranged<F>("Residue", "Stains", &F::residue, &F::setResidue, 0, 1, 0.01));
-            info.properties.push_back(ranged<F>("RunSpeed", "Stains", &F::runSpeed, &F::setRunSpeed, 0, 10, 0.01, "m/s"));
-            info.properties.push_back(rangedInt<F>("MaxStains", "Stains", &F::maxStains, &F::setMaxStains, 0, 16384));
-            info.properties.push_back(property<F>(
-                "DriedColor", "Stains", PropertyType::Color,
-                [](const F &i) -> PropertyValue { return i.driedColor(); },
-                [](F &i, const PropertyValue &v) { i.setDriedColor(asVector(v)); }));
-            info.properties.push_back(ranged<F>("Wetting", "Stains", &F::wetting, &F::setWetting, 0, 1, 0.01));
-            info.properties.push_back(ranged<F>("Iridescence", "Stains", &F::iridescence, &F::setIridescence, 0, 1, 0.01));
             return info;
         }
 
@@ -1244,6 +1268,9 @@ namespace york::engine::reflection {
             info.properties.push_back(property<ScreenGui>("Enabled", "UI", PropertyType::Bool,
                 [](const ScreenGui &i) -> PropertyValue { return i.enabled(); },
                 [](ScreenGui &i, const PropertyValue &v) { i.setEnabled(asBool(v)); }));
+            info.properties.push_back(property<ScreenGui>("ResetOnLoad", "UI", PropertyType::Bool,
+                [](const ScreenGui &i) -> PropertyValue { return i.resetOnLoad(); },
+                [](ScreenGui &i, const PropertyValue &v) { i.setResetOnLoad(asBool(v)); }));
             info.properties.push_back(withRange(property<ScreenGui>("DisplayOrder", "UI", PropertyType::Number,
                 [](const ScreenGui &i) -> PropertyValue { return static_cast<double>(i.displayOrder()); },
                 [](ScreenGui &i, const PropertyValue &v) {
@@ -1276,6 +1303,8 @@ namespace york::engine::reflection {
                     if (!p) throw std::invalid_argument("expected Vector2");
                     i.setAnchorPoint(*p);
                 }));
+            info.properties.push_back(ranged<GuiObject>("Rotation", "Layout", &GuiObject::rotation,
+                                                        &GuiObject::setRotation, -360, 360, 1, "deg"));
             info.properties.push_back(property<GuiObject>("Visible", "Layout", PropertyType::Bool,
                 [](const GuiObject &i) -> PropertyValue { return i.visible(); },
                 [](GuiObject &i, const PropertyValue &v) { i.setVisible(asBool(v)); }));
@@ -1462,6 +1491,7 @@ namespace york::engine::reflection {
         classes_.push_back(terrainClass());
         classes_.push_back(forestClass());
         classes_.push_back(grassClass());
+        classes_.push_back(fluidMaterialClass());
         classes_.push_back(fluidClass());
         for (ClassInfo &effect : effectClasses())
             classes_.push_back(std::move(effect));

@@ -161,6 +161,10 @@ namespace york::engine {
         void setAnchorPoint(glm::vec2 value);
         void setVisible(bool value) noexcept { visible_ = value; }
         void setZIndex(int value) noexcept { zIndex_ = value; }
+        // Degrees clockwise about the object's centre. It turns what this object draws, not its
+        // children, its layout or its hit area.
+        [[nodiscard]] float rotation() const noexcept { return rotation_; }
+        void setRotation(float value) noexcept { rotation_ = value; }
         void setLayoutOrder(int value) noexcept { layoutOrder_ = value; }
         void setClipsDescendants(bool value) noexcept { clipsDescendants_ = value; }
         void setAutomaticSize(ui::AutomaticSize value) noexcept { automaticSize_ = value; }
@@ -312,6 +316,7 @@ namespace york::engine {
         glm::vec2 anchorPoint_{};
         bool visible_{true};
         int zIndex_{1};
+        float rotation_{};
         int layoutOrder_{};
         bool clipsDescendants_{};
         ui::AutomaticSize automaticSize_{ui::AutomaticSize::None};
@@ -392,8 +397,12 @@ namespace york::engine {
         [[nodiscard]] int displayOrder() const noexcept { return displayOrder_; }
         void setEnabled(bool value) noexcept { enabled_ = value; }
         void setDisplayOrder(int value) noexcept { displayOrder_ = value; }
+        // False keeps this screen through a scene change, so a loading screen can cover one.
+        [[nodiscard]] bool resetOnLoad() const noexcept { return resetOnLoad_; }
+        void setResetOnLoad(bool value) noexcept { resetOnLoad_ = value; }
 
     private:
+        bool resetOnLoad_{true};
         bool enabled_{true};
         int displayOrder_{};
     };

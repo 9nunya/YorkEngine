@@ -3,6 +3,7 @@
 
 #include <array>
 #include <condition_variable>
+#include <set>
 #include <cstdint>
 #include <exception>
 #include <filesystem>
@@ -27,7 +28,10 @@
 #include "engine/animation/animation_system.hxx"
 #include "engine/animation/motion_database.hxx"
 #include "engine/animation/skeleton.hxx"
+#include "engine/assets/asset_manager.hxx"
+#include "engine/assets/asset_service.hxx"
 #include "engine/audio/audio_service.hxx"
+#include "engine/core/loading_service.hxx"
 #include "engine/core/observer_instance.hxx"
 #include "engine/core/service.hxx"
 #include "engine/core/world/world.hxx"
@@ -52,6 +56,7 @@
 #include "engine/net/network_service.hxx"
 #include "engine/ui/ui_service.hxx"
 #include "engine/window/window_service.hxx"
+#include "platform/boot_timeline.hxx"
 #include "platform/window.hxx"
 #include "render/render_frame.hxx"
 #include "render/visual_engine.hxx"
@@ -145,6 +150,13 @@ namespace york::engine {
     // bypass this entirely, so their determinism is unaffected.
     [[nodiscard]] unsigned defaultPhysicsWorkerCount();
 
+    // Decode threads for the asset manager: one fewer than the machine has cores
+    // (at most 6), or 0 (decode inline, deterministic) when YORK_SYNC_ASSETS=1.
+    [[nodiscard]] unsigned defaultAssetThreads();
+
+    // Shared real-time policy for editor Play and both player hosts.
+    void configurePlayerPhysics(physics::Simulation &simulation);
+
     // What one host-driven frame advances (editor Play / Run / Pause / Edit).
     struct StepOptions {
         bool updateInput{true};
@@ -184,6 +196,41 @@ namespace york::engine {
         // Engine owns event polling, timing, and rendering. The optional update
         // callback is the game layer's per-frame entry point.
         void run(UpdateFunction update = {});
+
+        // ---- assets: decoded off the main thread, never blocking a script ----
+        // Queues an asset (a model, clip file or motion database by asset ID) to be read and
+        // decoded on the asset threads, then uploaded on the main thread. False if the ID is
+        // unknown or not something that loads this way; true if it is queued or already known.
+        bool requestAsset(std::string_view assetId);
+        // Finds every asset ID a project's scenes and scripts mention and queues them all, so
+        // the game's assets load while the window is already open. Call before initialize().
+        void prefetchProject(const Project &project);
+        // The same for a built game: everything its pack carries.
+        void prefetchPack();
+        // While on, a script reading MeshAsset (and the skin and bounds with it) of an asset
+        // that is not loaded yet gets nothing at once and the asset arrives a few frames later;
+        // the part draws nothing until then. Off (the default), the lookup waits for the asset.
+        // run() turns it on once the game has started.
+        void setAsyncAssets(const bool on) noexcept { asyncAssets_.store(on, std::memory_order_relaxed); }
+        [[nodiscard]] bool asyncAssets() const noexcept { return asyncAssets_.load(std::memory_order_relaxed); }
+        // Uploads decoded assets to the GPU until `budgetMilliseconds` is spent (at least one).
+        // Main thread (or whoever owns the GPU). Returns how many were uploaded.
+        std::size_t finalizeAssets(double budgetMilliseconds);
+        // Forgets a loaded asset and frees its GPU memory. False if it is not loaded, still in
+        // use by a MeshPart, or shared with the landscape.
+        bool unloadAsset(std::string_view assetId);
+        [[nodiscard]] AssetManager &assets() noexcept { return assetManager_; }
+        // An asset finished loading or failed; fires on the script thread, inside step().
+        Event<const AssetEvent &> AssetSettled;
+        // Window-first startup. Runs `boot` (typically initialize(), the physics
+        // policy and startProject()) on a boot thread while this thread keeps the
+        // window alive: events are pumped, the window can be moved and closed,
+        // and the OS never sees a frozen app. Surface creation and window
+        // changes the boot work asks for are served here, on the owning thread.
+        // When `boot` finishes, an exception it threw is rethrown, then run()
+        // takes over. Headless engines and engines without a window just call
+        // `boot` and run(). Call from the thread that built the Engine.
+        void runWithBoot(const std::function<void()> &boot, UpdateFunction update = {});
         // Benchmarks: run() returns after this many frames (0 = until the
         // window closes), so a hidden-window run measures the real loop.
         void setFrameLimit(int frames) noexcept { frameLimit_ = frames; }
@@ -400,13 +447,16 @@ namespace york::engine {
             std::vector<render::RenderItem> items;
             // Backing store for every item's deformedVertices span, concatenated.
             std::vector<types::Vertex> deformedStore;
+            // Backing store for every item's stainImpacts span, concatenated.
+            std::vector<render::StainImpact> stainImpactStore;
             std::vector<render::InstanceBatch> batches;
             // Backing store for every batch's transforms span, concatenated.
             std::vector<glm::mat4> transformStore;
             std::vector<render::FluidDraw> fluids;
-            // Backing store for every liquid's particles span, concatenated.
-            std::vector<render::FluidParticle> particleStore;
+            // Backing store for every liquid's stains span, concatenated.
             std::vector<render::FluidStain> stainStore;
+            // The GPU liquid's commands for this frame (FluidSystem::takeFrame).
+            std::optional<::york::fluid::LiquidFrame> liquid;
             std::vector<types::Light> lights;
             std::vector<render::ScreenVignette> vignettes;
             render::PostProcessSettings post;
@@ -435,13 +485,18 @@ namespace york::engine {
             std::vector<LocalBounds> bounds;
             // The file's mesh nodes (name, mesh index, transform in the file).
             std::vector<types::SceneObjectData> objects;
+            // Everything the upload made, to free it again.
+            render::SceneAssetHandles gpu;
+            AssetMemory memory;
+            // Forest/Landscape copy its meshes: never unloaded.
+            bool instanced{false};
         };
     public:
         // An imported model file: GPU meshes and its node layout, for systems
         // that assemble meshes themselves (Forest LODs). Null if unavailable.
         [[nodiscard]] const ImportedModel *model(std::string_view assetId) { return importedModel(assetId); }
     private:
-        [[nodiscard]] const ImportedModel *importedModel(std::string_view assetId);
+        [[nodiscard]] const ImportedModel *importedModel(std::string_view assetId, bool instanced = false);
         // The asset's source (or cooked) data; nullopt for an unknown asset.
         [[nodiscard]] std::optional<types::VisualAssetBundle> loadBundle(std::string_view assetId);
         [[nodiscard]] const std::vector<std::shared_ptr<const AnimationClip>> *importedClips(std::string_view assetId);
@@ -469,8 +524,8 @@ namespace york::engine {
         PbrMaterialStore pbrMaterials_;
         AnimationSystem animation_;
         Environment environment_;
-        Landscape landscape_;
         physics::Simulation simulation_;
+        Landscape landscape_;
         // Steps on the simulation's ticks: declared after it, destroyed before it.
         FluidSystem fluids_;
         std::unique_ptr<input::WindowInputDevice> inputDevice_;
@@ -483,10 +538,36 @@ namespace york::engine {
         std::function<void(std::string_view)> printHandler_;
         AssetLocator assetLocator_;
         std::function<std::optional<std::string>(std::string_view)> cookedMeshProvider_;
+        // ---- asset loading state ----
+        struct CachedLookup {
+            bool found{false};
+            std::optional<render::MeshId> mesh;
+            std::shared_ptr<const SkinnedMeshSource> skin;
+            std::optional<LocalBounds> bounds;
+        };
+        [[nodiscard]] CachedLookup lookupCached(std::string_view assetKey) const;
+        [[nodiscard]] std::shared_ptr<types::VisualAssetBundle> takePrepared(std::string_view assetId, bool keep = false);
+        void ensureProjectAssets(const Project &project);
+        void processAssetEvents();
+        // End of boot: waits for every queued asset and uploads it, so large uploads land behind the
+        // loading screen instead of stalling a frame of the game.
+        void drainAssets();
+        // One frame of the default loading screen, drawn by the main thread while the boot thread works.
+        void drawBootFrame();
+        void repointMeshParts(const std::set<std::string, std::less<>> &assetIds);
+        // Guards the structure of the model, clip and motion caches below; held briefly, never
+        // across an upload, so a script can read a loaded asset while the GPU is busy.
+        mutable std::mutex assetCacheMutex_;
+        std::mutex preparedMutex_;
+        std::map<std::string, std::shared_ptr<types::VisualAssetBundle>, std::less<>> prepared_;
+        std::mutex locatorMutex_;
+        std::atomic<bool> asyncAssets_{false};
+        std::optional<std::filesystem::path> projectAssetsFor_;
         std::shared_ptr<const pack::GamePack> pack_;
         std::map<std::string, std::shared_ptr<const MotionDatabase>, std::less<>> motionDatabases_;
         std::optional<Project> sceneProject_;
         std::optional<std::pair<std::string, std::string>> pendingScene_;
+        std::vector<std::string> pendingSceneAssets_;
         std::size_t sceneRevision_{};
         // Asset ID -> every mesh uploaded from that file, in file order.
         std::map<std::string, ImportedModel, std::less<>> meshAssets_;
@@ -502,9 +583,13 @@ namespace york::engine {
         // This frame's items and instanced batches: the scene's plus the
         // Landscape's (whose transforms it keeps until the next frame).
         std::vector<render::RenderItem> frameItems_;
+        // The stains taken from MeshParts for the frame being built.
+        std::vector<render::StainImpact> frameStains_;
         std::vector<render::InstanceBatch> frameBatches_;
         std::vector<render::FluidDraw> frameFluids_;
-        bool initialized_{};
+        std::optional<::york::fluid::LiquidFrame> frameLiquid_;
+        std::atomic<bool> initialized_{};
+        bool firstFrameMarked_{};
 
         // ---- overlapped frame loop state -----------------------------------
         // Two alternating snapshot slots: the main thread gathers into one
@@ -520,6 +605,9 @@ namespace york::engine {
         bool deferWindowQueries_{false};
         int frameLimit_{0};
         GraphicsService *graphics_{nullptr};
+        // What the engine is loading; scripts read it as game.Loading.
+        LoadingService *loading_{nullptr};
+        AssetService *assetService_{nullptr};
         DebugLog debugLog_;
         NetworkService *network_{nullptr};
         NetworkService::Config netConfig_;
@@ -530,6 +618,7 @@ namespace york::engine {
         bool autoRenderScale_{false};
         int capturedWindowWidth_{};
         int capturedWindowHeight_{};
+        vk::Extent2D capturedSceneExtent_{};
         int capturedFramebufferWidth_{};
         int capturedFramebufferHeight_{};
         std::optional<vk::Extent2D> capturedViewport_{};
@@ -554,6 +643,8 @@ namespace york::engine {
             std::exception_ptr error;
         };
         CaptureRequest *pendingCapture_{nullptr};
+        // Last: its threads call back into the members above, so it is joined first on teardown.
+        AssetManager assetManager_{defaultAssetThreads()};
     };
 }
 

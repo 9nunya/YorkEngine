@@ -3,12 +3,14 @@
 
 #include <cstdint>
 #include <optional>
+#include <memory>
 #include <vector>
 
 #include "types/animation_data.hxx"
 #include "types/vertex.hxx"
 
 namespace york::types {
+    struct MeshLodBuild;
     struct MeshPrimitiveData {
         // Indices address the combined MeshData arrays; the importer rebases local vertex indices
         // as primitives are appended, so every draw uses vertexOffset = 0.
@@ -32,6 +34,11 @@ namespace york::types {
         // simplifier dead) may free them when a locked level fails, and get
         // a deeper far level.
         bool lockLodBorders{false};
+        // Upload hint for instanced batches that select their own meshes.
+        bool generateLods{true};
+        // Levels of detail already simplified (on a loader thread), so the upload only copies
+        // them. Empty: the upload builds them itself. Must be dropped if generateLods is turned off.
+        std::shared_ptr<const MeshLodBuild> lodBuild;
     };
 }
 

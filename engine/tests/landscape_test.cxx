@@ -22,6 +22,8 @@
 #include "engine/render/environment_instances.hxx"
 #include "engine/render/landscape_instances.hxx"
 #include "engine/render/landscape.hxx"
+#include "engine/render/part_instance.hxx"
+#include "engine/render/vegetation_assets.hxx"
 #include "engine/physics/simulation.hxx"
 #include "engine/scripting/luau_runtime.hxx"
 
@@ -164,6 +166,35 @@ namespace {
     }
 
     // Exercise the real grass batching path without opening a window or GPU.
+    void testBuiltinVegetation() {
+        for (const auto id : {"builtin:birch", "builtin:small-tree"}) {
+            const auto tree = loadBuiltinTree(id);
+            check(tree.objects.size() == 24 && treeCollisionModels(id).size() == 3,
+                  "built-in tree has three variants with wood and foliage at all four LODs");
+            check(std::ranges::any_of(tree.objects, [](const auto &part) {
+                return part.name.ends_with("_LOD0_leaves");
+            }), "compressed leaf mesh retains its authored LOD name");
+        }
+
+        World world;
+        physics::Simulation physics{world};
+        Landscape landscape{world, &physics};
+        auto &terrain = static_cast<TerrainInstance &>(world.addChild(std::make_unique<TerrainInstance>()));
+        terrain.setHeight(0.0f);
+        auto &forest = static_cast<ForestInstance &>(terrain.addChild(std::make_unique<ForestInstance>()));
+        forest.setCount(0);
+        forest.placeTree({3.0f, 0.0f}, 1.0f, 0.0f, 0U);
+        auto &actor = static_cast<Part &>(world.addChild(std::make_unique<Part>(Part::Shape::Capsule)));
+        actor.setBodyMode(physics::BodyMode::Dynamic);
+        actor.setLocalPFrame({{0.0f, 0.5f, 0.0f}});
+        const std::size_t before = physics.bodyCount();
+        landscape.updateTreePhysics(0.25f);
+        check(physics.bodyCount() == before + 1, "nearby tree registers a compound static body");
+        actor.setLocalPFrame({{50.0f, 0.5f, 0.0f}});
+        landscape.updateTreePhysics(0.25f);
+        check(physics.bodyCount() == before, "distant tree body leaves the simulation");
+    }
+
     void testGrassBatches() {
         World world;
         auto &terrain = static_cast<TerrainInstance &>(world.addChild(std::make_unique<TerrainInstance>()));
@@ -204,11 +235,15 @@ namespace {
             std::ranges::sort(result);
             return result;
         };
-        build();
+        for (int i = 0; i < 4; ++i)
+            build();
         const std::size_t low = count();
         grass.setDensity(80);
         build();
-        check(low > 0 && count() > low * 8, "near grass density increases tenfold");
+        check(count() > 0 && count() < low * 8, "dense grass tiles build across several frames");
+        for (int i = 1; i < 4; ++i)
+            build();
+        check(low > 0 && count() > low * 8, "settled near grass density increases tenfold");
         check(!batches.empty(), "grass batches produced");
         for (const auto &batch : batches) {
             check(batch.grassShader && batch.transforms.empty() && !batch.grassClumps.empty(),
@@ -282,6 +317,22 @@ namespace {
         grass.clearStains();
         build();
         check(bloodAt(root) == 0, "clearing stains takes the blood off again");
+        // A long fight fills the FIFO. Losing a distant stain must not
+        // invalidate the residency of a tile whose stain is still present.
+        const glm::vec3 farAway{100, 0, 100};
+        grass.addStain(farAway, 0.1f, 1.0f);
+        grass.addStain(root, 0.3f, 0.5f);
+        for (std::size_t i = 2; i < GrassInstance::kMaxStains; ++i)
+            grass.addStain(farAway, 0.1f, 1.0f);
+        build();
+        const auto full = keys();
+        grass.addStain(farAway, 0.1f, 1.0f);
+        build();
+        check(keys() == full && bloodAt(root) == once, "unrelated stain eviction keeps resident grass");
+        grass.addStain(farAway, 0.1f, 1.0f);
+        build();
+        check(bloodAt(root) == 0, "evicting the local stain removes its contribution");
+        grass.clearStains();
         // Tiles rebuilt after the stain landed (the grass was changed) get it again.
         grass.addStain(root, 0.3f, 1.0f);
         build();
@@ -590,6 +641,7 @@ int main(int argc, char **argv) {
         if (argc >= 3 && argc <= 5)
             return runProject(argv[1], std::stof(argv[2]), argc >= 4 ? argv[3] : "", argc >= 5 ? argv[4] : "");
         if (argc == 2 && std::string_view{argv[1]} == "--headless") {
+            testBuiltinVegetation();
             testGrassBatches();
             testForest();
             testLuau();
@@ -597,6 +649,7 @@ int main(int argc, char **argv) {
             std::cout << "landscape headless ok\n";
             return 0;
         }
+        testBuiltinVegetation();
         testGrassBatches();
         testTerrain();
         testForest();

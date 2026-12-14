@@ -30,17 +30,18 @@ layout(set = 0, binding = 0) uniform FrameUniforms {
     mat4 cascadeViewProj[4];
     // x: world size of one shadow texel, y: cascade radius.
     vec4 cascadeParams[4];
-    // Grass: colours by tint index (0-3 grass, 4-7 flowers) and what is
-    // pressing it flat (counts.w of them): xyz position, w radius; x
-    // pressure, y 1 = leaves blood.
+    // Grass tints and contact footprints. A scripted press carries
+    // pressure/blood in touchInfo.xy. A collider carries its half-axis
+    // in touchInfo.xyz and radius in touchInfo.w.
     vec4 grassTint[8];
     vec4 grassTouch[16];
     vec4 grassTouchInfo[16];
-    // Weather: x wetness 0..1, y rain 0..1, z time (s), w 1 when the puddle
-    // map holds water. puddleArea: xy world x/z of texel 0, z 1 / map width
-    // in metres, w metres per texel.
+    // Weather: x wetness 0..1, y rain 0..1, z time (s), w 1 when the liquid
+    // stain map (set 0 binding 3: the GPU liquid's pools and residue on the
+    // ground, linear colour and amount) is in use. liquidStainArea: xy world
+    // x/z of texel 0, z 1 / map width in metres, w metres per texel.
     vec4 weather;
-    vec4 puddleArea;
+    vec4 liquidStainArea;
 } ubo;
 
 // Where cascade `c`'s [0,1] shadow uv lands in the 2x2 atlas.

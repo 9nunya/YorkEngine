@@ -8,6 +8,9 @@ namespace york::render {
     class Device {
     public:
         explicit Device(const platform::Window &window);
+        // Headless: no window, no surface, no swapchain. A graphics+compute
+        // queue for offscreen and compute work (headless engine, ctest).
+        Device();
         ~Device();
         Device(const Device &) = delete;
         Device(const Device &&) = delete;
@@ -27,8 +30,30 @@ namespace york::render {
             { return surface_; }
         [[nodiscard]] inline const vk::raii::Instance &getInstance() const
             { return instance_; }
-        [[nodiscard]] inline const platform::Window &getWindow() const
-            { return window_; }
+        // Only for a windowed device; throws on a headless one.
+        [[nodiscard]] const platform::Window &getWindow() const;
+        [[nodiscard]] bool isHeadless() const noexcept { return window_ == nullptr; }
+        // Optional capabilities found on the device (enabled when present).
+        struct Capabilities {
+            uint32_t subgroupSize{0};
+            bool subgroupArithmetic{false};
+            bool subgroupBallot{false};
+            bool subgroupShuffle{false};
+            bool timelineSemaphore{false};
+            float timestampPeriodNs{0.0f};
+            bool timestampsOnCompute{false};
+            uint32_t maxComputeSharedMemory{0};
+            uint32_t maxComputeWorkGroupInvocations{0};
+            // Storage images in formats beyond the core set (r8, rg8, ...):
+            // StainAtlases keeps its wetness in R8 with it, RGBA8 without.
+            bool storageImageExtendedFormats{false};
+            // A different blend per colour attachment (StainAtlases' splat).
+            bool independentBlend{false};
+            // Indirect draws with a nonzero firstInstance: the fluid renderer
+            // draws a GPU solver's liquids straight from its draw commands.
+            bool drawIndirectFirstInstance{false};
+        };
+        [[nodiscard]] const Capabilities &capabilities() const noexcept { return capabilities_; }
         // False until instance, surface, device, and queues all exist. Teardown
         // handlers must not call device functions after a failed initialization.
         [[nodiscard]] bool isInitialized() const noexcept { return initialized_; }
@@ -46,7 +71,9 @@ namespace york::render {
         // Returns required instance extensions for createInstance().
         [[nodiscard]] std::vector<const char *> getRequiredInstanceExtensions() const;
 
-        static bool isDeviceSuitable(vk::raii::PhysicalDevice const &physicalDevice);
+        [[nodiscard]] bool isDeviceSuitable(vk::raii::PhysicalDevice const &physicalDevice) const;
+        [[nodiscard]] std::vector<const char *> requiredDeviceExtensions() const;
+        void queryCapabilities();
 
         void pickPhysicalDevice();
 
@@ -67,7 +94,8 @@ namespace york::render {
         vk::raii::Queue queue_ = nullptr;
         vk::raii::Queue transferQueue_ = nullptr;
         vk::raii::CommandPool transientTransferPool_ = nullptr;
-        const platform::Window &window_;
+        const platform::Window *window_{nullptr};
+        Capabilities capabilities_;
         bool initialized_{};
         bool validationEnabled_{};
     };

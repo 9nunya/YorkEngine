@@ -1,0 +1,60 @@
+#version 450
+
+// MPM solver, frame step 2 (fluid/mpm_solver.hxx): each particle's sort key
+// for this frame's compaction and reorder. Live particles sort by material
+// (so the render buffer comes out in one run per material) then by grid
+// block (so neighbours sit together for P2G); dead ones (aged out, removed,
+// or past the live range) get kEmpty and sort past the end. The key is 16
+// bits (two radix passes; the sort costs mostly its dispatches): 4 of
+// material (ids up to 14, so every live key sorts before kEmpty's 0xFFFF)
+// and 4 per axis of block coordinate, which wraps every 16 blocks (64
+// cells). Blocks a wrap apart share a key and interleave, which only costs
+// P2G's shared tile some locality.
+layout(local_size_x = 256) in;
+
+#include "mpm/common.glsl"
+
+layout(std430, set = 0, binding = 0) readonly buffer Positions { vec4 positions[]; };
+layout(std430, set = 0, binding = 1) readonly buffer Attributes { uvec4 attributes[]; };
+layout(std430, set = 0, binding = 2) buffer Report { uint report[]; };
+layout(std430, set = 0, binding = 3) readonly buffer Params {
+    Header h;
+    Material materials[16];
+    Collider colliders[];
+} P;
+layout(std430, set = 0, binding = 4) writeonly buffer Keys { uint keys[]; };
+layout(std430, set = 0, binding = 5) writeonly buffer Values { uint values[]; };
+
+layout(push_constant) uniform Push {
+    uint count; // particles covered (the CPU's upper bound)
+} p;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= p.count)
+        return;
+    uint live = min(report[kCount] + P.h.sizes.y, P.h.sizes.z);
+    uint key = kEmpty;
+    if (i < live) {
+        vec3 x = positions[i].xyz;
+        uvec4 a = attributes[i];
+        float lifetime = uintBitsToFloat(a.w);
+        bool alive = !(lifetime > 0.0 && uintBitsToFloat(a.z) + P.h.gravity.w >= lifetime);
+        // Removed by material (a liquid cleared or gone): only particles
+        // from before this frame, so what is emitted with the clear stays.
+        if (i < report[kCount] && ((floatBitsToUint(P.h.tuning.w) >> a.x) & 1u) != 0u)
+            alive = false;
+        if (P.h.removeMin.w > 0.0 &&
+            (any(lessThan(x, P.h.removeMin.xyz)) || any(greaterThan(x, P.h.removeMax.xyz))))
+            alive = false;
+        if (alive) {
+            ivec3 cell = ivec3(floor((x - P.h.origin.xyz) / P.h.origin.w));
+            uvec3 b = uvec3(cell >> 2) & 15u;
+            key = (a.x << 12) | (b.z << 8) | (b.y << 4) | b.x;
+            atomicAdd(report[kNextCount], 1u);
+            atomicAdd(report[kMaterialCounts + a.x], 1u);
+        }
+    }
+    keys[i] = key;
+    values[i] = i;
+}

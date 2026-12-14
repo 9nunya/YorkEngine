@@ -92,7 +92,9 @@ namespace york::engine::physics::detail {
                     std::lock_guard lock{mutex};
                     if (!error) error = std::current_exception();
                 }
-                job.finished.fetch_add(end - begin);
+                const auto done = end - begin;
+                if (job.finished.fetch_add(done) + done == job.count)
+                    job.finished.notify_one();
             }
         }
 
@@ -158,8 +160,16 @@ namespace york::engine::physics::detail {
             job.finished.fetch_add(firstEnd);
             work(job);
             // Everything claimed; wait only for chunks still running elsewhere.
-            for (unsigned spin = 0; job.finished.load(std::memory_order_acquire) < count; ++spin)
-                if (spin < 4096) relax(); else std::this_thread::yield();
+            // A short spin covers small islands. Yielding repeatedly can
+            // leave the simulation descheduled long after a worker finishes.
+            // The final chunk wakes us. wait also checks for completion
+            // between the load and sleeping, so a wake cannot be lost.
+            for (unsigned spin = 0; ; ++spin) {
+                const auto done = job.finished.load(std::memory_order_acquire);
+                if (done == count) break;
+                if (spin < 1024) relax();
+                else job.finished.wait(done, std::memory_order_acquire);
+            }
             current.store(nullptr);
             while (users.load() != 0) relax();
             std::exception_ptr failure;

@@ -1,9 +1,13 @@
 #ifndef YORK_PLATFORM_WINDOW_HXX
 #define YORK_PLATFORM_WINDOW_HXX
 
+#include <atomic>
 #include <cstdint>
+#include <functional>
 #include <memory>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -37,7 +41,19 @@ namespace york::platform {
             { return *gamepad_; }
         [[nodiscard]] const input::GamepadInput &gamepad() const
             { return *gamepad_; }
+        // Live from the owning thread; the size the last resize event reported
+        // from any other (GLFW queries belong to the thread that made the window).
         [[nodiscard]] std::pair<int, int> framebufferSize() const;
+
+        // The thread that created the window and pumps its events.
+        [[nodiscard]] bool onOwnerThread() const { return std::this_thread::get_id() == owner_; }
+        // Runs `task` on the owning thread and returns when it has run (at once
+        // when already there). While the engine boots on another thread, the
+        // owner serves these from runMainThreadTasks(); without that pump a call
+        // from another thread never returns. Exceptions reach the caller.
+        void runOnMainThread(std::function<void()> task) const;
+        // Owning thread only: runs what other threads queued. Returns how many.
+        std::size_t runMainThreadTasks();
 
         // Clears per-frame input edge state before processing pending events.
         static void pollEvents();
@@ -59,8 +75,11 @@ namespace york::platform {
         std::unique_ptr<input::WindowMkbInput> input_;
         std::unique_ptr<input::GamepadInput> gamepad_;
         std::string title_;
-        int framebufferWidth_{};
-        int framebufferHeight_{};
+        std::thread::id owner_{std::this_thread::get_id()};
+        mutable std::mutex taskMutex_;
+        mutable std::vector<std::function<void()>> tasks_;
+        std::atomic<int> framebufferWidth_{};
+        std::atomic<int> framebufferHeight_{};
         bool framebufferResized_{};
         std::vector<std::string> droppedPaths_;
     };

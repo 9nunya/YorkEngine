@@ -1,4 +1,5 @@
 #include "render/post_process.hxx"
+#include "render/gpu_markers.hxx"
 
 #include <algorithm>
 #include <cmath>
@@ -901,6 +902,7 @@ namespace york::render {
         Slot &slot = slots_[slotIndex % kSlots];
         const PostProcessSettings &settings = frame.post;
         recordCinematic(commandBuffer, slot, frame);
+        gpu_markers::mark(commandBuffer, "rays/dof/mblur");
         // After every pass that samples the depth in its read-only layout.
         const bool dofOn = settings.nearBlur > 0.0f || settings.farBlur > 0.0f;
         const bool autoFocus = settings.autoFocus && dofOn && canReadDepth_ && slot.depthImage && slot.depthView;
@@ -1002,6 +1004,7 @@ namespace york::render {
             }
         }
 
+        gpu_markers::mark(commandBuffer, "bloom");
         // ---- Auto exposure: log-luminance, averaged to 1x1 by blits, copied
         // to a host buffer that prepare() reads once this slot comes round.
         if (settings.autoExposure && canMeasureLuminance_) {
@@ -1058,6 +1061,7 @@ namespace york::render {
                                           vk::DependencyFlags{}, nullptr, hostRead, nullptr);
             slot.readbackPending = true;
         }
+        gpu_markers::mark(commandBuffer, "exposure");
 
         // ---- Exposure + ACES into the output image (through the
         // anti-aliasing resolve when it is on).

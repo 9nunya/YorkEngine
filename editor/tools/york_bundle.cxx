@@ -51,9 +51,11 @@ int main(const int argc, char **argv) {
                     if (!extension.empty()) continue;
                     throw std::runtime_error(source.string() + " is not a directory");
                 }
-                for (const auto &file : fs::directory_iterator{source})
+                // Recursive: shaders/compute/*.comp sit in a subdirectory.
+                for (const auto &file : fs::recursive_directory_iterator{source})
                     if (file.is_regular_file() && (extension.empty() || file.path().extension() == extension))
-                        pack.put(name + file.path().filename().string(), readAll(file.path()));
+                        pack.put(name + file.path().lexically_relative(source).generic_string(),
+                                 readAll(file.path()));
             } else {
                 pack.put(name, readAll(source));
             }

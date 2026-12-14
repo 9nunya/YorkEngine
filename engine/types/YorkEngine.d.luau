@@ -165,6 +165,105 @@ declare extern type ShellUiItem with
     read Value: number
 end
 
+export type LoadingPhase = "Starting" | "Renderer" | "Materials" | "Project" | "Ready"
+export type LoadingMark = { Name: string, Time: number }
+declare extern type LoadingPhaseSignal with
+    function Connect(self, callback: (LoadingPhase) -> ()): Connection
+end
+declare extern type SceneNameSignal with
+    function Connect(self, callback: (string) -> ()): Connection
+end
+-- What the engine is loading between launch and a playable game. Phases only
+-- move forward; PhaseChanged and Ready fire on the script thread, each frame,
+-- for the phases entered since the last one.
+declare extern type LoadingService with
+    function GetPhase(self): LoadingPhase
+    -- What is happening now, in words fit for a loading screen.
+    function GetStage(self): string
+    -- 0..1 across the phases.
+    function GetProgress(self): number
+    function IsReady(self): boolean
+    -- Seconds since the process started.
+    function GetElapsed(self): number
+    -- Every stage the engine has marked so far, with seconds since the process started.
+    function GetTimeline(self): { LoadingMark }
+    -- True from SceneService:LoadScene until the new scene is in the World.
+    function IsSceneLoading(self): boolean
+    -- 0..1 over the assets the scene being loaded still needs.
+    function GetSceneProgress(self): number
+    read PhaseChanged: LoadingPhaseSignal
+    read Ready: Signal
+    -- Fires with the scene's name once it has replaced the old one.
+    read SceneLoaded: SceneNameSignal
+end
+
+export type AssetStatus = "Unloaded" | "Queued" | "Loading" | "Ready" | "Failed"
+export type AssetInfo = {
+    Id: string,
+    Kind: "Model" | "Motion",
+    Status: AssetStatus,
+    -- What the loaded asset keeps in memory (system and GPU), and the size of its file.
+    CpuBytes: number,
+    GpuBytes: number,
+    SourceBytes: number,
+    Error: string?,
+}
+export type AssetMemoryTotals = {
+    CpuBytes: number,
+    GpuBytes: number,
+    -- The process's physical memory; on Apple silicon this includes the GPU's.
+    ProcessBytes: number,
+    Loaded: number,
+    Pending: number,
+    Failed: number,
+}
+declare extern type LoadCompletedSignal with
+    function Connect(self, callback: (success: boolean) -> ()): Connection
+end
+-- A set of assets on their way in. Decoding runs on other threads; nothing here blocks.
+declare extern type LoadHandle with
+    -- 0..1, weighted by file size.
+    function GetProgress(self): number
+    function GetLoaded(self): number
+    function GetFailed(self): number
+    function GetTotal(self): number
+    function IsDone(self): boolean
+    -- Holds the calling task (run it in task.spawn) until every asset has loaded or failed.
+    -- True if all of them loaded.
+    function Wait(self): boolean
+    -- Stops Completed from firing; assets already queued still finish loading.
+    function Cancel(self): ()
+    read Completed: LoadCompletedSignal
+end
+declare extern type AssetIdSignal with
+    function Connect(self, callback: (id: string, error: string?) -> ()): Connection
+end
+-- Everything that loads from an asset ID: models (with their clips), and motion databases.
+-- The game's own assets start loading as soon as the window is up; MeshAsset (and the
+-- skin and bounds with it) set on an asset that is not loaded yet returns at once, and the
+-- part draws nothing until the asset arrives a few frames later.
+declare extern type AssetService with
+    -- One asset ID or a list. An ID that is unknown or not loadable counts as failed.
+    function Load(self, assets: string | { string }): LoadHandle
+    function CreateGroup(self, name: string, assets: { string }): ()
+    function LoadGroup(self, name: string): LoadHandle
+    function GetGroups(self): { string }
+    function GetStatus(self, asset: string): AssetStatus
+    function IsLoaded(self, asset: string): boolean
+    -- A loaded asset (or every asset of a group) is freed; false if any is in use by a MeshPart,
+    -- shared with the landscape, or not loaded.
+    function Unload(self, assetOrGroup: string): boolean
+    function List(self): { AssetInfo }
+    -- Totals, or one asset's record (nil if the asset has never been asked for).
+    function GetMemory(self): AssetMemoryTotals
+    function GetMemory(self, asset: string): AssetInfo?
+    -- A warning is logged once when loaded assets pass it. 0 = none. Bytes.
+    function SetBudget(self, kind: "Cpu" | "Gpu", bytes: number): ()
+    function GetBudget(self, kind: "Cpu" | "Gpu"): number
+    read AssetLoaded: AssetIdSignal
+    read AssetFailed: AssetIdSignal
+end
+
 declare extern type ShellService with
     SetEnabled: (self: ShellService, item: ShellUiItem, enabled: boolean) -> boolean
     IsEnabled: (self: ShellService, item: ShellUiItem) -> boolean
@@ -411,6 +510,7 @@ end
 -- Trees scattered over the parent Terrain from a model whose nodes are named
 -- "<variant>_LOD<n>", drawn instanced by distance.
 declare extern type Forest extends YorkInstance with
+    -- Built-in options are "builtin:birch" and "builtin:small-tree".
     TreeAsset: string
     Count: number
     Seed: number
@@ -424,9 +524,9 @@ declare extern type Forest extends YorkInstance with
     Lod2Distance: number
     BillboardDistance: number
     DrawDistance: number
-    -- Metres of tip sway per m/s of wind.
+    -- Metres of canopy sway per m/s of wind.
     WindSway: number
-    -- Metres the outer branches flutter per m/s of wind.
+    -- Metres of leaf flutter per m/s of wind.
     LeafFlutter: number
     -- Trees within `radius` (horizontally) of a point, for collision: where
     -- each stands, a nominal trunk radius, its scale, yaw (radians about +Y)
@@ -439,7 +539,7 @@ declare extern type Forest extends YorkInstance with
     function ClearPlacedTrees(self): ()
 end
 
--- Procedural grass blades over the parent Terrain, around the camera.
+-- Grass, ground cover and wildflowers over the parent Terrain, around the camera.
 declare extern type Grass extends YorkInstance with
     -- Clumps per square metre near the camera (0-80; each ~30 blades).
     Density: number
@@ -461,91 +561,85 @@ declare extern type Grass extends YorkInstance with
     function ClearStains(self): ()
 end
 
--- A body of particle liquid (blood, a splash, a spill, rain), anywhere in
--- the World: stepped with the physics against parts and Terrain, drawn as
--- one liquid surface. What lands on something fixed (a static part, the
--- terrain) lies there as a stain: it spreads, runs down walls and dries,
--- each with its own outline. One Fluid is one liquid (ApplyPreset makes a
--- whole one); pour it in with Emit, read where it lands with TakeImpacts.
-export type FluidImpact = { Position: Vector3, Normal: Vector3, Velocity: Vector3, Speed: number, Part: YorkInstance? }
-declare extern type Fluid extends YorkInstance with
-    Enabled: boolean
-    Color: Color3
-    -- 0..1 thickness (blood ~0.3, water ~0.05).
+-- What a Fluid is made of: its physics in real units and its look. Setting
+-- Preset to a named liquid sets every property (and the values behind them:
+-- stiffness, the colour of a turbid body, how its stains dry); changing any
+-- property afterwards makes it "Custom".
+declare extern type FluidMaterial extends YorkInstance with
+    -- "Custom", "Water", "Blood", "Honey", "Gelatin", "Oil" or "Mud".
+    Preset: string
+    -- kg/m^3.
+    Density: number
+    -- Pa*s (water 0.001, honey 10).
     Viscosity: number
-    -- Per second: how fast its motion dies away.
-    Drag: number
-    -- 0..1 surface tension: beads drops, holds a stream together.
-    Cohesion: number
-    -- 0..1 bounce off solids.
-    Restitution: number
-    -- 0..1 slide a surface takes out (1 sticks where it lands).
-    Friction: number
-    -- 0..1 how much it clings to what it touches.
-    Adhesion: number
-    -- Metres: one particle's radius, which sets the whole scale.
-    ParticleRadius: number
-    MaxParticles: number
-    -- Seconds a particle lives (0 = until it falls out of the world).
-    Lifetime: number
-    -- m/s into a surface at first touch that TakeImpacts reports.
-    ImpactSpeed: number
-    -- Density relaxations per step (0-8): 0 with no Viscosity or Cohesion
-    -- is free-flying drops (rain), far cheaper.
-    SolverIterations: number
-    -- A drop that lands is reported and removed.
-    KillOnImpact: boolean
-    -- Drawn size over collision size, seconds of motion a drop streaks
-    -- along, and the longest a streak gets (radii).
-    RenderScale: number
-    Stretch: number
-    StretchLimit: number
-    -- Whether its drops cast shadows (costly for drop-sized shadows).
-    CastShadows: boolean
-    -- The surface: the colour after ColorDepth metres of it, 0 clear .. 1
-    -- opaque, its lit colour from inside, how fast a turbid one shows it.
-    ColorDepth: number
+    -- Pa: below this stress it does not flow (mud, a gel).
+    YieldStress: number
+    -- Pa: shear modulus; above 0 an elastic gel that wobbles and holds its shape.
+    Elasticity: number
+    -- N/m (water 0.072).
+    SurfaceTension: number
+    -- The colour light keeps through 1 / Absorption metres of it.
+    Color: Color3
+    -- Per metre: how strongly it tints what is seen through it.
+    Absorption: number
+    -- 0 clear .. 1 opaque, lit as its colour (mud).
     Opacity: number
-    Albedo: Color3
-    Scattering: number
+    IndexOfRefraction: number
     Roughness: number
-    Reflectance: number
-    Refraction: number
-    Smoothing: number
-    -- Landed liquid lies as stains (off: it piles up as particles).
+end
+
+-- A body of liquid (blood, a pour, a spill) anywhere in the World. Every
+-- Fluid is simulated together on the GPU (MLS-MPM, 7.5 mm particles)
+-- against the parts and Terrain near it and drawn as one liquid surface.
+-- Its Material says what it is; at most 15 Fluids hold liquid at once.
+-- Without a GPU, emits are accepted and nothing is simulated.
+declare extern type FluidImpactedSignal with
+    function Connect(self, callback: (position: Vector3, normal: Vector3, speed: number, volume: number, hit: YorkInstance?) -> ()): Connection
+end
+declare extern type Fluid extends YorkInstance with
+    -- The FluidMaterial it is made of (nil: its first FluidMaterial child, else water).
+    Material: FluidMaterial?
+    -- Metres: the drawn radius of a particle at rest (larger melts drops
+    -- into one smooth surface); the simulation is unaffected.
+    ParticleSize: number
+    MaxParticles: number
+    -- Seconds a particle lives (0 = until cleared or out of the world).
+    Lifetime: number
+    -- Fast drops that fly off on their own break up into spray droplets of
+    -- the same volume (a breaking jet, a splash crown). On by default.
+    SprayBreakup: boolean
+    -- Whether its drops cast shadows.
+    CastShadows: boolean
+    -- What it strikes is stained: MeshParts with StainResolution in its
+    -- colour, and its pools and wall streaks (the surface layer every
+    -- liquid's settled films join) dry to a residue. Off, they evaporate.
     Stains: boolean
-    -- Metres the film spreads to, seconds to spread, seconds to dry (0
-    -- never), 0..1 of it left dry (blood 1, water 0), m/s down a wall.
-    StainThickness: number
-    SpreadTime: number
-    DryTime: number
-    Residue: number
-    RunSpeed: number
-    MaxStains: number
-    -- The dry residue's colour; how much the surface darkens soaked; a
-    -- thin-film rainbow (oil).
-    DriedColor: Color3
-    Wetting: number
-    Iridescence: number
-    -- `count` particles at `position` moving at `velocity`, scattered over
-    -- `spread` metres and `velocitySpread` m/s. Returns how many fit.
-    function Emit(self, position: Vector3, velocity: Vector3, count: number, spread: number?, velocitySpread: number?): number
-    -- A box filled at rest spacing.
-    function EmitBox(self, minimum: Vector3, maximum: Vector3, velocity: Vector3?): number
-    -- `count` particles scattered through a box (rain over an area).
-    function EmitArea(self, minimum: Vector3, maximum: Vector3, velocity: Vector3, count: number, velocitySpread: number?): number
-    -- "Blood", "Water", "Oil", "Mud" or "Rain": every property at once.
-    function ApplyPreset(self, name: string): boolean
-    -- Liquid laid on a surface by hand (`volume` m^3, default one particle's).
-    function Stain(self, position: Vector3, normal: Vector3, volume: number?, velocity: Vector3?): ()
-    function ClearStains(self): ()
-    function GetStainCount(self): number
+    -- Seconds of motion a lone drop is drawn swept along (fast drops streak),
+    -- and the longest it is drawn, in radii.
+    ShutterTime: number
+    MaxStretch: number
+    -- `volume` m^3 at `origin` moving at `velocity`, each particle within
+    -- `spread` radians of it (a cone; 0 one blob). Returns particles added.
+    function Emit(self, origin: Vector3, velocity: Vector3, volume: number, spread: number?): number
+    -- A coherent jet for `duration` seconds: disks across `radius` metres
+    -- poured along `velocity` at `flowRate` m^3/s (at most pi r^2 |velocity|).
+    function EmitStream(self, origin: Vector3, velocity: Vector3, radius: number, flowRate: number, duration: number): ()
+    -- `volume` m^3 of spray: droplets `minDiameter`..`maxDiameter` metres
+    -- across (0.3-3 mm by default) within `spread` radians of `velocity`.
+    -- They fly with air drag, merge when they meet, join the liquid they
+    -- fall into and stain what they strike (firing Impacted). Returns
+    -- droplets added (at most 32768 a call).
+    function EmitSpray(self, origin: Vector3, velocity: Vector3, volume: number, spread: number?, minDiameter: number?, maxDiameter: number?): number
+    -- Spray droplets in flight (one to two frames late).
+    function GetSprayCount(self): number
+    -- A block filling `size` at `frame`, at rest density. Returns particles added.
+    function EmitBox(self, frame: PFrame, size: Vector3, velocity: Vector3?): number
     function Clear(self): ()
+    -- Particles it holds (one to two frames late).
     function GetParticleCount(self): number
-    -- First touches on solids since the last take, oldest first (at most 512).
-    function TakeImpacts(self): { FluidImpact }
-    -- Where the liquid is, up to `max` particles.
-    function GetParticles(self, max: number?): { Vector3 }
+    -- The liquid struck something: where, the surface normal, m/s into it,
+    -- m^3 that arrived, and the Part, MeshPart or Terrain struck.
+    read Impacted: FluidImpactedSignal
 end
 
 -- Camera post effects: put one anywhere in the World. The first enabled one
@@ -756,10 +850,21 @@ declare extern type MeshPart extends PositionalInstance with
     -- A stable vertex index and its deformed world-space position and normal.
     function GetClosestSkinVertex(self, point: Vector3): number?
     function GetSkinVertexWorldPFrame(self, vertex: number): PFrame
-    -- Multiplies a soft world-space patch into the instance's skin color;
-    -- persists as the skeleton moves, until cleared or the mesh is replaced.
-    function PaintSkin(self, point: Vector3, radius: number, tint: Color3, strength: number?): ()
-    function ClearSkinPaint(self): ()
+    -- Lays a stain into the part's own stain texture (painted through its
+    -- first UV set, so skin, garments and props all take it): a soft,
+    -- irregular patch `radius` metres around a world point, of albedo `color`,
+    -- adding `amount` (0..1, default 1) coverage and `wetness` (0..1,
+    -- default 1). Wet stains glisten, spread through absorbent surfaces and
+    -- dry. It stays where it landed as the part moves and deforms.
+    function Stain(self, point: Vector3, radius: number, color: Color3, amount: number?, wetness: number?): ()
+    -- Wipes every stain on the part.
+    function ClearStains(self): ()
+    -- Edge of the stain texture in texels (512 skinned, 256 otherwise by
+    -- default); 0 turns stains off.
+    StainResolution: number
+    -- 0..1: how far wetness spreads through the surface and how dark it
+    -- turns soaked (0.5 for cloth, 0.15 otherwise by default).
+    StainAbsorbency: number
     -- Hides this skin wherever a garment (a skinned MeshPart on the same
     -- skeleton) covers it, within `reach` metres outside it (default 0.05),
     -- so it never shows through the clothes. Returns the vertices hidden.
@@ -963,6 +1068,8 @@ declare extern type ScreenGui extends YorkInstance with
     Enabled: boolean
     -- Higher draws on top.
     DisplayOrder: number
+    -- False keeps the screen through a scene change (a loading screen can cover one).
+    ResetOnLoad: boolean
 end
 
 declare extern type GuiObject extends YorkInstance with
@@ -972,6 +1079,8 @@ declare extern type GuiObject extends YorkInstance with
     AnchorPoint: Vector2
     Visible: boolean
     ZIndex: number
+    -- Degrees clockwise about the centre; turns this object's own drawing only.
+    Rotation: number
     LayoutOrder: number
     ClipsDescendants: boolean
     -- Takes part in hit testing (buttons, text boxes and scrolling frames are active by default).
@@ -1263,6 +1372,7 @@ type InstanceClasses = {
     Forest: Forest,
     Grass: Grass,
     Fluid: Fluid,
+    FluidMaterial: FluidMaterial,
     BloomEffect: BloomEffect,
     ExposureEffect: ExposureEffect,
     SunRaysEffect: SunRaysEffect,
@@ -1294,6 +1404,10 @@ declare game: {
     read GraphicsService: GraphicsService?,
     read Graphics: GraphicsService?,
     read ShellService: ShellService?,
+    read Loading: LoadingService?,
+    read Assets: AssetService?,
+    read AssetService: AssetService?,
+    read LoadingService: LoadingService?,
     read Net: NetworkService?,
     read NetworkService: NetworkService?,
     read FileSystem: FileSystem?,

@@ -30,8 +30,14 @@ namespace york::engine {
 
     UiService::UiService(World &world) : Service{"UiService"}, world_{world} {
         // Any change to the tree invalidates the object lists kept from the last layout.
-        addedConnection_ = world.DescendantAdded.connect([this](Instance *, Instance *) { layoutStale_ = true; });
-        removingConnection_ = world.DescendantRemoving.connect([this](Instance *, Instance *) { layoutStale_ = true; });
+        addedConnection_ = world.DescendantAdded.connect([this](Instance *, Instance *descendant) {
+            layoutStale_ = true;
+            if (dynamic_cast<ScreenGui *>(descendant) != nullptr) worldScreensStale_ = true;
+        });
+        removingConnection_ = world.DescendantRemoving.connect([this](Instance *, Instance *descendant) {
+            layoutStale_ = true;
+            if (dynamic_cast<ScreenGui *>(descendant) != nullptr) worldScreensStale_ = true;
+        });
     }
 
     UiService::~UiService() {
@@ -61,10 +67,18 @@ namespace york::engine {
     void UiService::removeExternalRoot(Instance &root) { std::erase(externalRoots_, &root); layoutStale_ = true; }
 
     void UiService::collectScreens() {
+        if (worldScreensStale_) {
+            worldScreensStale_ = false;
+            worldScreens_.clear();
+            for (Instance *instance : world_.descendants())
+                if (auto *screen = dynamic_cast<ScreenGui *>(instance))
+                    worldScreens_.push_back(screen);
+        }
         std::vector<ScreenGui *> found;
-        for (Instance *instance : world_.descendants())
-            if (auto *screen = dynamic_cast<ScreenGui *>(instance); screen != nullptr && screen->enabled())
-                found.push_back(screen);
+        if (!externalOnly_.load(std::memory_order_acquire))
+            for (ScreenGui *screen : worldScreens_)
+                if (screen->enabled())
+                    found.push_back(screen);
         // The game's screens by DisplayOrder, then the engine's own on top of them.
         std::stable_sort(found.begin(), found.end(), [](const ScreenGui *a, const ScreenGui *b) {
             return a->displayOrder() < b->displayOrder();

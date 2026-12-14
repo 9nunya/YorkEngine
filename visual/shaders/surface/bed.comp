@@ -1,0 +1,156 @@
+#version 450
+
+// Surface layer, frame step 2 (fluid/surface_layer.hxx): the bed under the
+// cells that asked for one (a deposit, or liquid next to them). Along the
+// vertical line through the cell's centre, the bed is the highest top of a
+// solid (a ground shape, or the terrain) at or below the height asked from;
+// a solid the asked height is inside is a wall there, so its top is the bed
+// (higher than the liquid: nothing flows in). Nothing under it: a hole
+// (liquid running there spills), unless a deposit asked, which then lies
+// where it landed. With masks.z bit 0 (the ground changed) every wet cell's
+// bed is found again, from its liquid's surface.
+layout(local_size_x = 256) in;
+
+#include "surface/common.glsl"
+
+layout(std430, set = 0, binding = 0) buffer Cells { uvec4 cells[]; };
+layout(std430, set = 0, binding = 1) readonly buffer Params {
+    Header h;
+    SurfaceMaterial materials[16];
+    GroundShape ground[];
+} P;
+layout(std430, set = 0, binding = 2) readonly buffer Terrain { float heights[]; };
+
+layout(push_constant) uniform Push {
+    ivec4 region; // x, y the rectangle's first cell (i, j); z its width; w its cells
+    uvec4 pass;   // x level, y substep, z dt (float bits), w 0
+} p;
+
+#include "surface/helpers.glsl"
+#include "surface/region.glsl"
+
+vec3 rotate(vec4 q, vec3 v) {
+    return v + 2.0 * cross(q.xyz, cross(q.xyz, v) + q.w * v);
+}
+
+vec3 rotateInverse(vec4 q, vec3 v) {
+    return rotate(vec4(-q.xyz, q.w), v);
+}
+
+// The heights [low, high] where the vertical line at `xz` is inside the
+// shape; false when it misses.
+bool span(GroundShape g, vec2 xz, out float low, out float high) {
+    uint shape = uint(g.extents.w + 0.5);
+    vec3 c = g.position.xyz;
+    if (shape == 0u) {
+        vec2 d = xz - c.xz;
+        float r = g.extents.x;
+        float s = r * r - dot(d, d);
+        if (s < 0.0)
+            return false;
+        s = sqrt(s);
+        low = c.y - s;
+        high = c.y + s;
+        return true;
+    }
+    if (shape == 3u) {
+        // The solid side of a plane is opposite its normal (local +Y).
+        vec3 n = rotate(g.rotation, vec3(0.0, 1.0, 0.0));
+        if (n.y < 0.05)
+            return false;
+        high = c.y - (n.x * (xz.x - c.x) + n.z * (xz.y - c.z)) / n.y;
+        low = -1.0e9;
+        return true;
+    }
+    // Box (a capsule as the box round it): slabs in its own frame.
+    vec3 e = shape == 1u ? g.extents.xyz : vec3(g.extents.x, g.extents.y + g.extents.x, g.extents.x);
+    vec3 a = rotateInverse(g.rotation, vec3(xz.x - c.x, -c.y, xz.y - c.z));
+    vec3 d = rotateInverse(g.rotation, vec3(0.0, 1.0, 0.0));
+    float t0 = -1.0e9, t1 = 1.0e9;
+    for (int k = 0; k < 3; ++k) {
+        if (abs(d[k]) < 1.0e-6) {
+            if (abs(a[k]) > e[k])
+                return false;
+            continue;
+        }
+        float ta = (-e[k] - a[k]) / d[k];
+        float tb = (e[k] - a[k]) / d[k];
+        t0 = max(t0, min(ta, tb));
+        t1 = min(t1, max(ta, tb));
+    }
+    if (t0 > t1)
+        return false;
+    low = t0;
+    high = t1;
+    return true;
+}
+
+// The terrain's height at `xz` (the same triangle split as the mesh);
+// false off it.
+bool terrainAt(vec2 xz, out float height) {
+    if (P.h.terrain.w == 0.0)
+        return false;
+    float size = P.h.terrain.x;
+    int n = int(P.h.terrain.y + 0.5);
+    float spacing = size / float(n - 1);
+    vec2 g = (xz + 0.5 * size) / spacing;
+    if (any(lessThan(g, vec2(0.0))) || any(greaterThan(g, vec2(float(n - 1)))))
+        return false;
+    int x0 = min(int(g.x), n - 2);
+    int z0 = min(int(g.y), n - 2);
+    vec2 f = g - vec2(x0, z0);
+    float h00 = heights[z0 * n + x0];
+    float h10 = heights[z0 * n + x0 + 1];
+    float h01 = heights[(z0 + 1) * n + x0];
+    float h11 = heights[(z0 + 1) * n + x0 + 1];
+    height = f.x + f.y <= 1.0 ? h00 + (h10 - h00) * f.x + (h01 - h00) * f.y
+                              : h11 + (h01 - h11) * (1.0 - f.x) + (h10 - h11) * (1.0 - f.y);
+    return true;
+}
+
+void main() {
+    uint index, level;
+    ivec2 c;
+    if (!regionCell(index, level, c))
+        return;
+    uvec4 cell = cells[index];
+    bool again = (P.h.masks.z & 1u) != 0u && (cell.w & kValid) != 0u && cell.x > 0u && (cell.w & kHole) == 0u;
+    if ((cell.w & kNeeded) == 0u && !again)
+        return;
+    if ((cell.w & kValid) != 0u && !again) {
+        cells[index].w = cell.w & ~(kNeeded | kDeposited);
+        return;
+    }
+    float ref = again ? uintBitsToFloat(cell.y) + depthOf(cell.x, level) + kProbe : orderedFloat(cell.y);
+    vec2 xz = centreOf(level, c);
+    float best = -1.0e30;
+    float porosity = 0.0;
+    for (uint g = 0u; g < P.h.counts.y; ++g) {
+        float low, high;
+        if (!span(P.ground[g], xz, low, high) || low > ref)
+            continue;
+        // Below the asked height: its top. Holding it: a wall, its top too.
+        if (high > best) {
+            best = high;
+            porosity = P.ground[g].position.w;
+        }
+    }
+    float t;
+    if (terrainAt(xz, t) && t > best) {
+        best = t;
+        porosity = P.h.terrain.z;
+    }
+    uint meta = cell.w & ~(kNeeded | kDeposited | kHole | (0xFFu << 24));
+    float bed;
+    if (best > -1.0e29) {
+        bed = best;
+        meta |= uint(clamp(porosity, 0.0, 1.0) * 255.0 + 0.5) << 24;
+    } else if ((cell.w & kDeposited) != 0u) {
+        bed = ref - kProbe;
+    } else {
+        bed = kNoBed;
+        meta |= kHole;
+    }
+    cells[index].y = floatBitsToUint(bed);
+    cells[index].w = meta | kValid;
+}

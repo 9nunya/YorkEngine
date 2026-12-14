@@ -1,0 +1,40 @@
+#version 450
+
+// Exclusive scan, pass 3 of 3 (compute/scan.hxx): each block of 1024 values
+// scanned locally and offset by the scanned sum of the blocks before it.
+// Input and output may be the same buffer. The last block also writes the
+// grand total.
+layout(local_size_x = 256) in;
+
+layout(std430, set = 0, binding = 0) buffer Input { uint values[]; };
+layout(std430, set = 0, binding = 1) buffer Output { uint results[]; };
+layout(std430, set = 0, binding = 2) readonly buffer Offsets { uint offsets[]; };
+layout(std430, set = 0, binding = 3) writeonly buffer Total { uint total[]; };
+
+layout(push_constant) uniform Push {
+    uint count;
+    uint hasOffsets; // 0: a single block, Offsets is not read
+} p;
+
+#include "compute/workgroup_scan.glsl"
+
+void main() {
+    uint base = gl_WorkGroupID.x * 1024u + gl_LocalInvocationID.x * 4u;
+    uint v[4];
+    uint sum = 0u;
+    for (uint k = 0u; k < 4u; ++k) {
+        v[k] = base + k < p.count ? values[base + k] : 0u;
+        sum += v[k];
+    }
+    uint blockTotal;
+    uint running = workgroupExclusiveScan(sum, blockTotal);
+    uint offset = p.hasOffsets != 0u ? offsets[gl_WorkGroupID.x] : 0u;
+    running += offset;
+    for (uint k = 0u; k < 4u; ++k) {
+        if (base + k < p.count)
+            results[base + k] = running;
+        running += v[k];
+    }
+    if (gl_LocalInvocationID.x == 0u && gl_WorkGroupID.x == gl_NumWorkGroups.x - 1u)
+        total[0] = offset + blockTotal;
+}

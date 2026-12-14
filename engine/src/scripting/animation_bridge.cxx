@@ -393,14 +393,18 @@ namespace york::engine {
             return 1;
         }
 
-        int meshPaintSkin(lua_State *state) {
+        // mesh:Stain(point, radius, color, amount?, wetness?): `color` is a
+        // Color3 (sRGB, as every Color3 is), laid down as linear albedo.
+        int meshStain(lua_State *state) {
             MeshPartInstance &mesh = requireSkinned(state);
             const float *v = luaL_checkvector(state, 2);
             const glm::vec3 point{v[0], v[1], v[2]};
             const float radius = checkFloat(state, 3);
-            const glm::vec3 tint = scripting::detail::checkColor(state, 4);
-            const float strength = optFloat(state, 5, 1.0f);
-            guarded(state, [&] { mesh.paintSkin(point, radius, tint, strength); });
+            const glm::vec3 srgb = scripting::detail::checkColor(state, 4);
+            const glm::vec3 linear = glm::pow(glm::clamp(srgb, 0.0f, 1.0f), glm::vec3{2.2f});
+            const float amount = optFloat(state, 5, 1.0f);
+            const float wetness = optFloat(state, 6, 1.0f);
+            guarded(state, [&] { mesh.stain(point, radius, linear, amount, wetness); });
             return 0;
         }
 
@@ -486,8 +490,8 @@ namespace york::engine {
             return 0;
         }
 
-        int meshClearSkinPaint(lua_State *state) {
-            requireSkinned(state).clearSkinPaint();
+        int meshClearStains(lua_State *state) {
+            requireSkinned(state).clearStains();
             return 0;
         }
 
@@ -728,8 +732,8 @@ namespace york::engine {
             else if (key == "ResetPose") lua_pushcfunction(state, meshResetPose, "ResetPose");
             else if (key == "GetClosestSkinVertex") lua_pushcfunction(state, meshClosestSkinVertex, "GetClosestSkinVertex");
             else if (key == "GetSkinVertexWorldPFrame") lua_pushcfunction(state, meshSkinVertexWorldPFrame, "GetSkinVertexWorldPFrame");
-            else if (key == "PaintSkin") lua_pushcfunction(state, meshPaintSkin, "PaintSkin");
-            else if (key == "ClearSkinPaint") lua_pushcfunction(state, meshClearSkinPaint, "ClearSkinPaint");
+            else if (key == "Stain") lua_pushcfunction(state, meshStain, "Stain");
+            else if (key == "ClearStains") lua_pushcfunction(state, meshClearStains, "ClearStains");
             else if (key == "HideUnder") lua_pushcfunction(state, meshHideUnder, "HideUnder");
             else if (key == "ShowHidden") lua_pushcfunction(state, meshShowHidden, "ShowHidden");
             else if (key == "SetHandCurl") lua_pushcfunction(state, meshSetHandCurl, "SetHandCurl");

@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <memory>
 #include <array>
+#include <chrono>
 #include <span>
 #include <unordered_map>
 #include <vector>
@@ -23,6 +24,7 @@
 #include "post_process.hxx"
 #include "fluid_renderer.hxx"
 #include "screen_effects.hxx"
+#include "stain_atlases.hxx"
 #include "ui_overlay.hxx"
 
 #include <glm/glm.hpp>
@@ -71,10 +73,10 @@ namespace york::render {
         // ---- Grass (grass.vert): tint table and trampling, counts.w touches ----
         glm::vec4 grassTint[8]{};
         glm::vec4 grassTouch[GrassFrameData::kMaxTouches]{};     // xyz position, w radius
-        glm::vec4 grassTouchInfo[GrassFrameData::kMaxTouches]{}; // x pressure, y blood
+        glm::vec4 grassTouchInfo[GrassFrameData::kMaxTouches]{}; // script pressure/blood or collider half-axis/radius
         // ---- Weather (standard.frag): wet surfaces, puddles, ripples ----
-        glm::vec4 weather{};     // x wetness, y rain, z time (s), w 1 when the puddle map holds water
-        glm::vec4 puddleArea{};  // xy world x/z of texel 0, z 1 / (cell size * map size), w cell size
+        glm::vec4 weather{};     // x wetness, y rain, z time (s), w 1 when the liquid stain map is in use
+        glm::vec4 liquidStainArea{}; // xy world x/z of texel 0, z 1 / (cell size * map size), w cell size
     };
 
     static_assert(sizeof(GpuLight) == 64);
@@ -100,6 +102,20 @@ namespace york::render {
 
         // Acquires an image, submits the draw and presents it.
         void drawFrame(const VisualAssets &assets, const RenderFrame &frame);
+
+        // ---- The GPU liquid (fluid::LiquidWorld, made on first use) -------
+        // Queues a frame's liquid commands (RenderFrame::liquid); call for
+        // every frame, before anything can skip drawing it. The next drawn
+        // frame steps the liquid before its shadow pass, and its report comes
+        // back once that frame's fence signals.
+        void applyLiquid(const fluid::LiquidFrame &frame);
+        // Steps the liquid now, waiting for the GPU (a host stepping the
+        // world without drawing it).
+        void stepLiquid(const fluid::LiquidFrame &frame);
+        // Reports finished since the last take, oldest first.
+        [[nodiscard]] std::vector<fluid::LiquidResult> takeLiquidResults();
+        // GPU milliseconds per solver phase of its newest finished frame.
+        [[nodiscard]] std::vector<std::pair<std::string, double>> liquidTimings();
         // Public so tests can check the jitter; shifts frame.camera.projection for TAA.
         void applyJitter(RenderFrame &frame) const;
 
@@ -133,6 +149,9 @@ namespace york::render {
         // atlas (idling the GPU), so call it from the thread that renders.
         void setShadowMapSize(uint32_t size);
         [[nodiscard]] inline float renderScale() const { return renderScale_; }
+        [[nodiscard]] vk::Extent2D sceneExtent() const {
+            return viewportExtent_ ? *viewportExtent_ : sceneExtentFor(swapchain_.getExtent());
+        }
         void setOverlay(OverlayRecorder recorder);
 
         // Waits for the last frame that drew into a viewport target and copies
@@ -208,6 +227,11 @@ namespace york::render {
         void uploadDeformedVertices(uint32_t frameIndex, const RenderFrame &frame);
         // Same for every InstanceBatch's transforms (one offset per batch).
         void uploadInstances(uint32_t frameIndex, const VisualAssets &assets, const RenderFrame &frame);
+        // Lays the frame's stains into the parts' atlases and runs their
+        // updates (StainAtlases), before any pass samples them. After
+        // uploadDeformedVertices: skinned parts splat what is drawn.
+        void recordStains(vk::raii::CommandBuffer &commandBuffer, uint32_t frameIndex, const VisualAssets &assets,
+                          const RenderFrame &frame);
         void drawInstanced(vk::raii::CommandBuffer &commandBuffer, uint32_t frameIndex,
                            const VisualAssets &assets, const RenderFrame &frame,
                            const vk::PipelineLayout &pipelineLayout, bool shadowPass,
@@ -225,6 +249,13 @@ namespace york::render {
         std::unique_ptr<Atmosphere> atmosphere_;
         std::unique_ptr<PostProcess> postProcess_;
         std::unique_ptr<FluidRenderer> fluidRenderer_;
+        // Null until a frame asks for liquid, and if it could not be made.
+        [[nodiscard]] fluid::LiquidWorld *liquidWorld();
+        std::unique_ptr<fluid::LiquidWorld> liquid_;
+        bool liquidFailed_{false};
+        std::vector<fluid::LiquidResult> liquidResults_;
+        std::unique_ptr<StainAtlases> stainAtlases_;
+        std::chrono::steady_clock::time_point stainClock_{std::chrono::steady_clock::now()};
         std::unique_ptr<ScreenEffects> screenEffects_;
         std::unique_ptr<UiOverlay> uiOverlay_;
         // The shadow map toggles between the depth attachment layout (during
@@ -250,7 +281,7 @@ namespace york::render {
         // Which cascades this frame draws (the others keep their pixels).
         std::array<bool, 4> cascadeDue_{true, true, true, true};
 
-        static constexpr uint32_t maxFramesInFlight = 2;
+        static constexpr uint32_t maxFramesInFlight = 1;
 
         // Host-visible vertex memory for CPU-skinned meshes, one per frame
         // slot so the CPU never writes what the GPU may still read. Grows to
@@ -332,22 +363,25 @@ namespace york::render {
         };
         std::array<ViewportSlot, maxFramesInFlight> viewportSlots_;
 
-        // The weather's puddle map, one image per frame slot (the slot that
-        // is drawing may still sample its own while the next is uploaded).
-        struct PuddleSlot {
+        // The liquid stain map (set 0 binding 3): the GPU liquid's surface
+        // layer's stains on the ground (fluid::SurfaceLayer::stainMap()), which
+        // the grass is tinted by. One image per frame slot, copied from the
+        // layer each frame it steps (the slot that is drawing may still
+        // sample its own).
+        static constexpr uint32_t kLiquidStainMapSize = 256;
+        struct StainMapSlot {
             vk::raii::DeviceMemory memory{nullptr};
             vk::raii::Image image{nullptr};
             vk::raii::ImageView view{nullptr};
-            vk::raii::DeviceMemory stagingMemory{nullptr};
-            vk::raii::Buffer staging{nullptr};
-            void *stagingMapped{};
-            uint64_t version{~0ULL};
             bool initialized{false};
+            bool holds{false}; // it holds a copy of the layer's map
         };
-        std::array<PuddleSlot, maxFramesInFlight> puddleSlots_;
-        vk::raii::Sampler puddleSampler_{nullptr};
-        void createPuddleResources();
-        void uploadPuddles(vk::raii::CommandBuffer &commandBuffer, uint32_t frameIndex, const RenderFrame &frame);
+        std::array<StainMapSlot, maxFramesInFlight> stainMapSlots_;
+        vk::raii::Sampler stainMapSampler_{nullptr};
+        void createStainMapResources();
+        // Copies the surface layer's stain map into the slot's image (after
+        // the liquid's record() in the same command buffer).
+        void uploadStainMap(vk::raii::CommandBuffer &commandBuffer, uint32_t frameIndex);
         std::optional<vk::Extent2D> viewportExtent_;
         // Scene render resolution as a fraction of the swapchain (window path).
         float renderScale_{1.0f};
@@ -387,7 +421,7 @@ namespace york::render {
         // boundaries below are the per-pass GPU cost. Results are read back
         // after the slot's fence signals, one frame later, so the readback
         // never stalls the pipeline.
-        enum GpuStage : uint32_t { Begin, AfterShadow, AfterSky, AfterOpaque, AfterFog, AfterPost, End, kGpuStages };
+        enum GpuStage : uint32_t { Begin, AfterPreparation, AfterShadow, AfterSky, AfterOpaque, AfterFog, AfterPost, End, kGpuStages };
         void createGpuTimestamps();
         void writeGpuStage(vk::raii::CommandBuffer &commandBuffer, uint32_t frameIndex, GpuStage stage);
         void readGpuTimestamps(uint32_t frameIndex);
@@ -395,6 +429,8 @@ namespace york::render {
         double timestampPeriodNs_{0.0};
         bool gpuTimingEnabled_{false};
         std::array<bool, maxFramesInFlight> gpuStageWritten_{};
+        // The liquid's solver frame each slot recorded (0: none).
+        std::array<uint64_t, maxFramesInFlight> liquidFrames_{};
     };
 }
 

@@ -3,215 +3,203 @@
 
 #include <cstdint>
 #include <string>
-#include <string_view>
+#include <utility>
 #include <vector>
 
 #include <glm/glm.hpp>
 
-#include <optional>
-
+#include "engine/core/event.hxx"
 #include "engine/core/instance.hxx"
-#include "engine/fluid/fluid_solver.hxx"
-#include "engine/fluid/fluid_stains.hxx"
-#include "render/resource_id.hxx"
+#include "engine/fluid/fluid_material.hxx"
+#include "engine/fluid/fluid_wall_runs.hxx"
+#include "engine/math/pframe.hxx"
 
 namespace york::engine {
-    // A body of particle liquid in the World (YorkFluid tier 1): blood, a
-    // splash, a spill. Anywhere in the World; the FluidSystem steps every one
-    // against the physics bodies and terrain and draws its particles. Scripts
-    // pour liquid in with Emit/EmitBox and read where it landed with
-    // TakeImpacts. One Fluid is one liquid (its material); use several for
-    // several liquids.
+    // Where a Fluid's liquid struck something (Impacted), one to two frames
+    // after it happened (the GPU's report). `hit` is the Part, MeshPart or
+    // Terrain it struck while that still exists, else null.
+    struct FluidImpact {
+        glm::vec3 position{0.0f};
+        glm::vec3 normal{0.0f, 1.0f, 0.0f}; // out of the surface
+        float speed{0.0f};                  // m/s into the surface
+        float volume{0.0f};                 // m^3 of liquid that arrived
+        Instance *hit{};
+    };
+
+    // A body of liquid in the World (YorkFluid): blood, a pour, a spill.
+    // Every Fluid in a World is simulated together on the GPU by the
+    // FluidSystem (MLS-MPM, fluid/mpm_solver.hxx), against the physics
+    // bodies and the terrain near it, and drawn as one liquid surface. Its
+    // Material (a FluidMaterial) says what it is; a World holds at most 15
+    // Fluids with liquid in them.
+    //
+    // Liquid goes in with Emit (a blob or a spray), EmitStream (a coherent
+    // jet poured over time) and EmitBox (a block at rest); it is particles
+    // spaced kSpacing apart, the solver's resolution for every Fluid. Finer
+    // than that, EmitSpray throws millimetre droplets (the solver's spray
+    // tier): mist and arterial spray that fly with air drag, merge when they
+    // meet, fall back into the liquid they land in and deposit (Impacted,
+    // stains) where they strike a solid. With SprayBreakup on, fast drops of
+    // the bulk that fly off on their own break up into such droplets. What it
+    // strikes is reported by Impacted. Liquid that settles on fixed surfaces
+    // (thinner than a particle) becomes the World's surface layer: pools and
+    // films that run downhill, merge, soak in and evaporate; on walls, runs
+    // that stream down to the floor. With Stains on, MeshParts it strikes
+    // are stained in its colour and its pools leave a residue as they dry.
+    // Without a GPU (a server with no device) emits are accepted and nothing
+    // is simulated.
     class FluidInstance final : public Instance {
     public:
+        // Metres between particles: the GPU solver's resolution (half its
+        // 1.5 cm grid cell), the same for every Fluid.
+        static constexpr float kSpacing = 0.0075f;
+        static constexpr float kParticleVolume = kSpacing * kSpacing * kSpacing;
+        static constexpr int kMaxParticlesLimit = 65536;
+
         explicit FluidInstance(std::string name = "Fluid");
+        ~FluidInstance() override;
 
-        // Material ---------------------------------------------------------
-        [[nodiscard]] const glm::vec3 &color() const noexcept { return material_.color; }
-        void setColor(glm::vec3 color);
-        // 0..1: thickness (XSPH blend). Blood ~0.3, water ~0.05.
-        [[nodiscard]] float viscosity() const noexcept { return material_.viscosity; }
-        void setViscosity(float value);
-        // Per second: how fast motion dies away (air drag, a pool settling).
-        [[nodiscard]] float drag() const noexcept { return material_.drag; }
-        void setDrag(float value);
-        // 0..1: surface tension, beading drops and holding a stream together.
-        [[nodiscard]] float cohesion() const noexcept { return material_.cohesion; }
-        void setCohesion(float value);
-        // 0..1: bounce off solids.
-        [[nodiscard]] float restitution() const noexcept { return material_.restitution; }
-        void setRestitution(float value);
-        // 0..1: how much slide a surface takes out each step (1 = sticks where it lands).
-        [[nodiscard]] float friction() const noexcept { return material_.friction; }
-        void setFriction(float value);
-        // 0..1: how much it clings to what it touches (blood on a face).
-        [[nodiscard]] float adhesion() const noexcept { return material_.adhesion; }
-        void setAdhesion(float value);
-
-        // Simulation ---------------------------------------------------------
-        // Metres: one particle's radius, which sets the whole scale (the
-        // smoothing kernel is 2.6 of them).
-        [[nodiscard]] float particleRadius() const noexcept { return settings_.particleRadius; }
-        void setParticleRadius(float metres);
-        [[nodiscard]] int maxParticles() const noexcept { return static_cast<int>(settings_.maxParticles); }
+        // ---- Properties ------------------------------------------------------
+        // The FluidMaterial it is made of; null uses its first FluidMaterial
+        // child, else plain water.
+        [[nodiscard]] FluidMaterialInstance *material() const noexcept { return material_; }
+        void setMaterial(FluidMaterialInstance *material);
+        // The material in effect (see material()); null for plain water.
+        [[nodiscard]] const FluidMaterialInstance *effectiveMaterial() const;
+        // Metres: the drawn radius of a particle at rest. Larger melts the
+        // drops into one smooth surface; the simulation is unaffected.
+        [[nodiscard]] float particleSize() const noexcept { return particleSize_; }
+        void setParticleSize(float metres);
+        // Particles it may hold; emits past it are dropped (checked against
+        // the count the GPU last reported plus what was emitted since).
+        [[nodiscard]] int maxParticles() const noexcept { return maxParticles_; }
         void setMaxParticles(int count);
-        // Seconds a particle lives (0 = until it falls out of the world).
-        [[nodiscard]] float lifetime() const noexcept { return settings_.lifetime; }
+        // Seconds a particle lives after it is emitted (0: until cleared or
+        // it falls out of the world).
+        [[nodiscard]] float lifetime() const noexcept { return lifetime_; }
         void setLifetime(float seconds);
-        // m/s into a surface at first touch reported by TakeImpacts.
-        [[nodiscard]] float impactSpeed() const noexcept { return settings_.impactSpeed; }
-        void setImpactSpeed(float speed);
-        [[nodiscard]] bool enabled() const noexcept { return enabled_; }
-        void setEnabled(bool enabled) { enabled_ = enabled; }
-        // A drop that lands is reported (TakeImpacts) and removed: rain.
-        [[nodiscard]] bool killOnImpact() const noexcept { return settings_.killOnImpact; }
-        void setKillOnImpact(bool value);
-        // Density relaxations per step (0-8). Sparse spray needs one; 0 with
-        // no Viscosity or Cohesion is free-flying drops (rain), far cheaper.
-        [[nodiscard]] int solverIterations() const noexcept { return static_cast<int>(settings_.solverIterations); }
-        void setSolverIterations(int iterations);
-
-        // Stains ------------------------------------------------------------
-        // Liquid that lands on something fixed (a static part, the terrain)
-        // leaves the simulation and lies there as a stain: a film that
-        // spreads to the area its volume covers at StainThickness, runs down
-        // walls, and dries over DryTime to Residue of itself in DriedColor
-        // (blood a dark crust, water nothing). Each stain's outline is its
-        // own. Off: drops pile up as particles, as before.
-        [[nodiscard]] bool stainsEnabled() const noexcept { return settings_.depositOnContact; }
-        void setStainsEnabled(bool value);
-        [[nodiscard]] float stainThickness() const noexcept { return stains_.settings().filmThickness; }
-        void setStainThickness(float metres);
-        [[nodiscard]] float spreadTime() const noexcept { return stains_.settings().spreadTime; }
-        void setSpreadTime(float seconds);
-        [[nodiscard]] float dryTime() const noexcept { return stains_.settings().dryTime; }
-        void setDryTime(float seconds);
-        [[nodiscard]] float residue() const noexcept { return stains_.settings().residue; }
-        void setResidue(float value);
-        [[nodiscard]] int maxStains() const noexcept { return static_cast<int>(stains_.settings().maxStains); }
-        void setMaxStains(int count);
-        // m/s a full run creeps down a wall.
-        [[nodiscard]] float runSpeed() const noexcept { return stains_.settings().runSpeed; }
-        void setRunSpeed(float speed);
-        [[nodiscard]] const glm::vec3 &driedColor() const noexcept { return driedColor_; }
-        void setDriedColor(glm::vec3 color);
-        // 0..1: how much the surface under it darkens, soaked (water on stone).
-        [[nodiscard]] float wetting() const noexcept { return wetting_; }
-        void setWetting(float value);
-        // 0..1: a thin-film rainbow in its reflection (oil).
-        [[nodiscard]] float iridescence() const noexcept { return iridescence_; }
-        void setIridescence(float value);
-        // Liquid of `volume` m^3 laid on a surface by hand (0: one particle's worth).
-        void stain(glm::vec3 position, glm::vec3 normal, float volume, glm::vec3 velocity);
-        void clearStains() { stains_.clear(); }
-        [[nodiscard]] fluid::StainField &stains() noexcept { return stains_; }
-        [[nodiscard]] const fluid::StainField &stains() const noexcept { return stains_; }
-        // m^3 of liquid one particle stands for.
-        [[nodiscard]] float particleVolume() const noexcept;
-
-        // A whole liquid at once: "Blood", "Water", "Oil", "Mud" or "Rain"
-        // (every property it is made of). False for an unknown name.
-        bool applyPreset(std::string_view name);
-
-        // Look --------------------------------------------------------------
-        // Whether its drops cast shadows (each is a shadow-map draw: costly
-        // for little at a drop's scale).
+        // Its drops darken the sun's nearest shadow cascades.
         [[nodiscard]] bool castShadows() const noexcept { return castShadows_; }
         void setCastShadows(bool value) { castShadows_ = value; }
-        // Longest a moving drop's streak gets, in drawn radii (rain: long).
-        [[nodiscard]] float stretchLimit() const noexcept { return stretchLimit_; }
-        void setStretchLimit(float radii);
-        // Drawn size of a particle over its collision size: liquid reads as
-        // one surface when neighbours overlap.
-        [[nodiscard]] float renderScale() const noexcept { return renderScale_; }
-        void setRenderScale(float scale);
-        // Seconds of motion a moving drop is stretched along (a streak).
-        [[nodiscard]] float stretch() const noexcept { return stretch_; }
-        void setStretch(float seconds);
-        // The liquid's surface (the screen-space fluid renderer): Color is
-        // the colour light takes after passing through ColorDepth metres of
-        // it (blood dark red in a few millimetres, water faintly green in a
-        // metre), so thin films are pale and pools deep. Opacity 0 a clear
-        // liquid .. 1 an opaque one lit as Color (mud, paint). Roughness of
-        // the surface, Reflectance its F0 (0.02 water), Refraction how far it
-        // bends what is behind per metre of thickness, Smoothing how far (in
-        // particle radii) the drops melt into one surface.
-        [[nodiscard]] float colorDepth() const noexcept { return colorDepth_; }
-        void setColorDepth(float metres);
-        [[nodiscard]] float opacity() const noexcept { return opacity_; }
-        void setOpacity(float value);
-        // The colour the liquid shows lit from inside (an opaque one, or a
-        // turbid one as it deepens): blood's is far darker than the red that
-        // light keeps through a smear of it. Follows Color until set.
-        [[nodiscard]] glm::vec3 albedo() const noexcept { return albedoSet_ ? albedo_ : material_.color; }
-        void setAlbedo(glm::vec3 color);
-        // Per metre: how quickly a turbid liquid (blood, milk) shows its own
-        // lit Albedo as it deepens instead of what is behind (0: clear).
-        [[nodiscard]] float scattering() const noexcept { return scattering_; }
-        void setScattering(float perMetre);
-        [[nodiscard]] float roughness() const noexcept { return roughness_; }
-        void setRoughness(float value);
-        [[nodiscard]] float reflectance() const noexcept { return reflectance_; }
-        void setReflectance(float value);
-        [[nodiscard]] float refraction() const noexcept { return refraction_; }
-        void setRefraction(float value);
-        [[nodiscard]] float smoothing() const noexcept { return smoothing_; }
-        void setSmoothing(float radii);
-        // Beer-Lambert absorption per metre per channel from Color and ColorDepth.
-        [[nodiscard]] glm::vec3 absorption() const noexcept;
-        // The surface the drops' shadows are cast with (a built-in material such as
-        // "Water"); unset draws them in the plain default.
-        [[nodiscard]] const std::optional<render::MaterialId> &materialOverride() const noexcept { return materialOverride_; }
-        void setMaterialOverride(std::optional<render::MaterialId> material) { materialOverride_ = material; }
+        // What it strikes is stained: MeshParts (StainResolution above 0)
+        // in its colour; its pools and wall runs leave a residue (and stain
+        // grass) as they dry.
+        [[nodiscard]] bool stainsEnabled() const noexcept { return stains_; }
+        void setStainsEnabled(bool value) { stains_ = value; }
+        // Seconds of motion a drop on its own is drawn swept along (motion
+        // blur): fast drops become streaks.
+        [[nodiscard]] float shutterTime() const noexcept { return shutterTime_; }
+        void setShutterTime(float seconds);
+        // Longest a drop is ever drawn, in its radii.
+        [[nodiscard]] float maxStretch() const noexcept { return maxStretch_; }
+        void setMaxStretch(float radii);
+        // Fast drops that fly off on their own (a breaking jet, a splash
+        // crown, a burst) break up into spray droplets of the same volume.
+        [[nodiscard]] bool sprayBreakup() const noexcept { return sprayBreakup_; }
+        void setSprayBreakup(bool value) { sprayBreakup_ = value; }
 
-        // Pouring ------------------------------------------------------------
-        // `count` particles at `position` moving at `velocity`, scattered over
-        // a ball of `spread` metres and `velocitySpread` m/s (deterministic).
-        // Returns how many fit under MaxParticles.
-        std::size_t emit(glm::vec3 position, glm::vec3 velocity, int count, float spread, float velocitySpread);
-        // A box filled at rest spacing (a pond's worth, a dam break).
-        std::size_t emitBox(glm::vec3 minimum, glm::vec3 maximum, glm::vec3 velocity);
-        // `count` particles scattered evenly through a box (rain over an area).
-        std::size_t emitArea(glm::vec3 minimum, glm::vec3 maximum, glm::vec3 velocity, int count, float velocitySpread);
+        // ---- Pouring ---------------------------------------------------------
+        // `volume` m^3 of liquid at `origin` moving at `velocity`: a ball of
+        // particles at the solver's spacing, each thrown within `spread`
+        // radians of `velocity` (a cone; 0 keeps them together as one blob).
+        // Volume smaller than a particle's carries over to the next Emit.
+        // Returns the particles added.
+        int emit(glm::vec3 origin, glm::vec3 velocity, float volume, float spread);
+        // A coherent jet for `duration` seconds of simulated time: disks of
+        // particles across `radius` (m), laid at the solver's spacing along
+        // `velocity` as the stream moves, all with that velocity, so it is one
+        // continuous stream that necks and breaks into drops only as the
+        // physics makes it. `flowRate` (m^3/s) thins it below the full disk
+        // (the flow is at most pi radius^2 |velocity|).
+        void emitStream(glm::vec3 origin, glm::vec3 velocity, float radius, float flowRate, float duration);
+        // A block filling the box `size` at `frame` (lattice-packed, at rest
+        // density) moving at `velocity`. Returns the particles added.
+        int emitBox(const PFrame &frame, glm::vec3 size, glm::vec3 velocity);
+        // `volume` m^3 of spray: droplets minDiameter..maxDiameter across (m;
+        // 0.3-3 mm by default, log-uniform, so most are small and most of
+        // the volume is in the large ones) thrown from `origin` within
+        // `spread` radians of `velocity`, each at 70-115% of its speed. At
+        // most kMaxSprayPerEmit droplets. Returns the droplets added.
+        static constexpr int kMaxSprayPerEmit = 32768;
+        int emitSpray(glm::vec3 origin, glm::vec3 velocity, float volume, float spread, float minDiameter = 0.0003f,
+                      float maxDiameter = 0.003f);
+        // Every particle, droplet and stream of it gone (next frame).
         void clear();
+        // Spray droplets in flight, as last reported plus emitted since.
+        [[nodiscard]] int sprayCount() const noexcept { return sprayReported_ + static_cast<int>(spray_.size()); }
+        // Particles it holds, as last reported plus emitted since (one to
+        // two frames late).
+        [[nodiscard]] int particleCount() const noexcept { return reported_ + sinceReport_; }
 
-        // First touches since the last take, oldest first (at most kMaxImpacts
-        // kept; the oldest go).
-        static constexpr std::size_t kMaxImpacts = 512;
-        [[nodiscard]] std::vector<fluid::Impact> takeImpacts();
-        void recordImpacts(std::span<const fluid::Impact> impacts);
+        // The liquid striking something (see FluidImpact).
+        Event<const FluidImpact &> Impacted;
 
-        [[nodiscard]] fluid::FluidSolver &solver() noexcept { return solver_; }
-        [[nodiscard]] const fluid::FluidSolver &solver() const noexcept { return solver_; }
-        [[nodiscard]] std::size_t particleCount() const noexcept { return solver_.particleCount(); }
+        // ---- The FluidSystem's side ------------------------------------------
+        struct Stream {
+            glm::vec3 origin{0.0f};
+            glm::vec3 velocity{0.0f};
+            float remaining{0.0f};  // s
+            float travelled{0.0f};  // m since the last layer
+            std::vector<glm::vec3> layer; // one layer's offsets from the origin, across the jet
+        };
+        struct Pending {
+            glm::vec3 position{0.0f};
+            glm::vec3 velocity{0.0f};
+        };
+        struct SprayPending {
+            glm::vec3 position{0.0f};
+            glm::vec3 velocity{0.0f};
+            float diameter{0.001f};
+            std::uint32_t group{0}; // droplets of one EmitSpray: they never merge with each other
+        };
+        // Spray emitted since the last take.
+        [[nodiscard]] std::vector<SprayPending> takeSpray();
+        [[nodiscard]] bool sprayPending() const noexcept { return !spray_.empty(); }
+        void setSprayReportedCount(int reported) noexcept { sprayReported_ = reported; }
+        // Particles emitted since the last take, and whether it was cleared
+        // first. Streams stay (streams()).
+        [[nodiscard]] std::vector<Pending> takeEmitted();
+        [[nodiscard]] int pendingCount() const noexcept { return static_cast<int>(pending_.size()); }
+        [[nodiscard]] bool clearPending() const noexcept { return cleared_; }
+        [[nodiscard]] bool takeCleared() noexcept { return std::exchange(cleared_, false); }
+        [[nodiscard]] std::vector<Stream> &streams() noexcept { return streams_; }
+        // Room left under MaxParticles (what streams may still add).
+        [[nodiscard]] int room() const noexcept;
+        // Adds particles a stream laid (counted like an emit).
+        void addStreamed(int count) noexcept { sinceReport_ += count; }
+        // The count as of the GPU's last report, and what was emitted after it.
+        void setReportedCount(int reported, int sinceReport) noexcept {
+            reported_ = reported;
+            sinceReport_ = sinceReport;
+        }
+        // Its liquid on walls (the surface layer holds the rest).
+        [[nodiscard]] fluid::WallRuns &wallRuns() noexcept { return wallRuns_; }
+        [[nodiscard]] const fluid::WallRuns &wallRuns() const noexcept { return wallRuns_; }
 
     private:
-        void applySettings();
+        void push(glm::vec3 position, glm::vec3 velocity);
 
-        fluid::FluidMaterial material_;
-        fluid::FluidSettings settings_;
-        fluid::FluidSolver solver_;
-        fluid::StainField stains_;
-        glm::vec3 driedColor_{0.05f, 0.01f, 0.008f};
-        float wetting_{0.0f};
-        float iridescence_{0.0f};
-        float stretchLimit_{4.0f};
+        FluidMaterialInstance *material_{};
+        Event<Instance *>::Connection materialGone_;
+        float particleSize_{0.0065f};
+        int maxParticles_{16384};
+        float lifetime_{0.0f};
         bool castShadows_{false};
-        std::vector<fluid::Impact> impacts_;
-        float renderScale_{1.6f};
-        float stretch_{0.02f};
-        float colorDepth_{0.5f};
-        float opacity_{0.0f};
-        float roughness_{0.05f};
-        float scattering_{0.0f};
-        glm::vec3 albedo_{0.5f};
-        bool albedoSet_{false};
-        float reflectance_{0.02f};
-        float refraction_{1.5f};
-        float smoothing_{2.5f};
-        std::optional<render::MaterialId> materialOverride_;
-        bool enabled_{true};
+        bool stains_{true};
+        float shutterTime_{1.0f / 120.0f};
+        float maxStretch_{12.0f};
+        bool sprayBreakup_{true};
+        std::vector<SprayPending> spray_;
+        int sprayReported_{0};
+        std::uint32_t sprayGroup_{0};
+        float carry_{0.0f};
         std::uint32_t seed_{0x9e3779b9u};
+        std::vector<Pending> pending_;
+        bool cleared_{false};
+        std::vector<Stream> streams_;
+        int reported_{0};
+        int sinceReport_{0};
+        fluid::WallRuns wallRuns_;
     };
 }
 

@@ -3,11 +3,13 @@
 
 #include <array>
 #include <optional>
+#include <span>
 #include <unordered_map>
 #include <vector>
 
 #include "engine/core/world/world.hxx"
 #include "engine/render/light_instance.hxx"
+#include "engine/render/mesh_part_instance.hxx"
 #include "engine/render/part_instance.hxx"
 #include "engine/render/renderable_instance.hxx"
 #include "engine/render/vignette_instance.hxx"
@@ -37,6 +39,11 @@ namespace york::engine {
         [[nodiscard]] const std::vector<render::ScreenVignette> &vignettes() const noexcept
             { return vignettes_; }
         void setPartMesh(Part::Shape shape, render::MeshId mesh);
+        // Attaches the stains MeshParts queued since the last frame to their
+        // items in `items` (matched by stainSurface), copying the impacts into
+        // `store` (cleared first) and pointing each item's stainImpacts there.
+        // A part whose item is missing or invisible keeps its stains queued.
+        void takeStains(std::span<render::RenderItem> items, std::vector<render::StainImpact> &store);
 
     private:
         struct TrackedInstance {
@@ -44,6 +51,7 @@ namespace york::engine {
             LightInstance *light{};
             VignetteInstance *vignette{};
             Part *part{};
+            MeshPartInstance *meshPart{};
             Event<Instance *>::Connection destroying;
             Event<ClassAttribute, bool>::Connection classAttributeChanged;
             Event<>::Connection visualChanged;
@@ -51,6 +59,7 @@ namespace york::engine {
             Event<>::Connection vignetteChanged;
             Event<Part::Shape, Part::Shape>::Connection partShapeChanged;
             Event<PFrame, PFrame>::Connection worldPFrameChanged;
+            Event<>::Connection stainsPending;
         };
 
         void scanExisting();
@@ -83,6 +92,8 @@ namespace york::engine {
         mutable std::vector<types::Light> lights_;
         mutable bool renderItemsDirty_{true};
         mutable bool lightsDirty_{true};
+        // MeshParts with stains queued for the next frame.
+        std::vector<MeshPartInstance *> stained_;
         std::vector<Instance *> vignetteOrder_;
         std::vector<render::ScreenVignette> vignettes_;
     };

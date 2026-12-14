@@ -28,6 +28,7 @@ namespace york::engine {
     class Instance;
     class TerrainInstance;
     class World;
+    namespace physics { class Simulation; }
 
     // Turns the World's Terrain, Forest and Grass into render work each
     // frame: culled terrain chunks, and instanced trees (by LOD) and grass
@@ -53,7 +54,7 @@ namespace york::engine {
         static constexpr float kMaxNearGrassRadius = 30.0f;
         static constexpr float kFarGrassDensity = 20.0f;
 
-        explicit Landscape(World &world);
+        explicit Landscape(World &world, const physics::Simulation *simulation = nullptr);
         ~Landscape();
         Landscape(const Landscape &) = delete;
         Landscape &operator=(const Landscape &) = delete;
@@ -61,6 +62,8 @@ namespace york::engine {
         void setGpu(Uploader upload, Releaser release, ModelSource models);
         // Drops cached tree models (another project's assets).
         void forgetModels();
+        void updateTreePhysics(float dt);
+        [[nodiscard]] bool owns(const Instance &instance) const noexcept;
 
         // Appends this frame's terrain chunks and vegetation batches. The
         // batches point into storage owned here, valid until the next call.
@@ -108,11 +111,13 @@ namespace york::engine {
         struct TreePart {
             render::MeshId mesh;
             glm::mat4 base{1.0f};
+            bool rigidWood{false};
         };
         struct TreeVariant {
             // By LOD number as named in the file; a missing LOD is empty.
             std::array<std::vector<TreePart>, 4> lods;
             float height{1.0f};
+            float boundsRadius{1.0f};
         };
         struct TreeModel {
             std::vector<TreeVariant> variants;
@@ -123,27 +128,35 @@ namespace york::engine {
             uint64_t retryFrame{};
         };
 
-        // Grass meshes: fine blades, tall blades, flower stems and heads,
-        // and the sparse far clump.
-        enum GrassKind : uint32_t { Fine, Tall, Flower, Far, kGrassKinds };
-        static constexpr uint32_t kGrassTints = 4;
+        // Near blade, ground cover and flower meshes, plus the far clump.
+        // Mat is the carpet of short blades lying almost flat under
+        // everything else, so the soil never shows between clumps.
+        enum GrassKind : uint32_t { Fine, Tall, Short, ShortAlt, Dry, Flower, FlowerAlt, Mat, Far, kGrassKinds };
+        // Stain ids: clump index * 16 + list, list kStainFar naming the far list.
+        static constexpr uint32_t kStainFar = 15U;
+        static_assert(Far < kStainFar);
         // Distance LOD. Every clump is kept within sqrt(budget / density)
-        // metres (6 m at Density 80, 13 m at 16); past that the density falls
-        // with the square of the distance, so the clumps on screen -- and the
-        // cost -- stay about the same whatever the Density and Radius.
-        static constexpr float kGrassLodBudget = 2880.0f;
-        static constexpr float kGrassMinKeep = 0.02f;
+        // metres (13 m at Density 14, 6 m at 80); past that the density falls
+        // with the square of the distance (the survivors widening to keep
+        // the cover), so the clumps on screen -- and the cost -- stay about
+        // the same whatever the Density and Radius. The quality scale does
+        // not touch this: thin near grass reads as bare ground at once.
+        static constexpr float kGrassLodBudget = 2500.0f;
+        static constexpr float kGrassMinKeep = 0.04f;
         // Near tiles this far out draw the cheaper mid-detail clump.
-        static constexpr float kGrassMidDistance = 12.0f;
+        static constexpr float kGrassMidDistance = 8.0f;
+        // Short kinds and flowers draw out to here.
+        static constexpr float kGrassShortDistance = 14.0f;
+        // The ground mat draws to here: past it the ground is seen too
+        // obliquely to show between the standing clumps.
+        static constexpr float kGrassMatDistance = 10.0f;
         // Only grass this close shades (into the nearest cascade).
         static constexpr float kGrassShadowDistance = 10.0f;
-        // Grass cells generated per frame at most (about five near tiles at
-        // Density 80); at least one tile always builds, nearest first.
-        static constexpr float kGrassBuildBudget = 24000.0f;
+        // Budget cold-tile construction across all grass in a frame.
+        static constexpr float kGrassBuildBudget = 8000.0f;
         struct GrassTile {
-            // Near: per kind (Fine, Tall, Flower), clumps sorted by rank so a
-            // distance-LOD draw is a prefix. Tint lives in each clump.
-            std::array<std::vector<render::GrassClump>, 3> near;
+            // Near lists sorted by rank so a distance-LOD draw is a prefix.
+            std::array<std::vector<render::GrassClump>, Far> near;
             std::vector<render::GrassClump> far;
             // Residency keys of the lists (fresh whenever they are rebuilt):
             // the renderer uploads each list once and keeps it on the GPU.
@@ -151,10 +164,14 @@ namespace york::engine {
             uint64_t farKey{};
             bool nearBuilt{false};
             bool farBuilt{false};
-            // The grass's stains baked into the lists so far (see
-            // GrassInstance::addStain): the newest serial applied and the
-            // epoch it was applied under; another epoch reapplies them all.
-            uint32_t stainSerial{0};
+            // Keep unsaturated sums for just the stained clumps. Eviction
+            // subtracts the original contributions even after tint hit 255.
+            struct Deposit {
+                uint32_t serial, clump, amount;
+            };
+            std::vector<Deposit> deposits;
+            std::unordered_map<uint32_t, uint32_t> totals;
+            uint32_t stainSerial{};
             uint32_t stainEpoch{~0U};
             // Height range of what it holds; empty while low > high.
             float low{1.0e9f};
@@ -190,6 +207,16 @@ namespace york::engine {
         std::vector<TerrainInstance *> terrains_;
         std::vector<ForestInstance *> forests_;
         std::vector<GrassInstance *> grasses_;
+        const physics::Simulation *simulation_;
+        Instance *treePhysicsRoot_{};
+        float treePhysicsCountdown_{};
+        struct TreeBodies {
+            const TerrainInstance *terrain{};
+            uint64_t forestVersion{};
+            uint64_t terrainVersion{};
+            std::unordered_map<std::size_t, Instance *> live;
+        };
+        std::unordered_map<const ForestInstance *, TreeBodies> treeBodies_;
         float foliageLodScale_{1.0f};
         float terrainDetailScale_{1.0f};
         Uploader upload_;
@@ -202,9 +229,9 @@ namespace york::engine {
         std::unordered_map<const TerrainInstance *, TerrainGpu> terrainGpu_;
         std::map<std::string, TreeModelEntry, std::less<>> treeModels_;
         std::unordered_map<const GrassInstance *, GrassState> grassState_;
-        // Per GrassKind: the mesh, and for flowers the head mesh.
+        // Per GrassKind mesh.
         std::array<std::optional<render::MeshId>, kGrassKinds> grassMeshes_;
-        std::optional<render::MeshId> flowerHeads_;
+
         // Fewer, wider blades: near tiles past kGrassMidDistance, and every
         // grass shadow.
         std::optional<render::MeshId> grassMid_;

@@ -18,7 +18,7 @@ namespace york::ui {
         Part, MeshPart, Folder, Model, Group, Anchor, Align,
         Play, Run, Pause, Stop,
         Panel, Grid, Wireframe, Reset, Build,
-        File, Script, Image, Light, Camera, Attachment, Constraint, World, Service,
+        File, Script, Image, Light, Camera, Attachment, Constraint, World, Service, Droplet,
         Plus, Close, Search, Import,
         Info, Warning, Error, Breakpoint, StepOver, StepInto, StepOut, Continue,
     };

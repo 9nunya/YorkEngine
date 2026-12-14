@@ -1,6 +1,7 @@
 #ifndef YORK_BODIES_HXX
 #define YORK_BODIES_HXX
 
+#include <cstddef>
 #include <cstdint>
 #include <variant>
 #include <vector>
@@ -101,6 +102,20 @@ namespace york::engine::physics {
         bool continuousCollision{false};
     };
 
+    struct RigidBody;
+
+    // Where static friction took hold of a surface: the same spot in each
+    // body's space, for up to four spots of one collider pair.
+    struct Grip {
+        const RigidBody *other{};
+        std::size_t collider{};
+        std::size_t otherCollider{};
+        glm::vec3 local[4]{};
+        glm::vec3 otherLocal[4]{};
+        unsigned count{};
+        unsigned idle{};
+    };
+
     struct RigidBody {
         BodyMode mode{BodyMode::Static};
         PFrame worldPose{};
@@ -121,6 +136,8 @@ namespace york::engine::physics {
         // Solver scratch: this body's position in the solver's body list for
         // the current fixed tick, so island building needs no hash lookups.
         std::uint32_t solverIndex{0};
+        // Held static friction, kept across substeps and ticks.
+        std::vector<Grip> grips{};
     };
 
     // Throws std::invalid_argument for invalid or degenerate geometry and settings.

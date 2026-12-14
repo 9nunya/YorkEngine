@@ -1,0 +1,248 @@
+#version 450
+
+// Surface layer, on re-centring (fluid/surface_layer.hxx): every cell of the
+// old placement (push constants) scattered into a zeroed copy laid out for
+// the new one (Params), so no liquid is lost. Every square is aligned to the
+// coarsest cell, so an old cell is wholly inside or outside each new square:
+//   same level      copied (its bed and footprint too)
+//   a coarser one   its liquid and residue added to the coarser cell, and
+//                   where they lay marked in its footprint
+//                   (surface/detail.glsl)
+//   a finer one     shared over the finer cells it covers by its footprint:
+//                   the liquid and residue go back where they were (a pool
+//                   folded away when the camera left comes back with its
+//                   own outline, not the coarse cells' squares)
+//   none            dropped (counted as lost)
+// A cell that was merged or split asks for its bed again (from the old
+// liquid surface; with nothing found it lies there). A cell's uncollected
+// spill goes back into its liquid. The kernel only adds into the copy, so
+// the many cells that land in one need no order.
+layout(local_size_x = 256) in;
+
+#include "surface/common.glsl"
+
+layout(std430, set = 0, binding = 0) readonly buffer Cells { uvec4 cells[]; };
+layout(std430, set = 0, binding = 1) readonly buffer Spill { uint spill[]; };
+layout(std430, set = 0, binding = 2) buffer Scratch { uvec4 scratch[]; };
+layout(std430, set = 0, binding = 3) readonly buffer Params {
+    Header h;
+    SurfaceMaterial materials[16];
+    GroundShape ground[];
+} P;
+layout(std430, set = 0, binding = 4) buffer Report { uint report[]; };
+
+// The old placement: each level's world x, z of cell (0, 0)'s corner.
+layout(push_constant) uniform Push {
+    vec4 origin[3];
+} old;
+
+#include "surface/helpers.glsl"
+#include "surface/wide.glsl"
+#include "surface/detail.glsl"
+
+// Bit `bit` of the footprint (0 liquid, 1 residue) of new cell `index`.
+void mark(uint index, uint which, uint bit) {
+    uint at = detailBase(index) + which * 2u + (bit >> 7);
+    uint word = (bit >> 5) & 3u;
+    uint value = 1u << (bit & 31u);
+    if (word == 0u)
+        atomicOr(scratch[at].x, value);
+    else if (word == 1u)
+        atomicOr(scratch[at].y, value);
+    else if (word == 2u)
+        atomicOr(scratch[at].z, value);
+    else
+        atomicOr(scratch[at].w, value);
+}
+
+// An old coarse cell's footprint (0 liquid, 1 residue); every sub-cell when
+// it holds some and none is marked.
+void oldMask(uint index, uint which, bool holds, out uint mask[8]) {
+    uint base = detailBase(index) + which * 2u;
+    uvec4 a = cells[base], b = cells[base + 1u];
+    mask = uint[8](a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w);
+    if (holds && maskPop(mask) == 0u)
+        for (uint w = 0u; w < kMaskWords; ++w)
+            mask[w] = 0xFFFFFFFFu;
+}
+
+// The old cell's sub-cell under world point `xz` (the old placement).
+uint oldBit(uint level, vec2 corner, vec2 xz) {
+    uint r = subPerSide(level);
+    ivec2 s = clamp(ivec2(floor((xz - corner) * P.h.levels[level].place.w * float(r))), ivec2(0), ivec2(int(r) - 1));
+    return uint(s.y) * r + uint(s.x);
+}
+
+// floor(amount * seen / total) without overflow (seen <= total <= 256).
+uint part(uint amount, uint seen, uint total) {
+    return (amount / total) * seen + ((amount % total) * seen) / total;
+}
+
+// How many of the old footprint's sub-cells lie in the finer square
+// [lo, lo + span) (world x, z): their share of what the old cell held.
+uint shareIn(uint level, vec2 corner, uint mask[8], vec2 lo, float span) {
+    uint r = subPerSide(level);
+    float sub = P.h.levels[level].place.z / float(r);
+    if (span < sub * 0.999)
+        return maskHas(mask, oldBit(level, corner, lo + 0.5 * span)) ? 1u : 0u;
+    ivec2 a = ivec2(round((lo - corner) / sub));
+    int q = int(round(span / sub));
+    uint n = 0u;
+    for (int y = 0; y < q; ++y)
+        for (int x = 0; x < q; ++x) {
+            ivec2 s = a + ivec2(x, y);
+            if (all(greaterThanEqual(s, ivec2(0))) && all(lessThan(s, ivec2(int(r)))))
+                n += maskHas(mask, uint(s.y) * r + uint(s.x)) ? 1u : 0u;
+        }
+    return n;
+}
+
+void add(uint index, uint units, uint residue, uint keep, float ref) {
+    if (units > 0u)
+        atomicAdd(scratch[index].x, units);
+    if (residue > 0u)
+        atomicAdd(scratch[index].z, residue);
+    atomicOr(scratch[index].w, keep | kNeeded | kDeposited);
+    atomicMax(scratch[index].y, orderedBits(ref));
+}
+
+void main() {
+    uint index = gl_GlobalInvocationID.x;
+    if (index >= P.h.counts.x)
+        return;
+    uvec4 cell = cells[index];
+    uint level = levelOf(index);
+    ivec2 c = cellOf(level, index);
+    float size = P.h.levels[level].place.z;
+    vec2 origin = old.origin[level].xy;
+    if (level > 0u) {
+        // The old finer square, in this level's cells.
+        float fine = P.h.levels[level - 1u].place.z;
+        ivec2 lo = ivec2(round((old.origin[level - 1u].xy - origin) / size));
+        ivec2 hi = lo + ivec2(round(float(P.h.levels[level - 1u].dims.x) * fine / size));
+        if (all(greaterThanEqual(c, lo)) && all(lessThan(c, hi)))
+            return;
+    }
+    uint units = cell.x + (spill[index] & kSpillUnits);
+    uint residue = cell.z;
+    bool known = (cell.w & kValid) != 0u;
+    if (units == 0u && residue == 0u && !known)
+        return;
+    vec2 corner = origin + vec2(c) * size;
+    vec2 centre = corner + 0.5 * size;
+    uint target;
+    ivec2 t;
+    if (!ownerOf(centre, target, t)) {
+        addWide(kLostLo, units);
+        return;
+    }
+    uint keep = cell.w & ((kMaterialMask << 4) | kMaterialMask | (0xFFu << 16));
+    if (units == 0u)
+        keep &= ~kMaterialMask;
+    float bed = uintBitsToFloat(cell.y);
+    float surface = known && (cell.w & kHole) == 0u ? bed + depthOf(cell.x, level) : orderedFloat(cell.y) - kProbe;
+    if (target == level) {
+        uint to = indexOf(target, t);
+        scratch[to].y = cell.y;
+        if (units > 0u)
+            atomicAdd(scratch[to].x, units);
+        if (residue > 0u)
+            atomicAdd(scratch[to].z, residue);
+        atomicOr(scratch[to].w, cell.w & ~kFlowing);
+        if (level > 0u)
+            for (uint k = 0u; k < 4u; ++k) {
+                uvec4 d = cells[detailBase(index) + k];
+                uint at = detailBase(to) + k;
+                atomicOr(scratch[at].x, d.x);
+                atomicOr(scratch[at].y, d.y);
+                atomicOr(scratch[at].z, d.z);
+                atomicOr(scratch[at].w, d.w);
+            }
+        return;
+    }
+    if (units == 0u && residue == 0u)
+        return;
+    uint liquid[8], dried[8];
+    if (level > 0u) {
+        oldMask(index, 0u, units > 0u, liquid);
+        oldMask(index, 1u, residue > 0u, dried);
+    } else {
+        liquid = uint[8](units > 0u ? 1u : 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u);
+        dried = uint[8](residue > 0u ? 1u : 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u);
+    }
+    if (target > level) {
+        uint to = indexOf(target, t);
+        add(to, units, residue, keep, surface + kProbe);
+        // Its footprint, sub-cell by sub-cell, into the coarser cell's.
+        uint r = level > 0u ? subPerSide(level) : 1u;
+        float sub = size / float(r);
+        for (uint b = 0u; b < r * r; ++b) {
+            bool wet = maskHas(liquid, b), dry = maskHas(dried, b);
+            if (!wet && !dry)
+                continue;
+            vec2 at = corner + (vec2(float(b % r), float(b / r)) + 0.5) * sub;
+            uint bit = subBit(target, t, at);
+            if (wet)
+                mark(to, 0u, bit);
+            if (dry)
+                mark(to, 1u, bit);
+        }
+        return;
+    }
+    // Finer: the r x r cells it covers, each taking the share of the old
+    // footprint over it (in whole units: the remainder to the first ones
+    // holding some), and its part of the footprint when it is coarse too.
+    float fineSize = P.h.levels[target].place.z;
+    uint r = uint(round(size / fineSize));
+    ivec2 first = cellAt(target, corner + 0.5 * fineSize);
+    uint n = r * r;
+    uint wetTotal = 0u, dryTotal = 0u;
+    for (uint k = 0u; k < n; ++k) {
+        vec2 lo = corner + vec2(float(k % r), float(k / r)) * fineSize;
+        wetTotal += shareIn(level, corner, liquid, lo, fineSize);
+        dryTotal += shareIn(level, corner, dried, lo, fineSize);
+    }
+    uint wetLeft = units, dryLeft = residue;
+    uint wetSeen = 0u, drySeen = 0u;
+    for (uint k = 0u; k < n; ++k) {
+        ivec2 at = first + ivec2(int(k % r), int(k / r));
+        vec2 lo = corner + vec2(float(k % r), float(k / r)) * fineSize;
+        uint wetShare = shareIn(level, corner, liquid, lo, fineSize);
+        uint dryShare = shareIn(level, corner, dried, lo, fineSize);
+        // Cumulative rounding: the shares sum to exactly what the old cell held.
+        uint wetUnits = 0u, dryUnits = 0u;
+        if (wetTotal > 0u && wetShare > 0u) {
+            wetSeen += wetShare;
+            uint upto = part(units, wetSeen, wetTotal);
+            wetUnits = upto - (units - wetLeft);
+            wetLeft -= wetUnits;
+        }
+        if (dryTotal > 0u && dryShare > 0u) {
+            drySeen += dryShare;
+            uint upto = part(residue, drySeen, dryTotal);
+            dryUnits = upto - (residue - dryLeft);
+            dryLeft -= dryUnits;
+        }
+        uint childKeep = keep;
+        if (wetUnits == 0u)
+            childKeep &= ~kMaterialMask;
+        if (dryUnits == 0u)
+            childKeep &= ~(kMaterialMask << 4);
+        if (wetShare == 0u && dryShare == 0u)
+            childKeep &= ~(0xFFu << 16);
+        uint child = indexOf(target, at);
+        add(child, wetUnits, dryUnits, childKeep, surface + kProbe);
+        if (target > 0u) {
+            uint cr = subPerSide(target);
+            float cs = fineSize / float(cr);
+            for (uint b = 0u; b < cr * cr; ++b) {
+                vec2 p = lo + (vec2(float(b % cr), float(b / cr)) + 0.5) * cs;
+                uint ob = oldBit(level, corner, p);
+                if (wetUnits > 0u && maskHas(liquid, ob))
+                    mark(child, 0u, b);
+                if (dryUnits > 0u && maskHas(dried, ob))
+                    mark(child, 1u, b);
+            }
+        }
+    }
+}

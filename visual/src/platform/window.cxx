@@ -4,6 +4,8 @@
 
 #include "render/vulkan_loader.hxx"
 
+#include <exception>
+#include <future>
 #include <stdexcept>
 #include <utility>
 
@@ -81,11 +83,47 @@ namespace york::platform {
     }
 
     std::pair<int, int> Window::framebufferSize() const {
+        if (!onOwnerThread())
+            return {framebufferWidth_.load(), framebufferHeight_.load()};
         int width = 0;
         int height = 0;
         if (window_ != nullptr)
             glfwGetFramebufferSize(window_, &width, &height);
         return {width, height};
+    }
+
+    void Window::runOnMainThread(std::function<void()> task) const {
+        if (onOwnerThread()) {
+            task();
+            return;
+        }
+        std::promise<void> finished;
+        auto result = finished.get_future();
+        {
+            const std::scoped_lock lock{taskMutex_};
+            tasks_.push_back([&task, &finished] {
+                try {
+                    task();
+                    finished.set_value();
+                } catch (...) {
+                    finished.set_exception(std::current_exception());
+                }
+            });
+        }
+        // Wakes a loop parked in glfwWaitEvents; harmless otherwise.
+        glfwPostEmptyEvent();
+        result.get();
+    }
+
+    std::size_t Window::runMainThreadTasks() {
+        std::vector<std::function<void()>> pending;
+        {
+            const std::scoped_lock lock{taskMutex_};
+            pending.swap(tasks_);
+        }
+        for (const auto &task : pending)
+            task();
+        return pending.size();
     }
 
     void Window::framebufferResizeCallback(GLFWwindow *window,

@@ -95,7 +95,11 @@ target_compile_definitions(YorkEditorCore PRIVATE YORK_DEV_SHADER_DIR="${YORK_SH
 # prefers over the source tree) would keep stale shaders. The build-time
 # glob also makes adding a shader relink the editor.
 file(GLOB YORK_SHADER_FILES CONFIGURE_DEPENDS
-  "${YORK_SHADER_DIR}/*.vert" "${YORK_SHADER_DIR}/*.frag" "${YORK_SHADER_DIR}/*.glsl")
+  "${YORK_SHADER_DIR}/*.vert" "${YORK_SHADER_DIR}/*.frag" "${YORK_SHADER_DIR}/*.glsl"
+  "${YORK_SHADER_DIR}/compute/*.comp" "${YORK_SHADER_DIR}/compute/*.glsl"
+  "${YORK_SHADER_DIR}/stain/*.vert" "${YORK_SHADER_DIR}/stain/*.frag" "${YORK_SHADER_DIR}/stain/*.comp"
+  "${YORK_SHADER_DIR}/stain/*.glsl"
+  "${YORK_SHADER_DIR}/mpm/*.comp" "${YORK_SHADER_DIR}/mpm/*.glsl")
 
 # ---- Embedded runtime ------------------------------------------------------
 # york and york-editor carry the Release player, the engine shaders, the

@@ -1,0 +1,29 @@
+#version 450
+
+// LSD radix sort, per 8-bit digit (compute/radix_sort.hxx): how many keys of
+// each digit value every block of 256 keys holds. Stored digit-major,
+// counts[digit * blocks + block], so one exclusive scan over all of it gives
+// each block's first output slot for each digit.
+layout(local_size_x = 256) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer Keys { uint keys[]; };
+layout(std430, set = 0, binding = 1) writeonly buffer Counts { uint counts[]; };
+
+layout(push_constant) uniform Push {
+    uint count;
+    uint shift;
+    uint blocks;
+} p;
+
+shared uint histogram[256];
+
+void main() {
+    uint id = gl_LocalInvocationID.x;
+    histogram[id] = 0u;
+    barrier();
+    uint i = gl_WorkGroupID.x * 256u + id;
+    if (i < p.count)
+        atomicAdd(histogram[(keys[i] >> p.shift) & 255u], 1u);
+    barrier();
+    counts[id * p.blocks + gl_WorkGroupID.x] = histogram[id];
+}

@@ -2,6 +2,8 @@
 #include "engine/net/crypto.hxx"
 
 #include <algorithm>
+#include <array>
+#include <cstdio>
 #include <chrono>
 #include <cctype>
 #include <cstdint>
@@ -10,11 +12,14 @@
 #include <fstream>
 #include <iostream>
 #include <iterator>
+#include <set>
 #include <stdexcept>
 #include <thread>
 #include <utility>
+#include <vector>
 
 #if defined(__APPLE__)
+#include <pthread/qos.h>
 #include <sys/sysctl.h>
 #endif
 
@@ -22,7 +27,9 @@
 
 #include "assets/gltf_importer.hxx"
 #include "assets/obj_importer.hxx"
+#include "types/mesh_lod.hxx"
 #include "engine/animation/animation_document.hxx"
+#include "engine/assets/process_memory.hxx"
 #include "engine/audio/audio_assets.hxx"
 #include "engine/project/asset_database.hxx"
 #include "engine/render/mesh_part_instance.hxx"
@@ -31,10 +38,88 @@
 #include "engine/ui/gui_object.hxx"
 #include "engine/ui/shell_service.hxx"
 #include "engine/render/primitive_meshes.hxx"
+#include "engine/render/vegetation_assets.hxx"
 #include "engine/scene/scene_document.hxx"
 
 namespace york::engine {
     namespace {
+        // Opt-in CPU frame breakdown (YORK_FRAME_TIMING=1) for the overlapped
+        // loop. The simulation sections are written by the sim worker between
+        // launchSimJob and joinSimJob; the main thread only reads them after
+        // the join, so no section is touched by two threads at once. Prints
+        // averages and frame-time percentiles to stderr once a second.
+        class CpuFrameProfiler {
+        public:
+            enum Section : int {
+                Poll, Submit, Assets, JoinWait, Gather, SimJob,
+                Physics, Fluids, Heartbeat, Animation, PreRender, Audio, Ui, Prepare, kSections
+            };
+
+            static CpuFrameProfiler &instance() {
+                static CpuFrameProfiler profiler;
+                return profiler;
+            }
+
+            [[nodiscard]] bool enabled() const { return enabled_; }
+
+            void add(const Section section, const double ms) { sections_[section] += ms; }
+
+            void endFrame(const double frameMs) {
+                frameMs_.push_back(frameMs);
+                const auto now = std::chrono::steady_clock::now();
+                if (now - lastReport_ < std::chrono::seconds{1})
+                    return;
+                static constexpr const char *kNames[kSections] = {
+                    "poll", "submit", "assets", "joinWait", "gather", "simJob",
+                    "physics", "fluids", "heartbeat", "animation", "preRender", "audio", "ui", "prepareRender"};
+                const double n = static_cast<double>(frameMs_.size());
+                std::vector<double> sorted = frameMs_;
+                std::sort(sorted.begin(), sorted.end());
+                const auto pct = [&](const double p) {
+                    return sorted[std::min(sorted.size() - 1, static_cast<std::size_t>(p * sorted.size()))];
+                };
+                std::fprintf(stderr, "[cpu] %.1f fps frame p50 %.2f p95 %.2f p99 %.2f max %.2f ms |",
+                             n / std::chrono::duration<double>(now - lastReport_).count(), pct(0.5), pct(0.95),
+                             pct(0.99), sorted.back());
+                for (int i = 0; i < kSections; ++i)
+                    std::fprintf(stderr, " %s %.2f", kNames[i], sections_[i] / n);
+                std::fprintf(stderr, "\n");
+                sections_.fill(0.0);
+                frameMs_.clear();
+                lastReport_ = now;
+            }
+
+        private:
+            CpuFrameProfiler() : enabled_{std::getenv("YORK_FRAME_TIMING") != nullptr} {}
+
+            bool enabled_;
+            std::array<double, kSections> sections_{};
+            std::vector<double> frameMs_;
+            std::chrono::steady_clock::time_point lastReport_{std::chrono::steady_clock::now()};
+        };
+
+        // Charges the enclosing scope to one CpuFrameProfiler section.
+        class CpuSection {
+        public:
+            explicit CpuSection(const CpuFrameProfiler::Section section)
+                : section_{section}, on_{CpuFrameProfiler::instance().enabled()} {
+                if (on_)
+                    start_ = std::chrono::steady_clock::now();
+            }
+            ~CpuSection() {
+                if (on_)
+                    CpuFrameProfiler::instance().add(
+                        section_, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start_).count());
+            }
+            CpuSection(const CpuSection &) = delete;
+            CpuSection &operator=(const CpuSection &) = delete;
+
+        private:
+            CpuFrameProfiler::Section section_;
+            bool on_;
+            std::chrono::steady_clock::time_point start_{};
+        };
+
         // Physical performance cores, so the physics workers never land on the
         // efficiency cores that spike the per-tick time. sysctl gives the exact
         // P-core count on Apple silicon; elsewhere the logical count is the best
@@ -63,6 +148,92 @@ namespace york::engine {
         return std::clamp(performanceCoreCount(), 1u, 4u);
     }
 
+    unsigned defaultAssetThreads() {
+        if (const char *sync = std::getenv("YORK_SYNC_ASSETS"); sync != nullptr && sync[0] == '1')
+            return 0;
+        return std::clamp(std::thread::hardware_concurrency(), 2u, 7u) - 1u;
+    }
+
+    namespace {
+        // "<asset id>" or "<asset id>#<n>" -> the file's ID and mesh index. False for a bad suffix.
+        bool splitAssetKey(const std::string_view key, std::string_view &assetId, std::size_t &index) {
+            assetId = key;
+            index = 0;
+            const auto hash = key.find('#');
+            if (hash == std::string_view::npos)
+                return true;
+            assetId = key.substr(0, hash);
+            for (const char digit : key.substr(hash + 1)) {
+                if (digit < '0' || digit > '9')
+                    return false;
+                index = index * 10 + static_cast<std::size_t>(digit - '0');
+            }
+            return true;
+        }
+
+        // Reads and decodes a model file on any thread: CPU only.
+        std::optional<types::VisualAssetBundle> decodeBundleFile(const std::filesystem::path &source) {
+            const std::string extension = source.extension().string();
+            if (extension == ".gltf" || extension == ".glb")
+                return assets::GltfImporter{}.load(source);
+            if (extension == ".obj")
+                return assets::ObjImporter{}.load(source);
+            if (isAnimationDocumentPath(source.string())) {
+                std::ifstream file{source, std::ios::binary};
+                if (!file)
+                    throw std::runtime_error("cannot read animation: " + source.generic_string());
+                const std::string text{std::istreambuf_iterator<char>{file}, {}};
+                types::VisualAssetBundle bundle;
+                bundle.name = source.stem().string();
+                bundle.animations.push_back(parseAnimationDocument(text));
+                return bundle;
+            }
+            return std::nullopt;
+        }
+
+        bool isModelExtension(const std::string &extension) {
+            return extension == ".gltf" || extension == ".glb" || extension == ".obj" || extension == ".yorkanim";
+        }
+
+        // Every 8-4-4-4-12 hexadecimal ID in `text` (what an asset ID looks like in a scene or script).
+        void collectAssetIds(const std::string_view text, std::set<std::string, std::less<>> &out) {
+            constexpr std::size_t length = 36;
+            const auto hex = [](const char c) { return std::isxdigit(static_cast<unsigned char>(c)) != 0; };
+            for (std::size_t i = 0; i + length <= text.size(); ++i) {
+                if (text[i + 8] != '-')
+                    continue;
+                bool match = true;
+                for (std::size_t k = 0; k < length && match; ++k) {
+                    if (k == 8 || k == 13 || k == 18 || k == 23) match = text[i + k] == '-';
+                    else match = hex(text[i + k]);
+                }
+                if (match) {
+                    out.emplace(text.substr(i, length));
+                    i += length - 1;
+                }
+            }
+        }
+
+        std::uint64_t bundleGpuBytes(const types::VisualAssetBundle &bundle) {
+            std::uint64_t bytes = 0;
+            for (const types::MeshData &mesh : bundle.meshes)
+                bytes += mesh.vertices.size() * sizeof(types::Vertex) + mesh.indices.size() * sizeof(std::uint32_t);
+            for (const types::ImageData &image : bundle.images)
+                bytes += image.rgbaPixels.size() + image.rgbaPixels.size() / 3;   // with its mip chain
+            return bytes;
+        }
+    }
+
+    void configurePlayerPhysics(physics::Simulation &simulation) {
+        auto settings = simulation.settings();
+        settings.workerCount = defaultPhysicsWorkerCount();
+        settings.frameBudgetSeconds = 1.0f / 40.0f;
+        // Four substeps per 300 Hz tick. Simulation::setSettings still
+        // honours YORK_PHYSICS_SUBSTEPS for higher-precision runs.
+        settings.substeps = 4;
+        simulation.setSettings(settings);
+    }
+
     Engine::Engine(EngineConfig config)
         : window_{config.headless ? nullptr
                       : std::make_unique<platform::Window>(config.windowWidth, config.windowHeight,
@@ -71,8 +242,8 @@ namespace york::engine {
           visualScene_{world_},
           animation_{world_},
           environment_{world_},
-          landscape_{world_},
           simulation_{world_},
+          landscape_{world_, &simulation_},
           fluids_{world_, simulation_},
           inputDevice_{config.headless ? nullptr
                            : std::make_unique<input::WindowInputDevice>(window_->input(), window_->gamepad())},
@@ -80,6 +251,15 @@ namespace york::engine {
           headless_{config.headless},
           moduleRoot_{config.moduleRoot},
           ambientColor_{config.ambientColor} {
+        platform::boot::mark("engine: window + objects constructed");
+        loading_ = &addService<LoadingService>();
+        loading_->enter(LoadingService::Phase::Starting, "Starting the engine");
+        assetService_ = &addService<AssetService>(assetManager_, AssetService::Hooks{
+            .request = [this](std::string_view id) { return requestAsset(id); },
+            .unload = [this](std::string_view id) { return unloadAsset(id); },
+            .residentBytes = [] { return processResidentBytes(); },
+        });
+        assetService_->Warning.connect([this](const std::string &message) { reportDiagnostic(message, LogLevel::Warning); });
         auto camera = std::make_unique<CameraInstance>();
         camera->setLocalPFrame({
             .position = {0.0f, 3.2f, 8.0f},
@@ -97,6 +277,21 @@ namespace york::engine {
         observer_ = observer.get();
         observer_->setCurrentCamera(defaultCamera_);
         world_.addChild(std::move(observer));
+
+        // With a renderer the liquid is stepped and drawn by it; when no
+        // frame is drawn (a host stepping without drawing), stepped here.
+        if (visualEngine_)
+            fluids_.setRenderer([this](const ::york::fluid::LiquidFrame &frame) {
+                std::scoped_lock lock(gpuMutex_);
+                visualEngine_->stepLiquid(frame);
+                return visualEngine_->takeLiquidResults();
+            });
+        // The surface layer's pools are finest round the camera.
+        fluids_.setFocus([this]() -> std::optional<glm::vec3> {
+            const CameraInstance *camera = observer_ != nullptr ? observer_->currentCamera() : nullptr;
+            if (camera == nullptr || camera->isDestroyed()) return std::nullopt;
+            return camera->worldPosition();
+        });
 
         // A headless Engine (dedicated server) has no input, window or UI:
         // those globals are simply absent from Luau.
@@ -209,7 +404,7 @@ namespace york::engine {
             seed.terrainDetail = config.terrainDetailScale;
             const bool lightPost = config.lightPostEffects && std::getenv("YORK_FULL_POST") == nullptr;
             seed.motionBlur = !lightPost;
-            seed.depthOfField = !lightPost;
+            seed.depthOfField = true;
             seed.bloom = seed.ambientOcclusion = seed.reflections = seed.sunRays = true;
             graphics_->setSettings(seed);
         }
@@ -226,6 +421,7 @@ namespace york::engine {
         physics::SimulationSettings simulationSettings = simulation_.settings();
         simulationSettings.workerCount = defaultPhysicsWorkerCount();
         simulation_.setSettings(simulationSettings);
+        platform::boot::mark("engine: services + scripting bound");
     }
 
     void Engine::applyGraphicsChanges() {
@@ -247,11 +443,11 @@ namespace york::engine {
             renderScale = pixelsWidth > 0 && pointsWidth > 0
                 ? 0.9f * static_cast<float>(pointsWidth) / static_cast<float>(pixelsWidth) : 1.0f;
         }
-        if (std::getenv("YORK_FRAME_TIMING"))
-            std::cerr << "[frame] graphics preset " << settings.preset << " render scale " << renderScale << '\n';
         // YORK_RENDER_SCALE, YORK_SHADOW_SIZE, YORK_FOLIAGE_SCALE and
         // YORK_TERRAIN_DETAIL still override these inside the renderer.
         visualEngine_->setRenderScale(renderScale);
+        if (std::getenv("YORK_FRAME_TIMING"))
+            std::cerr << "[frame] graphics preset " << settings.preset << " render scale " << visualEngine_->renderScale() << '\n';
         visualEngine_->setShadowMapSize(settings.shadowResolution);
         landscape_.setFoliageLodScale(settings.foliageDetail);
         landscape_.setTerrainDetailScale(settings.terrainDetail);
@@ -268,6 +464,8 @@ namespace york::engine {
         if (auto *audio = getService<AudioService>()) scripting_->setAudio(*audio);
         if (auto *ui = getService<UiService>()) scripting_->setUi(*ui);
         if (graphics_ != nullptr) scripting_->setGraphics(*graphics_);
+        if (loading_ != nullptr) scripting_->setLoading(*loading_);
+        if (assetService_ != nullptr) scripting_->setAssets(*assetService_);
         if (auto *shell = getService<ShellService>()) scripting_->setShell(*shell);
         if (network_ != nullptr) {
             scripting_->setNetwork(*network_);
@@ -291,6 +489,7 @@ namespace york::engine {
 
     void Engine::resetScripting() {
         pendingScene_.reset();
+        if (loading_) loading_->endScene(false);
         // The old VM disconnects its callbacks while the World still exists.
         scripting_.reset();
         // Sound the script left running ends with it; assets are read afresh.
@@ -304,6 +503,7 @@ namespace york::engine {
 
     void Engine::configureProject(std::filesystem::path moduleRoot, std::filesystem::path fileSystemRoot) {
         pendingScene_.reset();
+        if (loading_) loading_->endScene(false);
         sceneProject_.reset();
         // The VM holds pointers to the FileSystem service; drop it first.
         scripting_.reset();
@@ -345,6 +545,7 @@ namespace york::engine {
 
     void Engine::setSceneProject(Project project) {
         pendingScene_.reset();
+        if (loading_) loading_->endScene(false);
         sceneProject_ = std::move(project);
     }
 
@@ -368,11 +569,31 @@ namespace york::engine {
         } else {
             throw std::runtime_error("no project scenes are available");
         }
+        // Start the scene's assets now and swap once they are in, so parsing finds them cached
+        // and the old scene (or the game's loading screen) keeps running meanwhile.
+        pendingSceneAssets_.clear();
+        if (asyncAssets()) {
+            std::set<std::string, std::less<>> ids;
+            collectAssetIds(bytes, ids);
+            for (const std::string &id : ids)
+                if (requestAsset(id))
+                    pendingSceneAssets_.push_back(id);
+        }
+        loading_->beginScene(std::string{name});
         pendingScene_ = std::make_pair(std::string{name}, std::move(bytes));
     }
 
     void Engine::applyRequestedScene() {
         if (!pendingScene_) return;
+        std::size_t arrived = 0;
+        for (const std::string &id : pendingSceneAssets_)
+            if (const AssetState state = assetManager_.state(id);
+                state != AssetState::Queued && state != AssetState::Decoding && state != AssetState::Decoded)
+                ++arrived;
+        loading_->sceneAssets(arrived, pendingSceneAssets_.size());
+        if (arrived < pendingSceneAssets_.size())
+            return;   // still arriving; the swap waits
+        pendingSceneAssets_.clear();
         auto request = std::move(*pendingScene_);
         pendingScene_.reset();
         try {
@@ -387,7 +608,9 @@ namespace york::engine {
             ++sceneRevision_;
             scene::replaceWorldContent(world_, std::move(parsed), context,
                                        [this](const Instance &instance) { return isEngineOwned(instance); });
+            loading_->endScene(true);
         } catch (const std::exception &error) {
+            loading_->endScene(false);
             const std::string message = "cannot load scene " + request.first + ": " + error.what();
             reportDiagnostic(message);
         }
@@ -396,16 +619,12 @@ namespace york::engine {
     std::string Engine::startProject(const Project &project, const StartOptions options) {
         initialize();
         setSceneProject(project);
-        auto database = std::make_shared<AssetDatabase>(project);
-        setAssetLocator([database, project](std::string_view assetId) -> std::optional<std::filesystem::path> {
-            const auto source = database->locate(assetId);
-            if (!source)
-                return std::nullopt;
-            return project.resolve(*source);
-        });
+        ensureProjectAssets(project);
+        platform::boot::mark("project: begin startup scene");
         if (project.startupScene && options.loadScene)
             for (const std::string &warning : loadScene(project.resolve(*project.startupScene)))
                 std::cerr << "scene: " << warning << '\n';
+        platform::boot::mark("project: startup scene loaded");
         scripting_->setStrictNet(project.strictNet);
         if (!options.runEntryScript)
             return beginNetwork();
@@ -415,6 +634,9 @@ namespace york::engine {
         const std::string name = entry.lexically_relative(sourceRoot).generic_string();
         std::string failure = scripting_->execute(source, name.empty() || name.starts_with("..")
                                                               ? project.entryScript.generic_string() : name);
+        platform::boot::mark("project: entry script ran");
+        if (failure.empty())
+            loading_->enter(LoadingService::Phase::Ready, "Ready");
         return failure.empty() ? beginNetwork() : failure;
     }
 
@@ -484,7 +706,9 @@ namespace york::engine {
     }
 
     bool Engine::isEngineOwned(const Instance &instance) const noexcept {
-        return &instance == observer_ || &instance == defaultCamera_;
+        if (const auto *screen = dynamic_cast<const ScreenGui *>(&instance); screen != nullptr && !screen->resetOnLoad())
+            return true;   // a game's loading screen outlives the scene change it covers
+        return &instance == observer_ || &instance == defaultCamera_ || landscape_.owns(instance);
     }
 
     reflection::PropertyContext Engine::propertyContext() {
@@ -492,17 +716,36 @@ namespace york::engine {
         // script setting MeshAsset runs on the sim worker in the overlapped
         // loop, so the upload is serialised against renderFrame on the main
         // thread; the lock is uncontended on the main thread.
+        // A loaded asset answers from the cache without the GPU lock. An unloaded one is either
+        // waited for (the default: nothing changes for the editor, tests and servers) or, while
+        // async assets are on, queued and answered "nothing yet" so the script never stalls.
         return {
             .simulation = &simulation_,
-            .resolveMesh = [this](std::string_view assetKey) {
+            .resolveMesh = [this](std::string_view assetKey) -> std::optional<render::MeshId> {
+                if (const CachedLookup hit = lookupCached(assetKey); hit.found)
+                    return hit.mesh;
+                if (asyncAssets()) {
+                    std::string_view id;
+                    std::size_t index = 0;
+                    if (splitAssetKey(assetKey, id, index)) requestAsset(id);
+                    return std::nullopt;
+                }
                 std::scoped_lock lock(gpuMutex_);
                 return meshForAsset(assetKey);
             },
-            .resolveSkin = [this](std::string_view assetKey) {
+            .resolveSkin = [this](std::string_view assetKey) -> std::shared_ptr<const SkinnedMeshSource> {
+                if (const CachedLookup hit = lookupCached(assetKey); hit.found)
+                    return hit.skin;
+                if (asyncAssets())
+                    return nullptr;
                 std::scoped_lock lock(gpuMutex_);
                 return skinForAsset(assetKey);
             },
-            .resolveMeshBounds = [this](std::string_view assetKey) {
+            .resolveMeshBounds = [this](std::string_view assetKey) -> std::optional<LocalBounds> {
+                if (const CachedLookup hit = lookupCached(assetKey); hit.found)
+                    return hit.bounds;
+                if (asyncAssets())
+                    return std::nullopt;
                 std::scoped_lock lock(gpuMutex_);
                 return meshBoundsForAsset(assetKey);
             },
@@ -584,15 +827,21 @@ namespace york::engine {
             scene::replaceWorldContent(world_, std::move(parsed), context,
                                        [this](const Instance &instance) { return isEngineOwned(instance); });
         }
+        platform::boot::mark("pack: startup scene loaded");
         const std::string *entry = pack_->find(std::string{pack::kLuauPrefix} + meta.entryModule);
         if (entry == nullptr)
             return "the entry script is missing from the game data";
         scripting_->setStrictNet(meta.strictNet);
         std::string failure = scripting_->executeBytecode(*entry, meta.entryModule);
+        platform::boot::mark("pack: entry script ran");
+        if (failure.empty())
+            loading_->enter(LoadingService::Phase::Ready, "Ready");
         return failure.empty() ? beginNetwork() : failure;
     }
 
     std::optional<types::VisualAssetBundle> Engine::loadBundle(const std::string_view assetId) {
+        if (assetId == "builtin:birch" || assetId == "builtin:small-tree")
+            return loadBuiltinTree(assetId);
         if (cookedMeshProvider_) {
             const auto cooked = cookedMeshProvider_(assetId);
             if (!cooked)
@@ -604,22 +853,7 @@ namespace york::engine {
         const auto source = assetLocator_(assetId);
         if (!source)
             return std::nullopt;
-        const std::string extension = source->extension().string();
-        if (extension == ".gltf" || extension == ".glb")
-            return assets::GltfImporter{}.load(*source);
-        if (extension == ".obj")
-            return assets::ObjImporter{}.load(*source);
-        if (isAnimationDocumentPath(source->string())) {
-            std::ifstream file{*source, std::ios::binary};
-            if (!file)
-                throw std::runtime_error("cannot read animation: " + source->generic_string());
-            const std::string text{std::istreambuf_iterator<char>{file}, {}};
-            types::VisualAssetBundle bundle;
-            bundle.name = source->stem().string();
-            bundle.animations.push_back(parseAnimationDocument(text));
-            return bundle;
-        }
-        return std::nullopt;
+        return decodeBundleFile(*source);
     }
 
     std::vector<std::shared_ptr<const SkinnedMeshSource>> Engine::skinsOf(const types::VisualAssetBundle &bundle) {
@@ -646,14 +880,22 @@ namespace york::engine {
         return result;
     }
 
-    const Engine::ImportedModel *Engine::importedModel(const std::string_view assetId) {
-        if (const auto found = meshAssets_.find(assetId); found != meshAssets_.end())
-            return &found->second;
+    const Engine::ImportedModel *Engine::importedModel(const std::string_view assetId, const bool instanced) {
+        {
+            const std::scoped_lock cache{assetCacheMutex_};
+            if (const auto found = meshAssets_.find(assetId); found != meshAssets_.end())
+                return &found->second;
+        }
         if (!initialized_)
             return nullptr;
-        auto bundle = loadBundle(assetId);
-        if (!bundle)
-            return nullptr;
+        // Already decoded on the asset threads: only the upload is left.
+        std::shared_ptr<types::VisualAssetBundle> bundle = takePrepared(assetId);
+        if (!bundle) {
+            auto loaded = loadBundle(assetId);
+            if (!loaded)
+                return nullptr;
+            bundle = std::make_shared<types::VisualAssetBundle>(std::move(*loaded));
+        }
         ImportedModel model;
         model.skins = skinsOf(*bundle);
         for (const types::MeshData &mesh : bundle->meshes) {
@@ -667,30 +909,61 @@ namespace york::engine {
             }
             model.bounds.push_back(bounds);
         }
-        model.meshes = uploadVisual(*bundle).meshes;
+        // Forest batches always draw the authored mesh for their band.
+        // Avoid simplifying every variant and every band on the first frame.
+        if (instanced)
+            for (auto &mesh : bundle->meshes) { mesh.generateLods = false; mesh.lodBuild.reset(); }
+        model.instanced = instanced;
+        model.gpu = uploadVisual(*bundle);
+        model.meshes = model.gpu.meshes;
         model.objects = bundle->objects;
         model.skins.resize(model.meshes.size());
+        model.memory.gpuBytes = bundleGpuBytes(*bundle);
+        for (const auto &skin : model.skins)
+            if (skin)
+                model.memory.cpuBytes += skin->vertices.size() * sizeof(types::Vertex) +
+                                         skin->influences.size() * sizeof(types::SkinVertex) +
+                                         skin->indices.size() * sizeof(std::uint32_t);
         // The same import also feeds the clip cache, so a character file is
         // read once for its mesh and its animations.
-        if (!clipAssets_.contains(assetId)) {
-            std::vector<std::shared_ptr<const AnimationClip>> clips;
-            for (types::AnimationClipData &clip : bundle->animations)
-                clips.push_back(std::make_shared<const AnimationClip>(std::move(clip)));
-            clipAssets_.emplace(std::string{assetId}, std::move(clips));
+        std::vector<std::shared_ptr<const AnimationClip>> clips;
+        for (types::AnimationClipData &clip : bundle->animations)
+            clips.push_back(std::make_shared<const AnimationClip>(std::move(clip)));
+        const std::string key{assetId};
+        const ImportedModel *result = nullptr;
+        {
+            const std::scoped_lock cache{assetCacheMutex_};
+            if (!clipAssets_.contains(assetId))
+                clipAssets_.emplace(key, std::move(clips));
+            result = &meshAssets_.emplace(key, std::move(model)).first->second;
         }
-        return &meshAssets_.emplace(std::string{assetId}, std::move(model)).first->second;
+        // A blocking load is listed with the rest (a decode in flight records its own).
+        assetManager_.adopt(key, AssetKind::Model, result->memory);
+        return result;
     }
 
     const std::vector<std::shared_ptr<const AnimationClip>> *Engine::importedClips(const std::string_view assetId) {
-        if (const auto found = clipAssets_.find(assetId); found != clipAssets_.end())
-            return &found->second;
-        auto bundle = loadBundle(assetId);
-        if (!bundle)
-            return nullptr;
+        {
+            const std::scoped_lock cache{assetCacheMutex_};
+            if (const auto found = clipAssets_.find(assetId); found != clipAssets_.end())
+                return &found->second;
+        }
+        // Kept: the model upload that follows a prefetch still needs its bundle.
+        std::shared_ptr<types::VisualAssetBundle> bundle = takePrepared(assetId, true);
+        if (!bundle) {
+            auto loaded = loadBundle(assetId);
+            if (!loaded)
+                return nullptr;
+            bundle = std::make_shared<types::VisualAssetBundle>(std::move(*loaded));
+        }
         std::vector<std::shared_ptr<const AnimationClip>> clips;
         clips.reserve(bundle->animations.size());
+        // Copies when the bundle is still wanted for its meshes; a private one is moved from.
+        const bool shared = bundle.use_count() > 1;
         for (types::AnimationClipData &clip : bundle->animations)
-            clips.push_back(std::make_shared<const AnimationClip>(std::move(clip)));
+            clips.push_back(shared ? std::make_shared<const AnimationClip>(types::AnimationClipData{clip})
+                                   : std::make_shared<const AnimationClip>(std::move(clip)));
+        const std::scoped_lock cache{assetCacheMutex_};
         return &clipAssets_.emplace(std::string{assetId}, std::move(clips)).first->second;
     }
 
@@ -725,8 +998,17 @@ namespace york::engine {
     }
 
     std::shared_ptr<const MotionDatabase> Engine::motionDatabase(const std::string_view assetId) {
-        if (const auto found = motionDatabases_.find(assetId); found != motionDatabases_.end())
-            return found->second;
+        {
+            const std::scoped_lock cache{assetCacheMutex_};
+            if (const auto found = motionDatabases_.find(assetId); found != motionDatabases_.end())
+                return found->second;
+        }
+        if (assetManager_.state(assetId) == AssetState::Queued || assetManager_.state(assetId) == AssetState::Decoding) {
+            assetManager_.waitDecoded(assetId);
+            const std::scoped_lock cache{assetCacheMutex_};
+            if (const auto found = motionDatabases_.find(assetId); found != motionDatabases_.end())
+                return found->second;
+        }
         std::optional<std::string> bytes;
         if (pack_) {
             if (const std::string *data = pack_->find(std::string{pack::kMotionPrefix} + std::string{assetId}))
@@ -742,11 +1024,13 @@ namespace york::engine {
         if (!bytes)
             return nullptr;
         auto database = std::make_shared<const MotionDatabase>(MotionDatabase::parse(*bytes));
+        const std::scoped_lock cache{assetCacheMutex_};
         motionDatabases_.emplace(std::string{assetId}, database);
         return database;
     }
 
     void Engine::forgetMotionDatabase(const std::string_view assetId) {
+        const std::scoped_lock cache{assetCacheMutex_};
         motionDatabases_.erase(std::string{assetId});
     }
 
@@ -829,13 +1113,335 @@ namespace york::engine {
         }
     }
 
-    std::size_t Engine::reloadMeshAsset(const std::string_view assetId) {
-        if (const auto found = meshAssets_.find(assetId); found != meshAssets_.end())
+    Engine::CachedLookup Engine::lookupCached(const std::string_view assetKey) const {
+        std::string_view assetId;
+        std::size_t index = 0;
+        CachedLookup result;
+        if (!splitAssetKey(assetKey, assetId, index))
+            return result;
+        const std::scoped_lock cache{assetCacheMutex_};
+        const auto found = meshAssets_.find(assetId);
+        if (found == meshAssets_.end())
+            return result;
+        result.found = true;
+        const ImportedModel &model = found->second;
+        if (index < model.meshes.size()) result.mesh = model.meshes[index];
+        if (index < model.skins.size()) result.skin = model.skins[index];
+        if (index < model.bounds.size()) result.bounds = model.bounds[index];
+        return result;
+    }
+
+    std::shared_ptr<types::VisualAssetBundle> Engine::takePrepared(const std::string_view assetId, const bool keep) {
+        // A decode already under way is worth waiting for: doing it again here would only be slower.
+        if (const AssetState state = assetManager_.state(assetId);
+            state == AssetState::Queued || state == AssetState::Decoding)
+            assetManager_.waitDecoded(assetId);
+        const std::scoped_lock lock{preparedMutex_};
+        const auto found = prepared_.find(assetId);
+        if (found == prepared_.end())
+            return nullptr;
+        auto bundle = found->second;
+        if (!keep)
+            prepared_.erase(found);
+        return bundle;
+    }
+
+    bool Engine::requestAsset(const std::string_view assetId) {
+        if (assetId.empty() || assetId.starts_with("builtin:"))
+            return false;
+        const std::string id{assetId};
+        switch (assetManager_.state(id)) {
+        case AssetState::Queued: case AssetState::Decoding: case AssetState::Decoded: case AssetState::Ready:
+            return true;
+        case AssetState::Failed:
+            return false;   // reported once; asking again every frame would only repeat it
+        case AssetState::Unloaded:
+            break;
+        }
+        {
+            const std::scoped_lock cache{assetCacheMutex_};
+            if (const auto found = meshAssets_.find(assetId); found != meshAssets_.end()) {
+                assetManager_.adopt(id, AssetKind::Model, found->second.memory);
+                return true;
+            }
+            if (motionDatabases_.contains(assetId))
+                return true;
+        }
+
+        AssetManager::Job job;
+        job.id = id;
+        // Where the bytes come from: the game pack, or a source file the project's database names.
+        std::filesystem::path source;
+        bool packedMotion = false;
+        if (pack_) {
+            if (pack_->find(std::string{pack::kMotionPrefix} + id) != nullptr) {
+                packedMotion = true;
+            } else if (const std::string *cooked = pack_->find(std::string{pack::kMeshPrefix} + id)) {
+                job.sourceBytes = cooked->size();
+            } else {
+                return false;
+            }
+        } else {
+            std::optional<std::filesystem::path> located;
+            {
+                const std::scoped_lock lock{locatorMutex_};
+                if (assetLocator_)
+                    located = assetLocator_(id);
+            }
+            if (!located)
+                return false;
+            source = *located;
+            std::error_code ignored;
+            job.sourceBytes = std::filesystem::file_size(source, ignored);
+        }
+
+        if (packedMotion || (!pack_ && source.extension() == ".yorkmotion")) {
+            job.kind = AssetKind::Motion;
+            if (packedMotion)
+                job.sourceBytes = pack_->find(std::string{pack::kMotionPrefix} + id)->size();
+            job.decode = [this, id, source, packedMotion] {
+                std::string bytes;
+                if (packedMotion) {
+                    bytes = *pack_->find(std::string{pack::kMotionPrefix} + id);
+                } else {
+                    std::ifstream file{source, std::ios::binary};
+                    if (!file)
+                        throw std::runtime_error("cannot read motion database: " + source.generic_string());
+                    bytes.assign(std::istreambuf_iterator<char>{file}, {});
+                }
+                auto database = std::make_shared<const MotionDatabase>(MotionDatabase::parse(bytes));
+                const std::scoped_lock cache{assetCacheMutex_};
+                motionDatabases_.emplace(id, std::move(database));
+            };
+            job.finalize = [this, id]() -> AssetMemory {
+                const std::scoped_lock cache{assetCacheMutex_};
+                const auto found = motionDatabases_.find(id);
+                if (found == motionDatabases_.end())
+                    return {};
+                return {.cpuBytes = found->second->frameCount() * found->second->jointCount() * 16 +
+                                    found->second->frameCount() * found->second->featureCount() * 4};
+            };
+        } else {
+            if (!pack_ && !isModelExtension(source.extension().string()))
+                return false;
+            job.kind = AssetKind::Model;
+            job.decode = [this, id, source, cooked = pack_ != nullptr] {
+                std::optional<types::VisualAssetBundle> bundle;
+                if (cooked) {
+                    if (const auto bytes = cookedMeshProvider_ ? cookedMeshProvider_(id) : std::nullopt)
+                        bundle = pack::readBundle(*bytes);
+                } else {
+                    bundle = decodeBundleFile(source);
+                }
+                if (!bundle)
+                    throw std::runtime_error("cannot load asset " + id);
+                // Simplifying a mesh into its levels of detail is the slow half of an upload and
+                // pure CPU work: do it here, on this thread, not on the one that owns the GPU.
+                for (types::MeshData &mesh : bundle->meshes)
+                    if (mesh.generateLods && mesh.skin.empty() && !mesh.vertices.empty())
+                        mesh.lodBuild = std::make_shared<const types::MeshLodBuild>(types::buildMeshLods(mesh));
+                const std::scoped_lock lock{preparedMutex_};
+                prepared_[id] = std::make_shared<types::VisualAssetBundle>(std::move(*bundle));
+            };
+            job.finalize = [this, id]() -> AssetMemory {
+                std::scoped_lock lock(gpuMutex_);
+                const ImportedModel *model = importedModel(id);
+                if (model == nullptr)
+                    throw std::runtime_error("cannot upload asset " + id);
+                return model->memory;
+            };
+        }
+        const bool queued = assetManager_.request(std::move(job));
+        // No pool (YORK_SYNC_ASSETS): decoded already, so upload now, deterministically.
+        if (queued && defaultAssetThreads() == 0)
+            finalizeAssets(1.0e9);
+        return queued || assetManager_.state(id) != AssetState::Unloaded;
+    }
+
+    void Engine::ensureProjectAssets(const Project &project) {
+        if (projectAssetsFor_ && *projectAssetsFor_ == project.manifest)
+            return;
+        projectAssetsFor_ = project.manifest;
+        auto database = std::make_shared<AssetDatabase>(project);
+        setAssetLocator([database, project](std::string_view assetId) -> std::optional<std::filesystem::path> {
+            const auto source = database->locate(assetId);
+            if (!source)
+                return std::nullopt;
+            return project.resolve(*source);
+        });
+    }
+
+    void Engine::prefetchPack() {
+        if (!pack_)
+            return;
+        if (const char *off = std::getenv("YORK_NO_PREFETCH"); off != nullptr && off[0] == '1')
+            return;
+        std::size_t queued = 0;
+        for (const auto &[name, data] : pack_->entries()) {
+            std::string_view id;
+            if (name.starts_with(pack::kMeshPrefix)) id = std::string_view{name}.substr(pack::kMeshPrefix.size());
+            else if (name.starts_with(pack::kMotionPrefix)) id = std::string_view{name}.substr(pack::kMotionPrefix.size());
+            if (!id.empty() && requestAsset(id))
+                ++queued;
+        }
+        platform::boot::mark("assets: prefetch queued " + std::to_string(queued) + " from the game pack");
+    }
+
+    void Engine::prefetchProject(const Project &project) {
+        if (const char *off = std::getenv("YORK_NO_PREFETCH"); off != nullptr && off[0] == '1')
+            return;
+        platform::boot::mark("assets: prefetch begin");
+        std::set<std::string, std::less<>> ids;
+        const auto scan = [&ids](const std::filesystem::path &file) {
+            std::ifstream in{file, std::ios::binary};
+            if (!in) return;
+            const std::string text{std::istreambuf_iterator<char>{in}, {}};
+            collectAssetIds(text, ids);
+        };
+        if (pack_) {
+            // A built game lists its own assets.
+            for (const auto &[name, data] : pack_->entries()) {
+                if (name.starts_with(pack::kMeshPrefix)) ids.emplace(name.substr(pack::kMeshPrefix.size()));
+                else if (name.starts_with(pack::kMotionPrefix)) ids.emplace(name.substr(pack::kMotionPrefix.size()));
+            }
+        } else {
+            ensureProjectAssets(project);
+            std::error_code ignored;
+            for (const char *folder : {"scenes", "src"}) {
+                const auto directory = project.resolve(folder, false);
+                if (!std::filesystem::is_directory(directory, ignored))
+                    continue;   // a project need not have scenes
+                for (std::filesystem::recursive_directory_iterator it{directory, ignored}, end; it != end; it.increment(ignored)) {
+                    const std::filesystem::path &path = it->path();
+                    if (it->is_regular_file(ignored) && (path.extension() == ".yorkscene" || path.extension() == ".luau" || path.extension() == ".lua"))
+                        scan(path);
+                }
+            }
+        }
+        std::size_t queued = 0;
+        for (const std::string &id : ids)
+            if (requestAsset(id))
+                ++queued;
+        platform::boot::mark("assets: prefetch queued " + std::to_string(queued) + " of " + std::to_string(ids.size()) + " ids");
+    }
+
+    void Engine::drainAssets() {
+        if (!initialized_)
+            return;
+        platform::boot::mark("assets: draining");
+        for (;;) {
+            const AssetManager::Totals totals = assetManager_.totals();
+            if (totals.pending == 0)
+                break;
+            loading_->enter(LoadingService::Phase::Project,
+                            "Loading assets (" + std::to_string(totals.ready) + " of " +
+                                std::to_string(totals.ready + totals.pending) + ")");
+            if (finalizeAssets(250.0) == 0)
+                std::this_thread::sleep_for(std::chrono::milliseconds{2});
+        }
+        platform::boot::mark("assets: all loaded");
+    }
+
+    std::size_t Engine::finalizeAssets(const double budgetMilliseconds) {
+        // Decoded assets wait for the renderer: there is nothing to upload to before initialize().
+        if (!initialized_)
+            return 0;
+        using Clock = std::chrono::steady_clock;
+        const auto started = Clock::now();
+        const std::size_t ran = assetManager_.finalizeSome(budgetMilliseconds);
+        if (ran > 0 && platform::boot::enabled()) {
+            const double took = std::chrono::duration<double, std::milli>(Clock::now() - started).count();
+            std::fprintf(stderr, "[assets] uploaded %zu in %.1f ms (budget %.1f)\n", ran, took, budgetMilliseconds);
+        }
+        return ran;
+    }
+
+    void Engine::repointMeshParts(const std::set<std::string, std::less<>> &assetIds) {
+        if (assetIds.empty())
+            return;
+        for (Instance *instance : world_.descendants()) {
+            auto *part = dynamic_cast<MeshPartInstance *>(instance);
+            if (part == nullptr)
+                continue;
+            const std::string &key = part->meshAsset();
+            std::string_view id;
+            std::size_t index = 0;
+            if (!splitAssetKey(key, id, index) || !assetIds.contains(id))
+                continue;
+            const CachedLookup hit = lookupCached(key);
+            part->setMeshBounds(hit.bounds);
+            part->setMeshAsset(key, hit.mesh.value_or(render::MeshId{}), hit.skin);
+        }
+    }
+
+    void Engine::processAssetEvents() {
+        const std::vector<AssetEvent> events = assetManager_.takeEvents();
+        struct Pump { AssetService *service; ~Pump() { service->pump(); } } pump{assetService_};
+        if (events.empty())
+            return;
+        std::set<std::string, std::less<>> readyModels;
+        for (const AssetEvent &event : events) {
+            if (!event.ok) {
+                reportDiagnostic("asset " + event.id + " failed to load: " + event.error, LogLevel::Warning);
+                continue;
+            }
+            const auto info = assetManager_.info(event.id);
+            if (info && info->kind == AssetKind::Model)
+                readyModels.insert(event.id);
+        }
+        // MeshParts that asked before the asset arrived get it now.
+        repointMeshParts(readyModels);
+        for (const AssetEvent &event : events) {
+            AssetSettled.fire(event);
+            assetService_->Settled.fire(event);
+        }
+    }
+
+    bool Engine::unloadAsset(const std::string_view assetId) {
+        const auto info = assetManager_.info(assetId);
+        if (!info || info->state != AssetState::Ready)
+            return false;
+        if (info->kind == AssetKind::Motion) {
+            const std::scoped_lock cache{assetCacheMutex_};
+            motionDatabases_.erase(std::string{assetId});
+            return assetManager_.forget(assetId);
+        }
+        // Still on screen, or shared with the landscape's copies: not ours to free.
+        for (Instance *instance : world_.descendants())
+            if (const auto *part = dynamic_cast<const MeshPartInstance *>(instance)) {
+                std::string_view id;
+                std::size_t index = 0;
+                if (splitAssetKey(part->meshAsset(), id, index) && id == assetId)
+                    return false;
+            }
+        render::SceneAssetHandles handles;
+        {
+            const std::scoped_lock cache{assetCacheMutex_};
+            const auto found = meshAssets_.find(assetId);
+            if (found == meshAssets_.end() || found->second.instanced)
+                return false;
+            handles = std::move(found->second.gpu);
             meshAssets_.erase(found);
-        // Clips reload with the file too; tracks already loaded keep the
-        // clip they were made from.
-        if (const auto found = clipAssets_.find(assetId); found != clipAssets_.end())
-            clipAssets_.erase(found);
+            if (const auto clips = clipAssets_.find(assetId); clips != clipAssets_.end())
+                clipAssets_.erase(clips);
+        }
+        {
+            std::scoped_lock lock(gpuMutex_);
+            retireVisual(std::move(handles));
+        }
+        return assetManager_.forget(assetId);
+    }
+
+    std::size_t Engine::reloadMeshAsset(const std::string_view assetId) {
+        {
+            const std::scoped_lock cache{assetCacheMutex_};
+            if (const auto found = meshAssets_.find(assetId); found != meshAssets_.end())
+                meshAssets_.erase(found);
+            // Clips reload with the file too; tracks already loaded keep the
+            // clip they were made from.
+            if (const auto found = clipAssets_.find(assetId); found != clipAssets_.end())
+                clipAssets_.erase(found);
+        }
         std::size_t updated = 0;
         for (Instance *instance : world_.descendants()) {
             auto *part = dynamic_cast<MeshPartInstance *>(instance);
@@ -871,7 +1477,11 @@ namespace york::engine {
     void Engine::initialize() {
         if (initialized_)
             return;
+        platform::boot::mark("engine: initialize begin");
+        loading_->enter(LoadingService::Phase::Renderer, "Starting the renderer");
         if (visualEngine_) visualEngine_->initialize();
+        platform::boot::mark("engine: renderer initialized");
+        loading_->enter(LoadingService::Phase::Materials, "Preparing materials");
 
         types::VisualAssetBundle primitiveParts;
         primitiveParts.name = "YorkEngine built-in parts";
@@ -883,12 +1493,13 @@ namespace york::engine {
         visualScene_.setPartMesh(Part::Shape::Cylinder, handles.meshes.at(1));
         visualScene_.setPartMesh(Part::Shape::Ball, handles.meshes.at(2));
         visualScene_.setPartMesh(Part::Shape::Capsule, handles.meshes.at(3));
-        fluids_.setDropMesh(handles.meshes.at(2));
+        platform::boot::mark("engine: primitive meshes uploaded");
 
         // Generate and upload the built-in procedural materials once, then hand
         // the World their directory so scripts can set part.Material by name.
         const render::SceneAssetHandles materialHandles = uploadVisual(buildMaterialBundle());
         materials_.bind(materialHandles.materials);
+        platform::boot::mark("engine: procedural materials uploaded");
         // Photographic materials from assets/materials, decoded and uploaded
         // the first time a script names one. Absent assets leave only the
         // procedural set; YORK_PROCEDURAL_MATERIALS=1 forces that.
@@ -913,6 +1524,8 @@ namespace york::engine {
             materials_.setPbrStore(&pbrMaterials_);
         }
         world_.setMaterialLibrary(&materials_);
+        platform::boot::mark("engine: PBR materials scanned");
+        loading_->enter(LoadingService::Phase::Project, "Loading the game");
 
         initialized_ = true;
         // Terrain/foliage GPU uploads can be triggered from scripts (sim
@@ -929,7 +1542,7 @@ namespace york::engine {
             },
             [this](const std::string_view assetId) -> std::optional<Landscape::ModelData> {
                 std::scoped_lock lock(gpuMutex_);
-                const ImportedModel *model = importedModel(assetId);
+                const ImportedModel *model = importedModel(assetId, true);
                 if (model == nullptr)
                     return std::nullopt;
                 Landscape::ModelData data{.meshes = model->meshes, .objects = model->objects};
@@ -937,6 +1550,101 @@ namespace york::engine {
                     data.bounds.emplace_back(bounds.min, bounds.max);
                 return data;
             });
+    }
+
+    void Engine::drawBootFrame() {
+        auto *ui = getService<UiService>();
+        auto *shell = getService<ShellService>();
+        if (ui == nullptr || shell == nullptr || !visualEngine_ || !initialized_.load(std::memory_order_acquire))
+            return;
+        float progress = loading_->progress();
+        const AssetManager::Totals totals = assetManager_.totals();
+        if (totals.pending > 0 && totals.ready + totals.pending > 0)
+            progress = 0.85f + 0.15f * static_cast<float>(totals.ready) / static_cast<float>(totals.ready + totals.pending);
+        shell->setLoading(true, progress, loading_->stage());
+        if (!shell->isEnabled(ShellUi::LoadingScreen))
+            return;
+        // The boot thread holds this for GPU uploads; a skipped frame is cheaper than a stalled pump.
+        std::unique_lock lock(gpuMutex_, std::try_to_lock);
+        if (!lock.owns_lock())
+            return;
+        int windowWidth = 0, windowHeight = 0;
+        glfwGetWindowSize(window_->nativeHandle(), &windowWidth, &windowHeight);
+        const auto [framebufferWidth, framebufferHeight] = window_->framebufferSize();
+        if (windowWidth <= 0 || windowHeight <= 0 || framebufferWidth <= 0 || framebufferHeight <= 0)
+            return;
+        ui->setSurface({static_cast<float>(windowWidth), static_cast<float>(windowHeight)},
+                       static_cast<float>(framebufferWidth) / static_cast<float>(windowWidth));
+        ui->layout();
+        render::RenderFrame frame{.ambientColor = glm::vec3{0.0f}};
+        frame.ui = &ui->buildDrawData();
+        visualEngine_->renderFrame(frame);
+        ui->frameSubmitted();
+        platform::boot::noteSplashFrame();
+    }
+
+    void Engine::runWithBoot(const std::function<void()> &boot, UpdateFunction update) {
+        if (headless_ || !window_) {
+            boot();
+            run(std::move(update));
+            return;
+        }
+        // Scripts the boot work runs may touch the window; those calls queue
+        // here and replay below, on this thread, as in the overlapped loop.
+        auto *windowService = getService<WindowService>();
+        if (windowService != nullptr)
+            windowService->beginDeferred();
+
+        std::atomic<bool> finished{false};
+        std::exception_ptr failure;
+        std::thread bootThread([&] {
+            try {
+                boot();
+                // A game that switched the default screen off draws its own, which needs
+                // frames and script ticks: let the loop stream the rest in behind it.
+                const auto *shell = getService<ShellService>();
+                if (shell == nullptr || shell->isEnabled(ShellUi::LoadingScreen))
+                    drainAssets();
+            } catch (...) {
+                failure = std::current_exception();
+            }
+            finished.store(true, std::memory_order_release);
+            glfwPostEmptyEvent();   // wake the pump below at once
+        });
+
+        // The pump. Waking on events (and on queued work, which posts one)
+        // keeps latency low without spinning; the timeout bounds the gap
+        // between pumps whatever else happens.
+        using Clock = std::chrono::steady_clock;
+        auto lastPump = Clock::now();
+        auto lastDraw = lastPump - std::chrono::seconds{1};
+        if (auto *ui = getService<UiService>()) ui->setExternalOnly(true);
+        while (!finished.load(std::memory_order_acquire)) {
+            // Start to start: the longest the window went unserved.
+            const auto start = Clock::now();
+            platform::boot::notePumpGap(std::chrono::duration<double, std::milli>(start - lastPump).count());
+            lastPump = start;
+            platform::Window::pollEvents();
+            window_->runMainThreadTasks();
+            if (windowService != nullptr)
+                windowService->runMainThreadWork();
+            if (start - lastDraw >= std::chrono::milliseconds{16}) {
+                lastDraw = start;
+                drawBootFrame();
+            }
+            glfwWaitEventsTimeout(0.004);
+        }
+        bootThread.join();
+        if (auto *ui = getService<UiService>()) ui->setExternalOnly(false);
+        if (auto *shell = getService<ShellService>()) shell->setLoading(false, 1.0f, {});
+        // Work the boot thread queued just before it finished.
+        window_->runMainThreadTasks();
+        if (windowService != nullptr)
+            windowService->endDeferred();
+        platform::boot::mark("boot: finished, entering run loop");
+        if (failure)
+            std::rethrow_exception(failure);
+        run(std::move(update));
     }
 
     void Engine::run(UpdateFunction update) {
@@ -960,6 +1668,8 @@ namespace york::engine {
         if (windowService != nullptr)
             windowService->beginDeferred();
         deferWindowQueries_ = true;
+        // From here on scripts never wait for an asset (the boot was allowed to).
+        setAsyncAssets(defaultAssetThreads() > 0);
         startSimWorker();
 
         auto previous = std::chrono::steady_clock::now();
@@ -967,11 +1677,14 @@ namespace york::engine {
         int gatherSlot = 0;
         int framesRun = 0;
         while (!quitRequested() && (frameLimit_ <= 0 || framesRun++ < frameLimit_)) {
-            // All GLFW and window-system work stays on the main thread here.
-            platform::Window::pollEvents();
-            if (windowService != nullptr)
-                windowService->runMainThreadWork();   // apply queued window changes, refresh the getter cache
-            captureWindowGeometry();                  // feed updateUi, which runs on the worker
+            {
+                const CpuSection timed{CpuFrameProfiler::Poll};
+                // All GLFW and window-system work stays on the main thread here.
+                platform::Window::pollEvents();
+                if (windowService != nullptr)
+                    windowService->runMainThreadWork();   // apply queued window changes, refresh the getter cache
+                captureWindowGeometry();                  // feed updateUi, which runs on the worker
+            }
             if (quitRequested())
                 break;
 
@@ -985,19 +1698,47 @@ namespace york::engine {
 
             // Simulate frame k on the worker; render the previous snapshot now.
             launchSimJob([this, update, deltaSeconds] {
+                const CpuSection timed{CpuFrameProfiler::SimJob};
                 if (update)
                     update(deltaSeconds);
                 step(deltaSeconds, {.updateInput = false});
+                // Only the previous snapshot's owned vertex copy is being
+                // submitted. Skin and simulate cloth while the GPU is busy.
+                const auto *camera = observer_ ? observer_->currentCamera() : nullptr;
+                const CpuSection prepare{CpuFrameProfiler::Prepare};
+                if (camera && !camera->isDestroyed())
+                    animation_.prepareRender(camera->worldPFrame().position);
             });
-            if (haveSnapshot)
+            if (haveSnapshot) {
+                const CpuSection timed{CpuFrameProfiler::Submit};
                 submitFrame(snapshots_[1 - gatherSlot]);
-            joinSimJob();
+                if (!firstFrameMarked_) {
+                    firstFrameMarked_ = true;
+                    platform::boot::mark("run: first frame submitted");
+                    platform::boot::report();
+                }
+            }
+            // The main thread would only wait for the simulation here: upload what the
+            // asset threads decoded, a couple of milliseconds a frame at most.
+            {
+                const CpuSection timed{CpuFrameProfiler::Assets};
+                finalizeAssets(2.0);
+            }
+            {
+                const CpuSection timed{CpuFrameProfiler::JoinWait};
+                joinSimJob();
+            }
 
             // The world is now the post-frame-k state; snapshot it for the next
             // iteration's submit (the other slot stays readable for this one).
-            gatherFrame(snapshots_[gatherSlot]);
+            {
+                const CpuSection timed{CpuFrameProfiler::Gather};
+                gatherFrame(snapshots_[gatherSlot]);
+            }
             haveSnapshot = true;
             gatherSlot = 1 - gatherSlot;
+            if (CpuFrameProfiler::instance().enabled())
+                CpuFrameProfiler::instance().endFrame(deltaSeconds * 1000.0);
         }
 
         joinSimJob();
@@ -1074,6 +1815,11 @@ namespace york::engine {
                 update(deltaSeconds);
             step(deltaSeconds, {.updateInput = false});
             renderWorld();
+            if (!firstFrameMarked_) {
+                firstFrameMarked_ = true;
+                platform::boot::mark("run: first frame submitted");
+                platform::boot::report();
+            }
         }
     }
 
@@ -1082,6 +1828,10 @@ namespace york::engine {
         simJobReady_ = false;
         simJobDone_ = true;
         simWorker_ = std::jthread([this] {
+#if defined(__APPLE__)
+            // This thread participates in the solver alongside its workers.
+            pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+#endif
             for (;;) {
                 std::function<void()> job;
                 {
@@ -1221,42 +1971,71 @@ namespace york::engine {
         capturedFramebufferWidth_ = framebufferWidth;
         capturedFramebufferHeight_ = framebufferHeight;
         capturedViewport_ = visualEngine_->getViewportExtent();
+        capturedSceneExtent_ = visualEngine_->sceneExtent();
     }
 
     void Engine::step(const float deltaSeconds, const StepOptions options) {
         initialize();
+        // Scripts hear about loading phases on the thread that runs them.
+        if (options.runScripts)
+            loading_->pump();
+        // Hosts without the overlapped loop (the editor, tests, servers) upload here; the
+        // overlapped loop does it on the main thread while the simulation runs.
+        if (!deferWindowQueries_)
+            finalizeAssets(2.0);
+        processAssetEvents();
         if (network_ != nullptr && network_->running())
             network_->update(clockNow());
         if (options.updateInput)
             if (auto *input = getService<InputService>()) input->update(deltaSeconds);
         // A client does not simulate the server's world; it shows what it is sent, and runs only what it owns.
-        if (options.simulate && (netConfig_.role != NetworkService::Role::Client || (network_ != nullptr && network_->ownsAnything())))
+        if (options.simulate && (netConfig_.role != NetworkService::Role::Client || (network_ != nullptr && network_->ownsAnything()))) {
+            const CpuSection timed{CpuFrameProfiler::Physics};
+            landscape_.updateTreePhysics(deltaSeconds);
             simulation_.advance(deltaSeconds);
-        if (options.runScripts)
+        }
+        // The liquid's reports since the last frame: Impacted fires before
+        // the scripts' Heartbeat, stains spread and dry with the physics.
+        if (options.simulate) {
+            const CpuSection timed{CpuFrameProfiler::Fluids};
+            fluids_.update(deltaSeconds * simulation_.timeScale());
+        }
+        if (options.runScripts) {
+            const CpuSection timed{CpuFrameProfiler::Heartbeat};
             scripting_->heartbeat(deltaSeconds);
+        }
         // After Heartbeat so a track a script plays this frame poses this
         // frame. Slow motion slows animation with physics; Edit and Pause
         // hold every pose.
         if (options.simulate || options.runScripts) {
-            animation_.update(deltaSeconds * simulation_.timeScale());
-            // The day clock, cloud drift and gusts run with the game too.
-            environment_.update(deltaSeconds * simulation_.timeScale());
+            {
+                const CpuSection timed{CpuFrameProfiler::Animation};
+                animation_.update(deltaSeconds * simulation_.timeScale());
+                // The day clock, cloud drift and gusts run with the game too.
+                environment_.update(deltaSeconds * simulation_.timeScale());
+            }
             // Animated poses are final for this frame; scripts may now correct
             // them (foot IK, look-at) without the Animators overwriting it.
-            if (options.runScripts)
+            if (options.runScripts) {
+                const CpuSection timed{CpuFrameProfiler::PreRender};
                 scripting_->preRender(deltaSeconds * simulation_.timeScale());
+            }
         }
         for (const auto &diagnostic : animation_.takeDiagnostics()) {
             reportDiagnostic(diagnostic);
         }
         if (auto *audio = getService<AudioService>()) {
+            const CpuSection timed{CpuFrameProfiler::Audio};
             // Editor Edit mode and Pause hold the sound still too.
             audio->setSuspended(!options.simulate && !options.runScripts);
             audio->update(deltaSeconds);
         }
         // After the scripts' Heartbeat, so this frame's UI changes are laid
         // out (AbsoluteSize) before rendering; UI events fire from here.
-        updateUi(deltaSeconds, options.runScripts);
+        {
+            const CpuSection timed{CpuFrameProfiler::Ui};
+            updateUi(deltaSeconds, options.runScripts);
+        }
         if (options.runScripts)
             applyRequestedScene();
         for (const auto &diagnostic : scripting_->takeDiagnostics()) {
@@ -1336,6 +2115,7 @@ namespace york::engine {
         const render::RenderCamera renderCamera = camera->renderCamera(aspect);
         const auto sceneItems = visualScene_.renderItems();
         frameItems_.assign(sceneItems.begin(), sceneItems.end());
+        visualScene_.takeStains(frameItems_, frameStains_);
         streamMaterials(frameItems_, renderCamera, viewportHeightPx(height));
         frameBatches_.clear();
         frameFluids_.clear();
@@ -1365,13 +2145,16 @@ namespace york::engine {
         }
         // Liquids: their surfaces for the fluid renderer, their drops'
         // shadows as instanced batches after the vegetation's.
-        fluids_.build(frameBatches_, frameFluids_);
+        fluids_.build(frameFluids_);
+        fluids_.deliver(visualEngine_->takeLiquidResults());
+        frameLiquid_ = fluids_.takeFrame();
         render::RenderFrame frame{
             .camera = renderCamera,
             .ambientColor = hasSky ? glm::vec3{0.0f} : ambientColor_,
             .items = frameItems_,
             .instanced = frameBatches_,
             .fluids = frameFluids_,
+            .liquid = frameLiquid_ ? &*frameLiquid_ : nullptr,
             .lights = frameLights_,
             .vignettes = visualScene_.vignettes(),
             .post = post,
@@ -1387,9 +2170,11 @@ namespace york::engine {
         // job joins: everything the renderer reads is copied into Engine-owned
         // storage so submitFrame can run concurrently with the next sim job.
         snapshot.valid = false;
+        snapshot.liquid.reset();
         snapshot.hasUi = false;
         snapshot.items.clear();
         snapshot.deformedStore.clear();
+        snapshot.stainImpactStore.clear();
         snapshot.batches.clear();
         snapshot.transformStore.clear();
         snapshot.lights.clear();
@@ -1420,7 +2205,6 @@ namespace york::engine {
         if (const auto viewport = visualEngine_->getViewportExtent();
             viewport && viewport->width > 0 && viewport->height > 0)
             aspect = static_cast<float>(viewport->width) / static_cast<float>(viewport->height);
-        animation_.prepareRender(camera->worldPFrame().position);
         const auto &sceneLights = visualScene_.lights();
         snapshot.lights.assign(sceneLights.begin(), sceneLights.end());
         render::SkySettings sky;
@@ -1432,6 +2216,7 @@ namespace york::engine {
 
         const auto &sceneItems = visualScene_.renderItems();
         frameItems_.assign(sceneItems.begin(), sceneItems.end());
+        visualScene_.takeStains(frameItems_, frameStains_);
         streamMaterials(frameItems_, renderCamera, viewportHeightPx(height));
         frameBatches_.clear();
         frameFluids_.clear();
@@ -1459,16 +2244,23 @@ namespace york::engine {
         }
         // Liquids: their surfaces for the fluid renderer, their drops'
         // shadows as instanced batches after the vegetation's.
-        fluids_.build(frameBatches_, frameFluids_);
+        fluids_.build(frameFluids_);
+        // The GPU liquid: what it reported since, and this frame's commands.
+        fluids_.deliver(visualEngine_->takeLiquidResults());
+        snapshot.liquid = fluids_.takeFrame();
 
         // Deep-copy the items and re-point each deformedVertices span into the
         // snapshot's own store (the sim worker rewrites the live deformed data
         // next frame). The store is reserved to the exact total first, so it
         // never reallocates and the spans we set below stay valid.
         std::size_t deformedTotal = 0;
-        for (const render::RenderItem &item : frameItems_)
+        std::size_t impactTotal = 0;
+        for (const render::RenderItem &item : frameItems_) {
             deformedTotal += item.deformedVertices.size();
+            impactTotal += item.stainImpacts.size();
+        }
         snapshot.deformedStore.reserve(deformedTotal);
+        snapshot.stainImpactStore.reserve(impactTotal);
         snapshot.items.reserve(frameItems_.size());
         for (render::RenderItem item : frameItems_) {
             if (!item.deformedVertices.empty()) {
@@ -1477,6 +2269,14 @@ namespace york::engine {
                                               item.deformedVertices.begin(), item.deformedVertices.end());
                 item.deformedVertices = std::span<const types::Vertex>(
                     snapshot.deformedStore.data() + offset, item.deformedVertices.size());
+            }
+            // Stains were taken from their parts for this snapshot only.
+            if (!item.stainImpacts.empty()) {
+                const std::size_t offset = snapshot.stainImpactStore.size();
+                snapshot.stainImpactStore.insert(snapshot.stainImpactStore.end(),
+                                           item.stainImpacts.begin(), item.stainImpacts.end());
+                item.stainImpacts = std::span<const render::StainImpact>(
+                    snapshot.stainImpactStore.data() + offset, item.stainImpacts.size());
             }
             snapshot.items.push_back(item);
         }
@@ -1510,13 +2310,9 @@ namespace york::engine {
             snapshot.batches.push_back(batch);
         }
 
-        // The liquids' particles, into the snapshot's own store (the
-        // FluidSystem rebuilds its lists next frame).
-        std::size_t particleTotal = 0;
-        for (const render::FluidDraw &fluid : frameFluids_)
-            particleTotal += fluid.particles.size();
-        snapshot.particleStore.clear();
-        snapshot.particleStore.reserve(particleTotal);
+        // The liquids' stains, into the snapshot's own store (the
+        // FluidSystem rebuilds its lists next frame). Their particles stay
+        // on the GPU.
         snapshot.fluids.clear();
         std::size_t stainTotal = 0;
         for (const render::FluidDraw &fluid : frameFluids_)
@@ -1524,10 +2320,6 @@ namespace york::engine {
         snapshot.stainStore.clear();
         snapshot.stainStore.reserve(stainTotal);
         for (render::FluidDraw fluid : frameFluids_) {
-            const std::size_t offset = snapshot.particleStore.size();
-            snapshot.particleStore.insert(snapshot.particleStore.end(), fluid.particles.begin(), fluid.particles.end());
-            fluid.particles = std::span<const render::FluidParticle>(snapshot.particleStore.data() + offset,
-                                                                     fluid.particles.size());
             const std::size_t stainOffset = snapshot.stainStore.size();
             snapshot.stainStore.insert(snapshot.stainStore.end(), fluid.stains.begin(), fluid.stains.end());
             fluid.stains = std::span<const render::FluidStain>(snapshot.stainStore.data() + stainOffset,
@@ -1561,6 +2353,7 @@ namespace york::engine {
             .items = snapshot.items,
             .instanced = snapshot.batches,
             .fluids = snapshot.fluids,
+            .liquid = snapshot.liquid ? &*snapshot.liquid : nullptr,
             .lights = snapshot.lights,
             .vignettes = snapshot.vignettes,
             .post = snapshot.post,
@@ -1601,6 +2394,10 @@ namespace york::engine {
         if (viewport)
             surface = glm::vec2{static_cast<float>(viewport->width), static_cast<float>(viewport->height)} / scale;
         ui->setSurface(surface, scale);
+        if (auto *shell = getService<ShellService>()) {
+            const auto scene = deferWindowQueries_ ? capturedSceneExtent_ : visualEngine_->sceneExtent();
+            shell->setScenePixels(scene.width, scene.height);
+        }
         const bool f9 = getService<InputService>() != nullptr && getService<InputService>()->wasKeyPressed(input::KeyCode::F9);
 
         if (!interactive) {

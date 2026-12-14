@@ -217,6 +217,12 @@ namespace york::ui {
                 p.circle(18, 6, 2.5f);
                 p.line(8, 16, 16, 8);
                 break;
+            case Icon::Droplet:
+                // A drop: round below, drawn to a point above.
+                p.arc(12, 14, 6, -pi * 0.2f, pi * 1.2f);
+                p.line(16.85f, 10.47f, 12, 3);
+                p.line(7.15f, 10.47f, 12, 3);
+                break;
             case Icon::World:
                 p.circle(12, 12, 8);
                 p.line(4, 12, 20, 12);

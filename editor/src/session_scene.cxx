@@ -589,14 +589,7 @@ namespace york::editor {
         selectionBeforePlay_ = selectionPaths();
         engine_.resetScripting();
         applyBreakpoints();
-        // Play like the shipped game: physics solved on worker threads, and a
-        // frame never spends more than ~8 ms catching the simulation up.
-        {
-            auto settings = engine_.simulation().settings();
-            settings.workerCount = std::clamp(std::thread::hardware_concurrency(), 1u, 4u);
-            settings.frameBudgetSeconds = 1.0f / 120.0f;
-            engine_.simulation().setSettings(settings);
-        }
+        engine::configurePlayerPhysics(engine_.simulation());
         mode_ = PlayMode::Play;
         paused_ = false;
         stopRequested_ = false;

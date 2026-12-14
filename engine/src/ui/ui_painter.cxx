@@ -82,7 +82,15 @@ namespace york::engine::ui {
             }
 
             void emit(const Quad &quad, const Rect &clip) {
-                const Rect visible = quad.rect.intersect(clip);
+                // A turned quad is culled by the box it sweeps.
+                Rect bounds = quad.rect;
+                if (turn_ != 0.0f) {
+                    const glm::vec2 middle = (quad.rect.min + quad.rect.max) * 0.5f;
+                    const float reach = glm::length(quad.rect.size()) * 0.5f;
+                    const glm::vec2 moved = turned(middle);
+                    bounds = {moved - glm::vec2{reach}, moved + glm::vec2{reach}};
+                }
+                const Rect visible = bounds.intersect(clip);
                 if (visible.empty() || quad.color.a <= 0.0f)
                     return;
                 // The shader smooths the outline over about one framebuffer pixel;
@@ -103,7 +111,7 @@ namespace york::engine::ui {
                                            {geometry.min.x, geometry.max.y}};
                 const glm::vec2 uvs[4]{uvMin, {uvMax.x, uvMin.y}, uvMax, {uvMin.x, uvMax.y}};
                 for (int i = 0; i < 4; ++i)
-                    out_.vertices.push_back({corners[i], uvs[i], quad.color,
+                    out_.vertices.push_back({turned(corners[i]), uvs[i], quad.color,
                                              {corners[i] - center, half},
                                              {quad.radius, quad.stroke, quad.mode, 0.0f}});
                 // Batches are keyed on the visible clip, so a quad never draws outside it.
@@ -113,8 +121,19 @@ namespace york::engine::ui {
                 batch.indexCount += 6;
             }
 
+            // `point` turned by the object's Rotation about its centre.
+            [[nodiscard]] glm::vec2 turned(const glm::vec2 point) const {
+                if (turn_ == 0.0f)
+                    return point;
+                const float c = std::cos(turn_), s = std::sin(turn_);
+                const glm::vec2 d = point - pivot_;
+                return pivot_ + glm::vec2{c * d.x - s * d.y, s * d.x + c * d.y};
+            }
+
             void paintObject(const GuiObject &object, const Rect &clip) {
                 const Rect rect = object.absoluteRect();
+                turn_ = glm::radians(object.rotation());
+                pivot_ = (rect.min + rect.max) * 0.5f;
                 if (rect.empty())
                     return;
                 const float opacity = groupOpacity(object);
@@ -336,6 +355,7 @@ namespace york::engine::ui {
             }
 
             void paintScrollBars(const GuiObject &frame, const Rect &clip) {
+                turn_ = 0.0f;
                 const float opacity = groupOpacity(frame);
                 const ScrollBarGeometry bars = scrollBars(frame);
                 const auto draw = [&](const std::optional<Rect> &rect, const glm::vec4 color) {
@@ -357,6 +377,8 @@ namespace york::engine::ui {
 
             const PaintContext &context_;
             types::UiDrawData &out_;
+            float turn_{};
+            glm::vec2 pivot_{};
         };
     }
 

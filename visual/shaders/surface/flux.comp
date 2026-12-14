@@ -1,0 +1,257 @@
+#version 450
+
+// Surface layer, substep step 1 (fluid/surface_layer.hxx): each wet cell's
+// outflow to its four neighbours (virtual pipes). The flow toward a lower
+// surface accelerates by g h (surface difference) through a pipe as deep as
+// the cell's liquid and as wide as the cell, and thin-film viscosity damps
+// it by 1 + dt (3 nu / h^2): the steady flow is then the lubrication flux
+// g h^3 S / (3 nu) per unit width, the film flow a slope drives. Outflow
+// into a dry cell needs the cell deeper than its material's pool depth
+// (less on a slope: a drop slides down a steep wall but a pool stands on a
+// floor), and over a ledge deeper still (kEdgePin). A cell keeps its
+// material's film depth. Liquids of two materials
+// do not flow into each other. A neighbour over a ledge (a hole, or a bed
+// more than spillDrop below) takes no inflow: that outflow spills.
+//
+// Neighbours across levels: a cell at the edge of its level's square flows
+// into the coarser cell beyond, and a coarser cell next to a finer level's
+// square into the finer cells along the shared edge (split evenly). Those
+// transfers are added to the other level's cells here (atomically: only
+// ever added, so the other cell's own outflow, limited by what it held when
+// it was read, never takes more than it has); same-level outflow is
+// gathered by the neighbour in update.comp. Volumes leave as whole units
+// (stochastically rounded, so slow creep keeps its mean).
+layout(local_size_x = 256) in;
+
+#include "surface/common.glsl"
+
+layout(std430, set = 0, binding = 0) buffer Cells { uvec4 cells[]; };
+layout(std430, set = 0, binding = 1) buffer Flow { vec4 flow[]; };
+layout(std430, set = 0, binding = 2) buffer Outs { uvec4 outs[]; };
+layout(std430, set = 0, binding = 3) buffer Spill { uint spill[]; };
+layout(std430, set = 0, binding = 4) readonly buffer Params {
+    Header h;
+    SurfaceMaterial materials[16];
+    GroundShape ground[];
+} P;
+
+layout(push_constant) uniform Push {
+    ivec4 region; // x, y the rectangle's first cell (i, j); z its width; w its cells
+    uvec4 pass;   // x level, y substep, z dt (float bits), w 0
+} p;
+
+#include "surface/helpers.glsl"
+#include "surface/region.glsl"
+
+// Linear damping of an inviscid film (1/s): water's sloshing dies out.
+const float kDamping = 0.6;
+// A pool's depth at a ledge before it spills, in its pool depths.
+const float kEdgePin = 1.6;
+const ivec2 kDirections[4] = ivec2[](ivec2(1, 0), ivec2(-1, 0), ivec2(0, 1), ivec2(0, -1));
+
+struct Side {
+    uint kind;     // 0 a wall (nothing), 1 same level, 2 the finer level's cells, 3 the coarser level's cell
+    bool valid;    // every bed it stands for is known
+    bool hole;
+    bool wet;
+    uint material; // id + 1, 0 dry
+    float bed;     // m (the mean over the finer cells)
+    float surface; // m
+    uint index;    // 1, 3: its cell; 2: the first finer cell
+    uint level;    // 2: the finer level
+    ivec2 first;   // 2: the first finer cell
+    ivec2 step;    // 2: from one finer cell to the next
+};
+
+// Asks for the bed of a cell that does not know it, from `ref`.
+void requestBed(uint index, float ref) {
+    if ((cells[index].w & kValid) == 0u) {
+        atomicMax(cells[index].y, orderedBits(ref));
+        atomicOr(cells[index].w, kNeeded);
+    }
+}
+
+void readCell(uint index, uint level, inout Side s) {
+    uvec4 n = cells[index];
+    s.valid = (n.w & kValid) != 0u;
+    s.hole = (n.w & kHole) != 0u;
+    s.wet = n.x > 0u;
+    s.material = materialOf(n.w);
+    s.bed = uintBitsToFloat(n.y);
+    s.surface = s.bed + depthOf(n.x, level);
+}
+
+Side side(uint level, ivec2 c, uint d, float ref) {
+    Side s = Side(0u, false, false, false, 0u, 0.0, 0.0, 0u, 0u, ivec2(0), ivec2(0));
+    ivec2 n = c + kDirections[d];
+    if (inSquare(level, n)) {
+        if (level > 0u && inHole(level, n)) {
+            uint fine = level - 1u;
+            int r = int(P.h.levels[fine].dims.z);
+            ivec2 base = (n - P.h.levels[level].hole.xy) * r;
+            s.kind = 2u;
+            s.level = fine;
+            s.step = d < 2u ? ivec2(0, 1) : ivec2(1, 0);
+            s.first = base + (d == 1u ? ivec2(r - 1, 0) : (d == 3u ? ivec2(0, r - 1) : ivec2(0)));
+            s.index = indexOf(fine, s.first);
+            s.valid = true;
+            float bed = 0.0, surface = 0.0;
+            uint deepest = 0u;
+            for (int k = 0; k < r; ++k) {
+                uint index = indexOf(fine, s.first + s.step * k);
+                uvec4 cell = cells[index];
+                if ((cell.w & kValid) == 0u || (cell.w & kHole) != 0u) {
+                    s.valid = false;
+                    requestBed(index, ref);
+                    continue;
+                }
+                float b = uintBitsToFloat(cell.y);
+                bed += b;
+                surface += b + depthOf(cell.x, fine);
+                if (cell.x > deepest) {
+                    deepest = cell.x;
+                    s.material = materialOf(cell.w);
+                }
+            }
+            s.wet = deepest > 0u;
+            s.bed = bed / float(r);
+            s.surface = surface / float(r);
+            return s;
+        }
+        s.kind = 1u;
+        s.index = indexOf(level, n);
+        readCell(s.index, level, s);
+    } else if (level < 2u) {
+        uint coarse = level + 1u;
+        ivec2 u = cellAt(coarse, centreOf(level, n));
+        if (!inSquare(coarse, u))
+            return s;
+        s.kind = 3u;
+        s.index = indexOf(coarse, u);
+        readCell(s.index, coarse, s);
+    } else {
+        return s;
+    }
+    if (!s.valid)
+        requestBed(s.index, ref);
+    return s;
+}
+
+void takes(uint index, uint units, uint material) {
+    atomicAdd(cells[index].x, units);
+    if (materialOf(cells[index].w) == kNone)
+        atomicOr(cells[index].w, material);
+    atomicOr(cells[index].w, 0xFFu << 16);
+}
+
+void main() {
+    uint index, level;
+    ivec2 c;
+    if (!regionCell(index, level, c))
+        return;
+    uvec4 cell = cells[index];
+    if (cell.x == 0u || (cell.w & kValid) == 0u || (cell.w & kHole) != 0u || inHole(level, c)) {
+        if ((cell.w & kFlowing) != 0u) {
+            flow[index] = vec4(0.0);
+            outs[index] = uvec4(0u);
+        }
+        if ((spill[index] & ~kSpillUnits) != 0u)
+            spill[index] &= kSpillUnits;
+        return;
+    }
+    float size = P.h.levels[level].place.z;
+    float area = size * size;
+    float depth = float(cell.x) * kUnit / area;
+    float bed = uintBitsToFloat(cell.y);
+    float surface = bed + depth;
+    uint material = materialOf(cell.w);
+    SurfaceMaterial m = P.materials[max(material, 1u) - 1u];
+    vec4 previous = (cell.w & kFlowing) != 0u ? flow[index] : vec4(0.0);
+    float dt = uintBitsToFloat(p.pass.z);
+    float g = P.h.step.y;
+    float drag = 1.0 + dt * (3.0 * m.a.z / max(depth * depth, 1.0e-12) + kDamping);
+    float spillDrop = max(0.04, 1.5 * size);
+
+    vec4 q = vec4(0.0);
+    uint spillMask = 0u;
+    uint kinds[4];
+    uint targets[4];
+    uint fineLevel[4];
+    ivec2 fineFirst[4];
+    ivec2 fineStep[4];
+    for (uint d = 0u; d < 4u; ++d) {
+        Side s = side(level, c, d, surface + kProbe);
+        kinds[d] = s.kind;
+        targets[d] = s.index;
+        fineLevel[d] = s.level;
+        fineFirst[d] = s.first;
+        fineStep[d] = s.step;
+        if (s.kind == 0u || !s.valid)
+            continue;
+        bool over = s.kind != 2u && (s.hole || bed - s.bed > spillDrop);
+        if (!over && s.wet && s.material != material)
+            continue;
+        float head = over ? depth : surface - s.surface;
+        if (head <= 0.0)
+            continue;
+        if (!s.wet || over) {
+            // A sharp edge pins the liquid harder than a flat surface does
+            // (Gibbs' inequality): a pool fills a table's top before it
+            // runs over.
+            float slope = over ? 0.0 : clamp((bed - s.bed) / size, 0.0, 1.0);
+            float pin = over ? kEdgePin * m.a.x : m.a.x * (1.0 - 0.8 * slope);
+            if (depth <= pin)
+                continue;
+        }
+        q[d] = max(previous[d] + dt * g * depth * head, 0.0) / drag;
+        if (over)
+            spillMask |= 1u << d;
+    }
+
+    // No lower than the film; the spill's count stays in its 28 bits.
+    float film = m.a.y * area / kUnit;
+    float available = max(float(cell.x) - film, 0.0);
+    float wanted = (q.x + q.y + q.z + q.w) * dt / kUnit;
+    if (wanted > available)
+        q *= available / wanted;
+    uint held = spill[index] & kSpillUnits;
+    uvec4 sent;
+    uint salt = P.h.masks.w + p.pass.y * 0x9E3779B9u;
+    for (uint d = 0u; d < 4u; ++d)
+        sent[d] = stochasticUnits(q[d] * dt / kUnit, index * 4u + d, salt);
+    if (float(sent.x + sent.y + sent.z + sent.w) > available)
+        sent = uvec4(floor(q * dt / kUnit));
+    uint spilled = 0u;
+    for (uint d = 0u; d < 4u; ++d)
+        if ((spillMask & (1u << d)) != 0u)
+            spilled += sent[d];
+    if (held + spilled > kSpillUnits) {
+        for (uint d = 0u; d < 4u; ++d)
+            if ((spillMask & (1u << d)) != 0u) {
+                sent[d] = 0u;
+                q[d] = 0.0;
+            }
+        spilled = 0u;
+        spillMask = 0u;
+    }
+    for (uint d = 0u; d < 4u; ++d) {
+        if (sent[d] == 0u || (spillMask & (1u << d)) != 0u)
+            continue;
+        if (kinds[d] == 3u) {
+            takes(targets[d], sent[d], material);
+        } else if (kinds[d] == 2u) {
+            uint fine = fineLevel[d];
+            uint r = P.h.levels[fine].dims.z;
+            uint each = sent[d] / r;
+            uint rest = sent[d] - each * r;
+            for (uint k = 0u; k < r; ++k) {
+                uint units = each + (k < rest ? 1u : 0u);
+                if (units > 0u)
+                    takes(indexOf(fine, fineFirst[d] + fineStep[d] * int(k)), units, material);
+            }
+        }
+    }
+    spill[index] = (spillMask << 28) | (held + spilled);
+    flow[index] = q;
+    outs[index] = sent;
+}

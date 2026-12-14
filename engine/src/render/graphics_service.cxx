@@ -31,7 +31,7 @@ namespace york::engine {
             s.sunRays = rays;
             s.bloom = bloom;
             s.motionBlur = false;
-            s.depthOfField = false;
+            s.depthOfField = true;
             return s;
         }
 

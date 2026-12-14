@@ -1120,25 +1120,18 @@ namespace york::assets {
         }
     }
 
-    types::VisualAssetBundle GltfImporter::load(const std::filesystem::path &path,
-                                        const float aspectRatio) const {
-        if (!std::isfinite(aspectRatio) || aspectRatio <= 0.0f)
-            throw std::invalid_argument("glTF import aspect ratio must be finite and positive");
-
-        fastgltf::GltfFileStream file{path};
-        if (!file.isOpen())
-            throw std::runtime_error("failed to open glTF file '" + path.string() + "'");
-
+    static types::VisualAssetBundle importDocument(fastgltf::GltfDataGetter &file,
+                                                  const std::filesystem::path &directory,
+                                                  const std::string_view name, const float aspectRatio,
+                                                  const fastgltf::Options options) {
         // Enable every extension implemented by fastgltf. The importer consumes
         // geometry, materials, skins and node TRS animation.
         constexpr auto allKnownExtensions = static_cast<fastgltf::Extensions>(
             std::numeric_limits<std::underlying_type_t<fastgltf::Extensions>>::max());
         fastgltf::Parser parser{allKnownExtensions};
-        auto parseResult = parser.loadGltf(
-            file, path.parent_path(),
-            fastgltf::Options::LoadExternalBuffers | fastgltf::Options::LoadExternalImages);
+        auto parseResult = parser.loadGltf(file, directory, options);
         if (parseResult.has_error())
-            throw std::runtime_error("failed to parse glTF '" + path.string() + "': " +
+            throw std::runtime_error("failed to parse glTF '" + std::string{name} + "': " +
                                      std::string{fastgltf::getErrorMessage(parseResult.error())});
         fastgltf::Asset document = std::move(parseResult.get());
         const BufferViewData bufferViews{document};
@@ -1150,8 +1143,8 @@ namespace york::assets {
         else if (!document.scenes.empty())
             sourceScene = &document.scenes.front();
         sceneData.name = sourceScene != nullptr
-            ? fallbackName(sourceScene->name, path.stem().string())
-            : path.stem().string();
+            ? fallbackName(sourceScene->name, std::string{name})
+            : std::string{name};
 
         // Decode the image source chosen for each texture. This allows an
         // unsupported optional alternate (for example a KTX2 BasisU image)
@@ -1375,4 +1368,26 @@ namespace york::assets {
             addDefaultCamera(sceneData, aspectRatio);
         return sceneData;
     }
+    types::VisualAssetBundle GltfImporter::load(const std::filesystem::path &path,
+                                        const float aspectRatio) const {
+        if (!std::isfinite(aspectRatio) || aspectRatio <= 0.0f)
+            throw std::invalid_argument("glTF import aspect ratio must be finite and positive");
+
+        fastgltf::GltfFileStream file{path};
+        if (!file.isOpen())
+            throw std::runtime_error("failed to open glTF file '" + path.string() + "'");
+
+        return importDocument(file, path.has_parent_path() ? path.parent_path() : std::filesystem::path{"."},
+                              path.stem().string(), aspectRatio,
+                              fastgltf::Options::LoadExternalBuffers | fastgltf::Options::LoadExternalImages);
+    }
+
+    types::VisualAssetBundle GltfImporter::loadGlb(const std::span<const std::byte> bytes,
+                                                   const std::string_view name) const {
+        auto file = fastgltf::GltfDataBuffer::FromBytes(bytes.data(), bytes.size());
+        if (file.has_error())
+            throw std::runtime_error("failed to read embedded GLB '" + std::string{name} + "'");
+        return importDocument(file.get(), ".", name, 4.0f / 3.0f, fastgltf::Options::None);
+    }
+
 }

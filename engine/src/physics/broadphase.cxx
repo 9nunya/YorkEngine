@@ -56,7 +56,8 @@ namespace york::engine::physics::detail {
     }
 
     std::vector<std::pair<std::size_t, std::size_t>> candidatePairs(const std::vector<RigidBody *> &bodies,
-                                                                    bool useSimd, bool includeStaticPairs) {
+                                                                    bool useSimd, bool includeStaticPairs,
+                                                                    std::span<const std::span<const Aabb>> colliderBounds) {
         // `fixed`: a Static body. Two of those never need a contact, and a
         // world full of static props (rocks, tree limbs that overlap their own
         // tree) would otherwise emit a huge pair list every tick only to drop
@@ -68,9 +69,13 @@ namespace york::engine::physics::detail {
             const RigidBody &body = *bodies[index];
             if (body.colliders.empty())
                 continue;
-            Aabb combined = bounds(body.colliders.front(), body.worldPose);
+            const auto box = [&](std::size_t child) {
+                return colliderBounds.empty() ? bounds(body.colliders[child], body.worldPose)
+                                              : colliderBounds[index][child];
+            };
+            Aabb combined = box(0);
             for (std::size_t child = 1; child < body.colliders.size(); ++child) {
-                const Aabb next = bounds(body.colliders[child], body.worldPose);
+                const Aabb next = box(child);
                 combined.minimum = glm::min(combined.minimum, next.minimum);
                 combined.maximum = glm::max(combined.maximum, next.maximum);
             }

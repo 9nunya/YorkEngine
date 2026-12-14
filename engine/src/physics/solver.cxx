@@ -5,7 +5,6 @@
 #include <cstdint>
 #include <functional>
 #include <utility>
-#include <unordered_map>
 #include <vector>
 
 #include <glm/gtx/norm.hpp>
@@ -108,26 +107,30 @@ namespace york::engine::physics::detail {
 
         using BodyPair = std::pair<const RigidBody *, const RigidBody *>;
 
-        BodyPair orderedPair(const RigidBody *a, const RigidBody *b) {
-            return std::less<const RigidBody *>{}(a, b) ? BodyPair{a, b} : BodyPair{b, a};
-        }
-
-        // Body pairs joined by an intact constraint that does not collide its
-        // bodies, sorted for lookup: a scan of every constraint per candidate
-        // pair made collision filtering quadratic in joints.
+        // Dense solver indices are stable for a tick. Rebuild the blocked
+        // pairs only when a joint breaks between substeps.
         class SuppressedPairs {
         public:
-            explicit SuppressedPairs(const std::vector<SolverConstraint *> &constraints) {
-                pairs_.reserve(constraints.size());
-                for (const SolverConstraint *joint : constraints)
-                    if (!joint->broken && !joint->collideConnected) pairs_.push_back(orderedPair(joint->a, joint->b));
-                std::sort(pairs_.begin(), pairs_.end(), std::less<>{});
+            SuppressedPairs(SubstepCache &scratch, const std::vector<SolverConstraint *> &constraints)
+                : pairs_{scratch.suppressed} {
+                if (!scratch.filtersDirty) return;
+                scratch.suppressed.clear();
+                scratch.suppressed.reserve(constraints.size());
+                for (const auto *joint : constraints)
+                    if (!joint->broken && !joint->collideConnected)
+                        scratch.suppressed.push_back(key(joint->a, joint->b));
+                std::sort(scratch.suppressed.begin(), scratch.suppressed.end());
+                scratch.filtersDirty = false;
             }
             [[nodiscard]] bool contains(const RigidBody *a, const RigidBody *b) const {
-                return std::binary_search(pairs_.begin(), pairs_.end(), orderedPair(a, b), std::less<>{});
+                return std::binary_search(pairs_.begin(), pairs_.end(), key(a, b));
             }
         private:
-            std::vector<BodyPair> pairs_;
+            static std::uint64_t key(const RigidBody *a, const RigidBody *b) {
+                const auto [lo, hi] = std::minmax(a->solverIndex, b->solverIndex);
+                return (std::uint64_t{lo} << 32) | hi;
+            }
+            const std::vector<std::uint64_t> &pairs_;
         };
 
         // The previous substep's contacts grouped by body pair (each group in
@@ -208,13 +211,32 @@ namespace york::engine::physics::detail {
 
         std::vector<Contact> findContacts(const std::vector<SolverBody> &bodies, SolverDiagnostics &diagnostics,
                                           const SuppressedPairs &suppressed, Workers &workers,
-                                          bool useSimd, const CacheIndex &cache) {
-            std::vector<RigidBody *> pointers;
+                                          bool useSimd, const CacheIndex &cache, SubstepCache &scratch) {
+            auto &pointers = scratch.pointers;
+            pointers.clear();
             pointers.reserve(bodies.size());
-            for (const SolverBody &body : bodies)
-                pointers.push_back(body.body);
-            // Static-static pairs carry no impulse, so the solver never sees them.
-            const auto candidates = candidatePairs(pointers, useSimd, false);
+            const bool firstStep = scratch.byBody.empty();
+            if (firstStep) {
+                std::size_t count = 0;
+                for (const auto &entry : bodies) count += entry.body->colliders.size();
+                scratch.boxes.resize(count);
+                scratch.byBody.resize(bodies.size());
+            }
+            // One bound per collider feeds both the sweep and all the
+            // narrowphase pairs, including the compound terrain body.
+            std::size_t offset = 0;
+            for (const SolverBody &entry : bodies) {
+                const auto &body = *entry.body;
+                auto slice = std::span{scratch.boxes}.subspan(offset, body.colliders.size());
+                if (firstStep || body.mode != BodyMode::Static) {
+                    for (std::size_t i = 0; i < slice.size(); ++i)
+                        slice[i] = bounds(body.colliders[i], body.worldPose);
+                    scratch.byBody[pointers.size()] = slice;
+                }
+                offset += slice.size();
+                pointers.push_back(entry.body);
+            }
+            const auto candidates = candidatePairs(pointers, useSimd, false, scratch.byBody);
             diagnostics.candidatePairs += candidates.size();
             const auto processPair = [&](std::size_t index, std::vector<Contact> &output) {
                 const auto [first, second] = candidates[index];
@@ -237,7 +259,8 @@ namespace york::engine::physics::detail {
                 }
                 // A new or teleported static body may overlap a sleeping one.
                 if (!reused)
-                    contacts(*bodies[first].body, *bodies[second].body, output);
+                    contacts(*bodies[first].body, *bodies[second].body, output,
+                             scratch.byBody[first], scratch.byBody[second]);
             };
             std::vector<Contact> result;
             // Small scenes are cheaper without thread scheduling and per-pair buffers.
@@ -256,46 +279,9 @@ namespace york::engine::physics::detail {
             return result;
         }
 
-        struct ContactPair {
-            const RigidBody *a;
-            const RigidBody *b;
-            std::size_t colliderA;
-            std::size_t colliderB;
-
-            bool operator==(const ContactPair &) const = default;
-        };
-
-        struct ContactPairHash {
-            std::size_t operator()(const ContactPair &key) const noexcept {
-                std::size_t result = std::hash<const RigidBody *>{}(key.a);
-                const auto combine = [&result](std::size_t value) {
-                    result ^= value + 0x9e3779b9 + (result << 6) + (result >> 2);
-                };
-                combine(std::hash<const RigidBody *>{}(key.b));
-                combine(key.colliderA);
-                combine(key.colliderB);
-                return result;
-            }
-        };
-
-        ContactPair contactPair(const Contact &contact) {
-            return {contact.a, contact.b, contact.colliderA, contact.colliderB};
-        }
-
         void warmStart(std::vector<Contact> &contactsFound, const ContactCache &cache,
-                       const std::vector<PreparedContact> &prepared) {
-            // One hash entry per collider pair; contact indices form an inline
-            // chain. Avoid one heap-allocated hash node per manifold point.
-            std::unordered_map<ContactPair, std::size_t, ContactPairHash> previousByPair;
-            previousByPair.reserve(cache.size() / 4 + 1);
-            std::vector<std::size_t> next(cache.size(), cache.size());
-            for (std::size_t index = 0; index < cache.size(); ++index) {
-                const auto [pair, inserted] = previousByPair.try_emplace(contactPair(cache[index]), index);
-                if (!inserted) {
-                    next[index] = pair->second;
-                    pair->second = index;
-                }
-            }
+                       const CacheIndex &cacheIndex, const std::vector<PreparedContact> &prepared) {
+            // Reuse the narrowphase index instead of hashing every manifold again.
             std::vector<bool> used(cache.size(), false);
             for (std::size_t contactIndex = 0; contactIndex < contactsFound.size(); ++contactIndex) {
                 Contact &contact = contactsFound[contactIndex];
@@ -303,19 +289,18 @@ namespace york::engine::physics::detail {
                 contact.localPointB = contact.b->worldPose.inverse().transformPoint(contact.point);
                 float bestDistance = 0.02f * 0.02f * 2.0f;
                 std::size_t best = cache.size();
-                const auto pair = previousByPair.find(contactPair(contact));
-                if (pair == previousByPair.end()) continue;
-                for (std::size_t index = pair->second; index != cache.size(); index = next[index]) {
-                    const Contact &previous = cache[index];
-                    if (used[index] || glm::dot(previous.normal, contact.normal) < 0.95f)
-                        continue;
+                cacheIndex.forPair(contact.a, contact.b, [&](const Contact &previous) {
+                    if (previous.colliderA != contact.colliderA || previous.colliderB != contact.colliderB) return;
+                    const std::size_t index = &previous - cache.data();
+                    if (used[index] || glm::dot(previous.normal, contact.normal) < 0.95f) return;
                     const float distance = glm::length2(previous.localPointA - contact.localPointA) +
                                            glm::length2(previous.localPointB - contact.localPointB);
-                    if (distance < bestDistance) {
+                    // The old chain visited the newest contact first on ties.
+                    if (distance < bestDistance || (distance == bestDistance && index > best)) {
                         bestDistance = distance;
                         best = index;
                     }
-                }
+                });
                 if (best == cache.size())
                     continue;
                 used[best] = true;
@@ -492,6 +477,117 @@ namespace york::engine::physics::detail {
                 first = end;
             }
         }
+
+        // Moves a body in the plane across `normal`: turns it about `pivot`
+        // around the normal, then translates it.
+        void slideBody(RigidBody &body, glm::vec3 pivot, glm::vec3 normal, float angle, glm::vec3 shift) {
+            const glm::quat turn = glm::angleAxis(angle, normal);
+            body.worldPose.position = pivot + turn * (body.worldPose.position - pivot) + shift;
+            body.worldPose.rotation = glm::normalize(turn * body.worldPose.rotation);
+        }
+
+        // Static friction. Damping the contact velocity alone cannot hold a body
+        // still: whatever the solve leaves unconverged, and every push applied
+        // before it, moves the body a little each substep. So a pair that
+        // friction is holding remembers where it touched, and is put back there
+        // until it asks for more than friction can give, lifts, or is moved.
+        void holdGrips(const std::vector<SolverBody> &bodies, const std::vector<Contact> &contactsFound) {
+            constexpr float lifted = 1e-4f;
+            constexpr float torn = 5e-3f;
+            constexpr float spacing = 1e-2f;
+            constexpr unsigned patience = 24;
+            for (const SolverBody &entry : bodies)
+                for (Grip &grip : entry.body->grips) ++grip.idle;
+
+            for (std::size_t first = 0, end = 0; first < contactsFound.size(); first = end) {
+                const Contact &head = contactsFound[first];
+                bool loaded = false, holding = false;
+                for (end = first; end < contactsFound.size(); ++end) {
+                    const Contact &contact = contactsFound[end];
+                    if (contact.a != head.a || contact.b != head.b || contact.colliderA != head.colliderA ||
+                        contact.colliderB != head.colliderB) break;
+                    if (contact.friction == 0.0f || contact.normalImpulse <= 0.0f) continue;
+                    loaded = true;
+                    const float limit = 0.999f * contact.friction * contact.normalImpulse;
+                    if (glm::length2(contact.frictionImpulse) < limit * limit) holding = true;
+                }
+                if (!loaded) continue;
+                // The dynamic body keeps the record.
+                const bool swapped = head.a->mode != BodyMode::Dynamic;
+                RigidBody &self = swapped ? *head.b : *head.a;
+                RigidBody &other = swapped ? *head.a : *head.b;
+                if (self.mode != BodyMode::Dynamic) continue;
+                const std::size_t collider = swapped ? head.colliderB : head.colliderA;
+                const std::size_t otherCollider = swapped ? head.colliderA : head.colliderB;
+                auto found = std::find_if(self.grips.begin(), self.grips.end(), [&](const Grip &grip) {
+                    return grip.other == &other && grip.collider == collider && grip.otherCollider == otherCollider;
+                });
+                if (!holding) {
+                    if (found != self.grips.end()) self.grips.erase(found);
+                    continue;
+                }
+                if (found == self.grips.end()) {
+                    self.grips.push_back({&other, collider, otherCollider});
+                    found = self.grips.end() - 1;
+                }
+                Grip &grip = *found;
+                grip.idle = 0;
+                // Toward self from the surface it rests on.
+                const glm::vec3 normal = swapped ? head.normal : -head.normal;
+                const auto flatten = [normal](glm::vec3 v) { return v - normal * glm::dot(v, normal); };
+
+                glm::vec3 now[4], held[4];
+                unsigned kept = 0;
+                for (unsigned i = 0; i < grip.count; ++i) {
+                    const glm::vec3 mine = self.worldPose.transformPoint(grip.local[i]);
+                    const glm::vec3 theirs = other.worldPose.transformPoint(grip.otherLocal[i]);
+                    if (glm::dot(mine - theirs, normal) > lifted ||
+                        glm::length2(flatten(mine - theirs)) > torn * torn) continue;
+                    grip.local[kept] = grip.local[i];
+                    grip.otherLocal[kept] = grip.otherLocal[i];
+                    now[kept] = mine;
+                    held[kept] = theirs;
+                    ++kept;
+                }
+                grip.count = kept;
+
+                if (kept != 0) {
+                    glm::vec3 from{0.0f}, to{0.0f};
+                    for (unsigned i = 0; i < kept; ++i) { from += now[i]; to += held[i]; }
+                    from /= static_cast<float>(kept);
+                    to /= static_cast<float>(kept);
+                    float along = 0.0f, across = 0.0f;
+                    for (unsigned i = 0; i < kept; ++i) {
+                        const glm::vec3 r = flatten(now[i] - from), s = flatten(held[i] - to);
+                        along += glm::dot(r, s);
+                        across += glm::dot(normal, glm::cross(r, s));
+                    }
+                    const float angle = kept > 1 ? std::atan2(across, along) : 0.0f;
+                    const glm::vec3 shift = flatten(to - from);
+                    // Two dynamic bodies share the correction by mobility.
+                    const float share = other.mode == BodyMode::Dynamic
+                        ? self.inverseMass / (self.inverseMass + other.inverseMass) : 1.0f;
+                    slideBody(self, from, normal, angle * share, shift * share);
+                    if (share < 1.0f) slideBody(other, to, normal, angle * (share - 1.0f), shift * (share - 1.0f));
+                }
+
+                // Take hold of any new spot that is apart from those already held.
+                for (std::size_t at = first; at < end && grip.count < 4; ++at) {
+                    const glm::vec3 point = contactsFound[at].point;
+                    bool near = false;
+                    for (unsigned i = 0; i < grip.count; ++i)
+                        near = near || glm::length2(self.worldPose.transformPoint(grip.local[i]) - point) < spacing * spacing;
+                    if (near) continue;
+                    grip.local[grip.count] = self.worldPose.inverse().transformPoint(point);
+                    grip.otherLocal[grip.count] = other.worldPose.inverse().transformPoint(point);
+                    ++grip.count;
+                }
+            }
+
+            // A pair that has stayed apart has let go.
+            for (const SolverBody &entry : bodies)
+                std::erase_if(entry.body->grips, [](const Grip &grip) { return grip.idle > patience; });
+        }
     }
 
     void updateSleeping(const std::vector<SolverBody> &bodies, const ContactCache &contacts,
@@ -499,53 +595,40 @@ namespace york::engine::physics::detail {
                         glm::vec3 gravity, float deltaTime) {
         // Sleep connected dynamics together: an independently sleeping box must
         // never become a fixed support for another member of its stack.
-        std::unordered_map<RigidBody *, std::size_t> indices;
-        std::vector<RigidBody *> dynamicBodies;
-        for (const SolverBody &entry : bodies) {
-            if (entry.body->mode == BodyMode::Dynamic) {
-                indices.emplace(entry.body, dynamicBodies.size());
-                dynamicBodies.push_back(entry.body);
-            }
-        }
-        std::vector<std::size_t> parent(dynamicBodies.size());
-        for (std::size_t i = 0; i < parent.size(); ++i) parent[i] = i;
-        const auto root = [&](std::size_t index) {
-            while (parent[index] != index) index = parent[index];
-            return index;
-        };
+        // The last substep already assigned dense indices to all bodies.
+        BodySets sets{bodies.size()};
         for (const Contact &contact : contacts) {
             if (contact.a->mode == BodyMode::Dynamic && contact.b->mode == BodyMode::Dynamic) {
-                const auto a = root(indices.at(contact.a)), b = root(indices.at(contact.b));
-                if (a != b) parent[b] = a;
+                sets.join(contact.a, contact.b);
             }
         }
         for (const SolverConstraint *joint : constraints) {
             if (joint->broken) continue;
             if (joint->a->mode == BodyMode::Dynamic && joint->b->mode == BodyMode::Dynamic) {
-                const auto a = root(indices.at(joint->a)), b = root(indices.at(joint->b));
-                if (a != b) parent[b] = a;
+                sets.join(joint->a, joint->b);
             }
         }
-        std::vector<bool> supported(dynamicBodies.size(), glm::length2(gravity) < 1e-12f);
-        std::vector<bool> ready(dynamicBodies.size(), true);
+        std::vector<bool> supported(bodies.size(), glm::length2(gravity) < 1e-12f);
+        std::vector<bool> ready(bodies.size(), true);
         for (const SolverConstraint *joint : constraints) {
             if (joint->broken) continue;
             if (joint->a->mode == BodyMode::Dynamic && joint->b->mode != BodyMode::Dynamic)
-                supported[root(indices.at(joint->a))] = true;
+                supported[sets.root(joint->a->solverIndex)] = true;
             if (joint->b->mode == BodyMode::Dynamic && joint->a->mode != BodyMode::Dynamic)
-                supported[root(indices.at(joint->b))] = true;
+                supported[sets.root(joint->b->solverIndex)] = true;
         }
         for (const Contact &contact : contacts) {
             // A wall is not support against gravity; do not freeze a falling body.
             if (contact.a->mode == BodyMode::Dynamic && contact.b->mode != BodyMode::Dynamic &&
                 glm::dot(contact.normal, gravity) > 0.2f * glm::length(gravity))
-                supported[root(indices.at(contact.a))] = true;
+                supported[sets.root(contact.a->solverIndex)] = true;
             if (contact.b->mode == BodyMode::Dynamic && contact.a->mode != BodyMode::Dynamic &&
                 glm::dot(contact.normal, gravity) < -0.2f * glm::length(gravity))
-                supported[root(indices.at(contact.b))] = true;
+                supported[sets.root(contact.b->solverIndex)] = true;
         }
-        for (std::size_t i = 0; i < dynamicBodies.size(); ++i) {
-            RigidBody &body = *dynamicBodies[i];
+        for (std::size_t i = 0; i < bodies.size(); ++i) {
+            RigidBody &body = *bodies[i].body;
+            if (body.mode != BodyMode::Dynamic) continue;
             if (body.sleeping) continue;
             constexpr float linearThreshold = 0.05f;
             constexpr float angularThreshold = 0.05f;
@@ -555,11 +638,12 @@ namespace york::engine::physics::detail {
                 body.sleepTime += deltaTime;
             else
                 body.sleepTime = 0.0f;
-            if (body.sleepTime < 0.5f) ready[root(i)] = false;
+            if (body.sleepTime < 0.5f) ready[sets.root(body.solverIndex)] = false;
         }
-        for (std::size_t i = 0; i < dynamicBodies.size(); ++i) {
-            RigidBody &body = *dynamicBodies[i];
-            if (ready[root(i)] && supported[root(i)]) {
+        for (std::size_t i = 0; i < bodies.size(); ++i) {
+            RigidBody &body = *bodies[i].body;
+            if (body.mode != BodyMode::Dynamic) continue;
+            if (ready[sets.root(body.solverIndex)] && supported[sets.root(body.solverIndex)]) {
                 body.sleeping = true;
                 body.linearVelocity = glm::vec3{0.0f};
                 body.angularVelocity = glm::vec3{0.0f};
@@ -570,24 +654,25 @@ namespace york::engine::physics::detail {
     void simulateSubstep(std::vector<SolverBody> &bodies, glm::vec3 gravity,
                          float deltaTime, unsigned iterations, ContactCache &cache,
                          SolverDiagnostics &diagnostics, std::vector<SolverConstraint *> &constraints,
-                         Workers &workers, bool useSimd) {
+                         Workers &workers, bool useSimd, SubstepCache &scratch) {
         const bool hasCcd = std::any_of(bodies.begin(), bodies.end(), [](const SolverBody &entry) {
             return entry.body->mode == BodyMode::Dynamic && !entry.body->sleeping && entry.body->continuousCollision;
         });
-        for (std::size_t index = 0; index < bodies.size(); ++index)
-            bodies[index].body->solverIndex = static_cast<std::uint32_t>(index);
+        if (scratch.byBody.empty())
+            for (std::size_t index = 0; index < bodies.size(); ++index)
+                bodies[index].body->solverIndex = static_cast<std::uint32_t>(index);
         std::vector<PFrame> previousPoses;
         if (hasCcd) previousPoses.reserve(bodies.size());
         for (const SolverBody &entry : bodies) {
             if (hasCcd) previousPoses.push_back(entry.body->worldPose);
             integrateBody(*entry.body, gravity, deltaTime);
         }
-        const SuppressedPairs suppressed{constraints};
+        const SuppressedPairs suppressed{scratch, constraints};
         if (hasCcd) preventStaticTunneling(bodies, previousPoses, suppressed);
 
         const auto collisionStart = std::chrono::steady_clock::now();
         const CacheIndex cacheIndex{cache};
-        std::vector<Contact> contactsFound = findContacts(bodies, diagnostics, suppressed, workers, useSimd, cacheIndex);
+        std::vector<Contact> contactsFound = findContacts(bodies, diagnostics, suppressed, workers, useSimd, cacheIndex, scratch);
         const auto solveStart = std::chrono::steady_clock::now();
         diagnostics.collisionMilliseconds += std::chrono::duration<double, std::milli>(solveStart - collisionStart).count();
         diagnostics.contactPoints += contactsFound.size();
@@ -637,7 +722,7 @@ namespace york::engine::physics::detail {
         contactsFound.erase(activeEnd, contactsFound.end());
         const std::vector<float> targets = restitutionTargets(contactsFound);
         const std::vector<PreparedContact> prepared = prepareContacts(contactsFound);
-        if (!contactsFound.empty()) warmStart(contactsFound, cache, prepared);
+        if (!contactsFound.empty()) warmStart(contactsFound, cache, cacheIndex, prepared);
         for (SolverConstraint *constraint : constraints) {
             constraint->linearImpulse = glm::vec3{0.0f};
             constraint->angularImpulse = glm::vec3{0.0f};
@@ -646,8 +731,27 @@ namespace york::engine::physics::detail {
             constraint->motorImpulse = 0.0f;
             constraint->forceApplied = false;
         }
-        const auto prepareAll = [deltaTime](SolverConstraint *const *begin, SolverConstraint *const *end) {
-            for (; begin != end; ++begin) prepareConstraint(**begin, deltaTime);
+        // Preserve first-iteration ordering, including one-shot motor
+        // and spring impulses. Only joints with rows need later iterations.
+        const auto solveGroup = [&](const std::vector<SolverConstraint *> &group,
+                                    const std::vector<std::size_t> *indices) {
+            std::vector<SolverConstraint *> iterative;
+            iterative.reserve(group.size());
+            for (SolverConstraint *joint : group) {
+                prepareConstraint(*joint, deltaTime);
+                if (joint->rowCount != 0) iterative.push_back(joint);
+            }
+            for (unsigned iteration = 0; iteration < iterations; ++iteration) {
+                if (indices) {
+                    for (const std::size_t index : *indices)
+                        solveContactVelocity(contactsFound[index], prepared[index], targets[index]);
+                } else {
+                    for (std::size_t index = 0; index < contactsFound.size(); ++index)
+                        solveContactVelocity(contactsFound[index], prepared[index], targets[index]);
+                }
+                for (SolverConstraint *constraint : iteration == 0 ? group : iterative)
+                    solveConstraint(*constraint, deltaTime);
+            }
         };
         // Separate islands have no shared dynamic bodies. Static/kinematic
         // bodies are read-only in the velocity solver and can be shared safely.
@@ -673,26 +777,15 @@ namespace york::engine::physics::detail {
                 workers.parallelFor(islands.size(), [&](std::size_t begin, std::size_t end) {
                     for (std::size_t island = begin; island < end; ++island) {
                         const SolverIsland &group = islands[island];
-                        prepareAll(group.constraints.data(), group.constraints.data() + group.constraints.size());
-                        for (unsigned iteration = 0; iteration < iterations; ++iteration) {
-                            for (const std::size_t index : group.contacts)
-                                solveContactVelocity(contactsFound[index], prepared[index], targets[index]);
-                            for (SolverConstraint *constraint : group.constraints)
-                                solveConstraint(*constraint, deltaTime);
-                        }
+                        solveGroup(group.constraints, &group.contacts);
                     }
                 });
             } else {
-                prepareAll(constraints.data(), constraints.data() + constraints.size());
-                for (unsigned iteration = 0; iteration < iterations; ++iteration) {
-                    for (std::size_t index = 0; index < contactsFound.size(); ++index)
-                        solveContactVelocity(contactsFound[index], prepared[index], targets[index]);
-                    for (SolverConstraint *constraint : constraints)
-                        solveConstraint(*constraint, deltaTime);
-                }
+                solveGroup(constraints, nullptr);
             }
         }
         correctPositions(contactsFound);
+        holdGrips(bodies, contactsFound);
         contactsFound.insert(contactsFound.end(), dormant.begin(), dormant.end());
         cache = std::move(contactsFound);
         diagnostics.solverMilliseconds += std::chrono::duration<double, std::milli>(

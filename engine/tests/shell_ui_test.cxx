@@ -43,6 +43,16 @@ int main() {
         check(shell.setEnabled(ShellUi::KickNotice, true), "could not re-enable");
         shell.showKick("You were kicked", "behave");
         check(quads() > 0, "the kick notice did not draw");
+        // The default loading screen draws while shown, and a game can switch it off for good.
+        shell.setEnabled(ShellUi::KickNotice, false);
+        shell.setLoading(false, 0.0f, {});
+        check(quads() == 0, "the loading screen drew while hidden");
+        check(!shell.isForced(ShellUi::LoadingScreen), "the loading screen must be overridable");
+        shell.setLoading(true, 0.5f, "Loading assets (1 of 2)");
+        check(quads() > 0, "the default loading screen did not draw");
+        check(shell.setEnabled(ShellUi::LoadingScreen, false), "the loading screen could not be disabled");
+        shell.setLoading(true, 0.5f, "Loading assets (1 of 2)");
+        check(quads() == 0, "a disabled loading screen still drew");
         std::cout << "shell ui ok (panel " << open << " vertices)\n";
         return 0;
     } catch (const std::exception &error) {

@@ -16,9 +16,8 @@ layout(location = 8) in vec2 vMetricUv;
 layout(set = 0, binding = 1) uniform sampler2D shadowMap;
 // The sky's radiance; its mips are its blurred versions (image lighting).
 layout(set = 0, binding = 2) uniform sampler2D skyMap;
-// Standing water the weather has collected around the camera: r depth (m),
-// g height of the surface it lies on, b damp coverage, a 1 on a surface.
-layout(set = 0, binding = 3) uniform sampler2D puddleMap;
+
+#include "lighting.glsl"
 
 layout(set = 1, binding = 0) uniform sampler2D baseColorMap;
 layout(set = 1, binding = 1) uniform sampler2D metallicRoughnessMap;
@@ -53,8 +52,11 @@ layout(set = 1, binding = 5, std140) uniform MaterialParams {
 
 layout(push_constant) uniform ObjectTransform {
     mat4 model;
-    vec4 color; // per-object tint
+    vec4 color;  // per-object tint
+    vec4 params; // x roughness override, y stain absorbency (MeshParts; other draws have no stain)
 } objectTransform;
+
+#include "stain.glsl"
 
 layout(location = 0) out vec4 fragColor;
 // The image-lit (ambient) part of fragColor, for ambient occlusion to take
@@ -64,7 +66,6 @@ layout(location = 1) out vec4 ambientColor;
 // (octahedral), b roughness, a the share of image light it reflects.
 layout(location = 2) out vec4 surfaceOut;
 
-const float kPi = 3.14159265359;
 
 
 // ---- small hashes and noise (anti-tiling, weather) ----------------------
@@ -149,106 +150,11 @@ vec2 transformedUv(vec2 uv, UvTransform transformData) {
     return rotated + transformData.scaleOffset.zw;
 }
 
-float distributionGgx(float nDotH, float roughness) {
-    float alpha = roughness * roughness;
-    float alphaSquared = alpha * alpha;
-    float denominator = nDotH * nDotH * (alphaSquared - 1.0) + 1.0;
-    return alphaSquared / max(kPi * denominator * denominator, 1.0e-6);
-}
-
-float geometrySchlickGgx(float nDotDirection, float roughness) {
-    float k = (roughness + 1.0) * (roughness + 1.0) / 8.0;
-    return nDotDirection / max(nDotDirection * (1.0 - k) + k, 1.0e-6);
-}
-
-vec3 fresnelSchlick(float cosTheta, vec3 f0) {
-    return f0 + (1.0 - f0) * pow(clamp(1.0 - cosTheta, 0.0, 1.0), 5.0);
-}
-
-// Karis' analytic fit of the split-sum environment BRDF.
-vec2 environmentBrdf(float roughness, float nDotV) {
-    const vec4 c0 = vec4(-1.0, -0.0275, -0.572, 0.022);
-    const vec4 c1 = vec4(1.0, 0.0425, 1.04, -0.04);
-    vec4 r = roughness * c0 + c1;
-    float a004 = min(r.x * r.x, exp2(-9.28 * nDotV)) * r.x + r.y;
-    return vec2(-1.04, 1.04) * a004 + r.zw;
-}
-
 // Twelve points in a unit disc (Poisson), rotated per pixel.
 const vec2 kPoisson[12] = vec2[](
     vec2(-0.326, -0.406), vec2(-0.840, -0.074), vec2(-0.696, 0.457), vec2(-0.203, 0.621),
     vec2(0.962, -0.195), vec2(0.473, -0.480), vec2(0.519, 0.767), vec2(0.185, -0.893),
     vec2(0.507, 0.064), vec2(0.896, 0.412), vec2(-0.322, -0.933), vec2(-0.792, -0.598));
-
-// Four of those, one from each quadrant, for the shadow filter.
-const vec2 kPoisson4[4] = vec2[](
-    vec2(-0.840, -0.074), vec2(0.185, -0.893), vec2(0.962, -0.195), vec2(-0.203, 0.621));
-
-float shadowNoise() {
-    return fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));
-}
-
-// Visibility from cascade `c`, or -1 when the point is outside it.
-float cascadeShadow(int c, float normalDotLight, vec3 normal, float rotation) {
-    float texelWorld = ubo.cascadeParams[c].x;
-    // Normal offset: pushed off the surface by about a texel and a half so
-    // it never compares against its own rasterized depth.
-    vec3 offset = normal * texelWorld * 1.5 * (1.0 - 0.5 * normalDotLight);
-    vec4 lightSpace = ubo.cascadeViewProj[c] * vec4(vWorldPosition + offset, 1.0);
-    vec3 ndc = lightSpace.xyz / lightSpace.w;
-    if (ndc.z < 0.0 || ndc.z > 1.0 || any(greaterThan(abs(ndc.xy), vec2(0.97))))
-        return -1.0;
-    vec2 uv = vec2(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
-    float referenceDepth = ndc.z - 0.00005;
-    // A penumbra about 6 cm wide however fine the cascade, but never
-    // under a texel and a half.
-    vec2 atlasSize = vec2(textureSize(shadowMap, 0));
-    vec2 atlasTexel = 1.0 / atlasSize;
-    float radiusTexels = clamp(0.06 / texelWorld, 1.5, 6.0);
-    float s = sin(rotation), co = cos(rotation);
-    mat2 spin = mat2(co, s, -s, co);
-    // Four rotated taps, one per quadrant of the disc, each a gathered 2x2
-    // of depths compared and blended bilinearly: 16 comparisons in four
-    // fetches. The per-pixel rotation spreads them so the penumbra stays
-    // smooth at half the cost of eight.
-    float sum = 0.0;
-    vec2 inset = atlasTexel * 2.0;
-    for (int i = 0; i < 4; ++i) {
-        vec2 tap = clamp(uv + spin * kPoisson4[i] * radiusTexels * atlasTexel * 2.0, inset, vec2(1.0) - inset);
-        vec2 atlas = shadowAtlasUv(c, tap);
-        vec4 depths = textureGather(shadowMap, atlas, 0);
-        vec4 lit = step(vec4(referenceDepth), depths);
-        vec2 f = fract(atlas * atlasSize - 0.5);
-        sum += mix(mix(lit.w, lit.z, f.x), mix(lit.x, lit.y, f.x), f.y);
-    }
-    return sum / 4.0;
-}
-
-float sampleShadow(float normalDotLight, vec3 normal) {
-    if (ubo.counts.y == 0u)
-        return 1.0;
-    float rotation = shadowNoise() * 6.2831853;
-    // The sharpest cascade that holds the point; near its edge, fade into
-    // the next one so the change of resolution does not show as a line.
-    for (int c = 0; c < 4; ++c) {
-        float visibility = cascadeShadow(c, normalDotLight, normal, rotation);
-        if (visibility < 0.0)
-            continue;
-        vec4 lightSpace = ubo.cascadeViewProj[c] * vec4(vWorldPosition, 1.0);
-        float edge = max(abs(lightSpace.x), abs(lightSpace.y));
-        float blend = smoothstep(0.8, 0.95, edge);
-        if (blend > 0.0 && c < 3) {
-            float next = cascadeShadow(c + 1, normalDotLight, normal, rotation);
-            if (next >= 0.0)
-                visibility = mix(visibility, next, blend);
-        }
-        if (c == 3)
-            // Past the last cascade the shadow fades out rather than ending.
-            visibility = mix(visibility, 1.0, smoothstep(0.85, 0.97, edge));
-        return visibility;
-    }
-    return 1.0;
-}
 
 // Parallax occlusion mapping. The height field (1 = high) lives in the normal
 // map's alpha. Marches the view ray down through it in tangent space and
@@ -328,9 +234,12 @@ vec4 atlasSample(sampler2D tex, int layer, vec2 uv, vec2 dx, vec2 dy) {
     vec2 gy = dy * scale;
     // Past the border's depth a coarser mip would read the next cell.
     vec2 size = vec2(textureSize(tex, 0));
-    float lod = log2(max(max(length(gx * size), length(gy * size)), 1.0e-6));
-    if (lod > g.w) {
-        float k = exp2(g.w - lod);
+    vec2 horizontal = gx * size;
+    vec2 vertical = gy * size;
+    float footprint2 = max(dot(horizontal, horizontal), dot(vertical, vertical));
+    float maxFootprint = exp2(g.w);
+    if (footprint2 > maxFootprint * maxFootprint) {
+        float k = maxFootprint * inversesqrt(footprint2);
         gx *= k;
         gy *= k;
     }
@@ -395,7 +304,8 @@ void terrainSurface(vec3 Ng, out vec3 albedo, out vec3 normal, out float roughne
     vec3 P = vWorldPosition;
     vec3 dpx = dFdx(P);
     vec3 dpy = dFdy(P);
-    vec3 tri = pow(abs(Ng), vec3(4.0));
+    vec3 tri = Ng * Ng;
+    tri *= tri;
     tri /= max(tri.x + tri.y + tri.z, 1.0e-4);
     float slope = 1.0 - Ng.y;
     float flatness = 1.0 - smoothstep(0.10, 0.28, slope);
@@ -548,6 +458,8 @@ void main() {
 
     }
 
+    applyStain(vUv0, objectTransform.params.y, baseColor.rgb, roughness);
+
     if (material.unlit == 1u) {
         // Linear HDR radiance; exposure and tonemapping happen in the post pass.
         fragColor = vec4(baseColor.rgb + emissive, baseColor.a);
@@ -567,46 +479,30 @@ void main() {
     // further past the terminator, and shadow edges bleed red.
     const vec3 kSkinBlur = vec3(0.75, 0.45, 0.2);
     const vec3 kSkinWrap = vec3(0.45, 0.2, 0.1);
-    vec3 skinNr = normalize(mix(N, smoothN, kSkinBlur.r));
-    vec3 skinNg = normalize(mix(N, smoothN, kSkinBlur.g));
-    vec3 skinNb = normalize(mix(N, smoothN, kSkinBlur.b));
+    vec3 skinNr, skinNg, skinNb;
+    if (skin) {
+        skinNr = normalize(mix(N, smoothN, kSkinBlur.r));
+        skinNg = normalize(mix(N, smoothN, kSkinBlur.g));
+        skinNb = normalize(mix(N, smoothN, kSkinBlur.b));
+    }
     vec3 directLighting = vec3(0.0);
     for (uint index = 0u; index < ubo.counts.x; ++index) {
         LightData light = ubo.lights[index];
-        uint lightType = uint(max(light.positionType.w, 0.0) + 0.5);
         vec3 L;
-        float attenuation = 1.0;
-        if (lightType == 0u) {
-            L = normalize(light.directionRange.xyz);
-        } else {
-            vec3 toLight = light.positionType.xyz - vWorldPosition;
-            float distanceToLight = length(toLight);
-            if (distanceToLight <= 1.0e-5)
-                continue;
-            L = toLight / distanceToLight;
-            attenuation = 1.0 / max(distanceToLight * distanceToLight, 0.01);
-            float range = light.directionRange.w;
-            if (range > 0.0) {
-                float rangeFade = clamp(1.0 - distanceToLight / range, 0.0, 1.0);
-                attenuation *= rangeFade * rangeFade;
-            }
-            if (lightType == 2u) {
-                float coneCos = dot(normalize(vWorldPosition - light.positionType.xyz),
-                                    normalize(light.directionRange.xyz));
-                attenuation *= smoothstep(light.spotAndShadow.y, light.spotAndShadow.x, coneCos);
-            }
-        }
+        float attenuation;
+        if (!lightIncidence(light, vWorldPosition, L, attenuation))
+            continue;
 
         float rawNDotL = dot(N, L);
         float nDotL = max(rawNDotL, 0.0);
-        bool shadowLight = ubo.counts.y != 0u && index == ubo.counts.y - 1u;
+        bool shadowLight = isShadowLight(index);
         bool foliage = material.unlit == 2u;
         if (nDotL <= 0.0 && !foliage && !skin)
             continue;
         // One shadow lookup serves both the lit face and, for foliage, the
         // light through it. It leans toward the light, off whichever face
         // the light is on, so a leaf never shadows itself.
-        float visibility = shadowLight ? sampleShadow(abs(rawNDotL), rawNDotL < 0.0 ? -N : N) : 1.0;
+        float visibility = shadowLight ? sampleShadow(vWorldPosition, abs(rawNDotL), rawNDotL < 0.0 ? -N : N) : 1.0;
         // Thin double-sided surfaces (leaves, needles, grass blades) let
         // light through: lit from behind they glow with their own colour,
         // most of all looking toward the light.

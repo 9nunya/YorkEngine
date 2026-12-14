@@ -2,6 +2,7 @@
 #define YORK_PHYSICS_COLLISION_HXX
 
 #include <cstddef>
+#include <span>
 #include <utility>
 #include <vector>
 
@@ -34,7 +35,8 @@ namespace york::engine::physics::detail {
     [[nodiscard]] bool overlaps(const Aabb &a, const Aabb &b);
     // Candidate pairs index the input body array and are returned in stable order.
     [[nodiscard]] std::vector<std::pair<std::size_t, std::size_t>>
-    candidatePairs(const std::vector<RigidBody *> &bodies, bool useSimd = false, bool includeStaticPairs = true);
+    candidatePairs(const std::vector<RigidBody *> &bodies, bool useSimd = false, bool includeStaticPairs = true,
+                   std::span<const std::span<const Aabb>> colliderBounds = {});
     [[nodiscard]] bool simdBroadphaseAvailable() noexcept;
 
     struct ShapeContact {
@@ -49,7 +51,8 @@ namespace york::engine::physics::detail {
                                  ShapeContact &contact);
 
     // Append contacts for all eligible collider pairs in two bodies.
-    void contacts(RigidBody &a, RigidBody &b, std::vector<Contact> &output);
+    void contacts(RigidBody &a, RigidBody &b, std::vector<Contact> &output,
+                  std::span<const Aabb> boundsA = {}, std::span<const Aabb> boundsB = {});
 }
 
 #endif // YORK_PHYSICS_COLLISION_HXX

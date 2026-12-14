@@ -232,6 +232,7 @@ namespace york::engine {
             else if (key == "AnchorPoint") pushVector2(state, object.anchorPoint());
             else if (key == "Visible") lua_pushboolean(state, object.visible());
             else if (key == "ZIndex") lua_pushnumber(state, object.zIndex());
+            else if (key == "Rotation") lua_pushnumber(state, object.rotation());
             else if (key == "LayoutOrder") lua_pushnumber(state, object.layoutOrder());
             else if (key == "ClipsDescendants") lua_pushboolean(state, object.clipsDescendants());
             else if (key == "Active") lua_pushboolean(state, object.active());
@@ -270,6 +271,7 @@ namespace york::engine {
                 else if (key == "AnchorPoint") object.setAnchorPoint(checkVector2(state, index));
                 else if (key == "Visible") object.setVisible(luaL_checkboolean(state, index));
                 else if (key == "ZIndex") object.setZIndex(static_cast<int>(checkFinite(state, index, "ZIndex")));
+                else if (key == "Rotation") object.setRotation(checkFinite(state, index, "Rotation"));
                 else if (key == "LayoutOrder")
                     object.setLayoutOrder(static_cast<int>(checkFinite(state, index, "LayoutOrder")));
                 else if (key == "ClipsDescendants") object.setClipsDescendants(luaL_checkboolean(state, index));

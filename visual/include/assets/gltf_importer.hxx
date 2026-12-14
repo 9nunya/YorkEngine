@@ -1,7 +1,10 @@
 #ifndef YORK_GLTF_IMPORTER_HXX
 #define YORK_GLTF_IMPORTER_HXX
 
+#include <cstddef>
 #include <filesystem>
+#include <span>
+#include <string_view>
 
 #include "types/scene_data.hxx"
 
@@ -12,6 +15,8 @@ namespace york::assets {
         [[nodiscard]] types::VisualAssetBundle load(
             const std::filesystem::path &path,
             float aspectRatio = 4.0f / 3.0f) const;
+        [[nodiscard]] types::VisualAssetBundle loadGlb(
+            std::span<const std::byte> bytes, std::string_view name) const;
     };
 }
 

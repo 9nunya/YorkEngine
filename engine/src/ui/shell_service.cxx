@@ -8,10 +8,11 @@
 
 namespace york::engine {
     namespace {
-        constexpr std::array<ShellUiInfo, 3> kInfos{{
+        constexpr std::array<ShellUiInfo, 4> kInfos{{
             {ShellUi::DebugPanel, "DebugPanel", true, "F9 panel: client output, warnings, errors, network."},
             {ShellUi::KickNotice, "KickNotice", false, "Shown when the server kicks or drops this player."},
             {ShellUi::ErrorNotice, "ErrorNotice", false, "Toast for errors the server reports to this player."},
+            {ShellUi::LoadingScreen, "LoadingScreen", false, "Default loading screen while the engine boots. Switch it off to draw your own."},
         }};
         constexpr float kRowHeight = 15.0f;
         constexpr float kHeader = 26.0f;
@@ -59,9 +60,10 @@ namespace york::engine {
     ShellService::ShellService(UiService &ui, DebugLog &log, NetworkService *network)
         : Service{"ShellService"}, ui_{ui}, log_{log}, network_{network} {
         root_ = std::make_unique<Instance>();
-        for (auto &flag : enabled_) flag = true;
+        enabledBits_.store((1u << static_cast<unsigned>(ShellUi::Count)) - 1u);
         buildPanel();
         buildNotice();
+        buildLoading();
         ui_.addExternalRoot(*root_);
     }
 
@@ -74,7 +76,9 @@ namespace york::engine {
 
     bool ShellService::setEnabled(const ShellUi which, const bool enabled) {
         if (isForced(which) && !enabled) return false;
-        enabled_[static_cast<std::size_t>(which)] = enabled;
+        const std::uint32_t bit = 1u << static_cast<unsigned>(which);
+        if (enabled) enabledBits_.fetch_or(bit, std::memory_order_acq_rel);
+        else enabledBits_.fetch_and(~bit, std::memory_order_acq_rel);
         if (!enabled && which == ShellUi::KickNotice && noticeGui_) noticeGui_->setEnabled(false);
         if (!enabled && which == ShellUi::ErrorNotice && toastGui_) toastGui_->setEnabled(false);
         return true;
@@ -188,9 +192,11 @@ namespace york::engine {
         if (tab_ == 1) {
             text = network_ ? network_->describe() : "No network service.";
         } else {
-            char line[160];
-            std::snprintf(line, sizeof line, "%.0f fps   %.2f ms/frame\nSurface %.0f x %.0f   scale %.2f\nLog lines retained %zu\n",
-                          fps_, fps_ > 0 ? 1000.0f / fps_ : 0.0f, ui_.surfaceSize().x, ui_.surfaceSize().y, ui_.contentScale(), all_.size());
+            char line[224];
+            std::snprintf(line, sizeof line, "%.0f fps   %.2f ms/frame\nWindow %.0f x %.0f pt   UI scale %.2fx\nOutput %.0f x %.0f px   Scene %u x %u px\nLog lines retained %zu\n",
+                          fps_, fps_ > 0 ? 1000.0f / fps_ : 0.0f, ui_.surfaceSize().x, ui_.surfaceSize().y, ui_.contentScale(),
+                          ui_.surfaceSize().x * ui_.contentScale(), ui_.surfaceSize().y * ui_.contentScale(),
+                          sceneWidth_, sceneHeight_, all_.size());
             text = line;
             text += "\nF9 closes this panel. The Output tab filters by level; the wheel scrolls.";
         }
@@ -243,6 +249,44 @@ namespace york::engine {
         toastText_->setTextXAlignment(ui::TextXAlignment::Left);
         toastText_->setTextYAlignment(ui::TextYAlignment::Top);
         toastText_->setTextWrapped(true);
+    }
+
+    // ---- loading screen ----------------------------------------------------------------
+    void ShellService::buildLoading() {
+        loadingGui_ = add<ScreenGui>(*root_, "LoadingScreen");
+        loadingGui_->setDisplayOrder(950'000);
+        loadingGui_->setEnabled(false);
+        auto *back = add<Frame>(*loadingGui_, "Back");
+        place(*back, ui::UDim2::fromOffset(0, 0), ui::UDim2::fromScale(1, 1));
+        style(*back, kDark, 0.0);
+        back->setActive(true);   // the game behind it is not ready to be clicked
+        auto *title = add<TextLabel>(*back, "Title");
+        title->setAnchorPoint({0.5f, 0.5f});
+        place(*title, ui::UDim2::fromScale(0.5f, 0.46f), ui::UDim2::fromOffset(480.0f, 36.0f));
+        label(*title, kWhite, 26);
+        title->setText("Loading");
+        auto *track = add<Frame>(*back, "Track");
+        track->setAnchorPoint({0.5f, 0.5f});
+        place(*track, ui::UDim2::fromScale(0.5f, 0.52f), ui::UDim2::fromOffset(320.0f, 6.0f));
+        style(*track, {0.18f, 0.18f, 0.22f}, 0.0);
+        loadingFill_ = add<Frame>(*track, "Fill");
+        place(*loadingFill_, ui::UDim2::fromOffset(0, 0), ui::UDim2::fromScale(0.0f, 1.0f));
+        style(*loadingFill_, kAccent, 0.0);
+        loadingStage_ = add<TextLabel>(*back, "Stage");
+        loadingStage_->setAnchorPoint({0.5f, 0.5f});
+        place(*loadingStage_, ui::UDim2::fromScale(0.5f, 0.56f), ui::UDim2::fromOffset(480.0f, 22.0f));
+        label(*loadingStage_, kGray, 14);
+    }
+
+    void ShellService::setLoading(const bool show, const float progress, const std::string &stage) {
+        const bool visible = show && isEnabled(ShellUi::LoadingScreen);
+        if (loadingGui_->enabled() != visible) loadingGui_->setEnabled(visible);
+        if (!visible) return;
+        loadingFill_->setSize(ui::UDim2::fromScale(std::clamp(progress, 0.0f, 1.0f), 1.0f));
+        if (stage != loadingStageText_) {
+            loadingStageText_ = stage;
+            loadingStage_->setText(stage);
+        }
     }
 
     void ShellService::showKick(const std::string &title, const std::string &message) {

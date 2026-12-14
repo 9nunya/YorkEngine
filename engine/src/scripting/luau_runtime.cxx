@@ -17,6 +17,8 @@
 #include "engine/scripting/detail/graphics_bridge.hxx"
 #include "engine/scripting/detail/network_bridge.hxx"
 #include "engine/scripting/detail/shell_bridge.hxx"
+#include "engine/scripting/detail/loading_bridge.hxx"
+#include "engine/scripting/detail/asset_bridge.hxx"
 #include "engine/scripting/detail/window_bridge.hxx"
 
 #include <algorithm>
@@ -258,6 +260,8 @@ namespace york::engine {
             // still exists, then finalize userdata while the Instance bridge lives.
             inputBridge.reset();
             networkBridge.reset();
+            loadingBridge.reset();
+            assetBridge.reset();
             audioBridge.reset();
             animationBridge.reset();
             uiBridge.reset();
@@ -725,6 +729,27 @@ namespace york::engine {
             scripting::detail::installShellService(state, service);
         }
 
+        void setLoading(LoadingService &service) {
+            if (!bridge)
+                throw std::logic_error("Luau Loading requires a World-backed runtime");
+            if (sealed)
+                throw std::logic_error("game services must be published before the first script executes");
+            loadingBridge = std::make_unique<LoadingBridge>(state, service,
+                [this](int reference, const scripting::detail::PushArguments &arguments) { return invoke(reference, arguments); });
+            loadingBridge->install();
+        }
+
+        void setAssets(AssetService &service) {
+            if (!bridge || !tasks)
+                throw std::logic_error("Luau Assets requires a World-backed runtime");
+            if (sealed)
+                throw std::logic_error("game services must be published before the first script executes");
+            assetBridge = std::make_unique<AssetBridge>(state, service,
+                [this](int reference, const scripting::detail::PushArguments &arguments) { return invoke(reference, arguments); },
+                *tasks);
+            assetBridge->install();
+        }
+
         void setNetwork(NetworkService &service) {
             if (!bridge || !tasks)
                 throw std::logic_error("Luau networking requires a World-backed runtime");
@@ -1143,6 +1168,8 @@ namespace york::engine {
         std::unique_ptr<InputServiceBridge> inputBridge;
         std::unique_ptr<AudioServiceBridge> audioBridge;
         std::unique_ptr<NetworkBridge> networkBridge;
+        std::unique_ptr<LoadingBridge> loadingBridge;
+        std::unique_ptr<AssetBridge> assetBridge;
         std::unique_ptr<AnimationBridge> animationBridge;
         std::unique_ptr<UiBridge> uiBridge;
         std::unique_ptr<scripting::detail::TaskScheduler> tasks;
@@ -1251,6 +1278,8 @@ namespace york::engine {
     }
 
     void LuauRuntime::setShell(ShellService &service) { impl_->setShell(service); }
+    void LuauRuntime::setLoading(LoadingService &service) { impl_->setLoading(service); }
+    void LuauRuntime::setAssets(AssetService &service) { impl_->setAssets(service); }
 
     void LuauRuntime::setNetwork(NetworkService &service) { impl_->setNetwork(service); }
 
@@ -1362,6 +1391,8 @@ namespace york::engine {
         if (impl_->inputBridge) append(impl_->inputBridge->takeDiagnostics());
         if (impl_->audioBridge) append(impl_->audioBridge->takeDiagnostics());
         if (impl_->networkBridge) append(impl_->networkBridge->takeDiagnostics());
+        if (impl_->loadingBridge) append(impl_->loadingBridge->takeDiagnostics());
+        if (impl_->assetBridge) append(impl_->assetBridge->takeDiagnostics());
         if (impl_->animationBridge) append(impl_->animationBridge->takeDiagnostics());
         if (impl_->uiBridge) append(impl_->uiBridge->takeDiagnostics());
         if (impl_->tasks) append(impl_->tasks->takeDiagnostics());

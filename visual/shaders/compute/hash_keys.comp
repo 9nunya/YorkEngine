@@ -1,0 +1,25 @@
+#version 450
+
+// Spatial hash, step 1 (compute/spatial_hash.hxx): each point's bucket as a
+// sort key, its index as the value.
+layout(local_size_x = 256) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer Points { vec4 points[]; };
+layout(std430, set = 0, binding = 1) writeonly buffer Keys { uint keys[]; };
+layout(std430, set = 0, binding = 2) writeonly buffer Values { uint values[]; };
+
+layout(push_constant) uniform Push {
+    uint count;
+    uint bucketMask;
+    float cellSize;
+} p;
+
+#include "compute/spatial_hash.glsl"
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= p.count)
+        return;
+    keys[i] = hashBucket(hashCell(points[i].xyz, p.cellSize), p.bucketMask);
+    values[i] = i;
+}

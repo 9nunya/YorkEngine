@@ -144,7 +144,29 @@ void main() {
     float roughness = clamp(mix(c.albedo.w, 0.65, dryness), 0.02, 1.0);
     float opacity = clamp(c.absorption.w, 0.0, 1.0);
 
+    // Refraction: the surface under the film seen through its top (index
+    // about 1.33 for every liquid here), bent where the top tilts (its
+    // meniscus, its ripples). The view ray refracted at the top meets the
+    // bed a film's depth down; that point is looked up in the scene copy.
     vec3 under = texture(sceneColor, vUv).rgb;
+    if (dryness < 1.0) {
+        vec3 bent = refract(-V, N, 1.0 / 1.33);
+        vec3 straight = refract(-V, ng, 1.0 / 1.33);
+        float down = max(-dot(bent, ng), 0.05);
+        float downStraight = max(-dot(straight, ng), 0.05);
+        // From the top of the film, a film's depth down to the bed.
+        vec3 top = p + ng * t;
+        vec3 shift = (top + bent * (t / down)) - (top + straight * (t / downStraight));
+        vec4 clip = ubo.projection * ubo.view * vec4(p + shift * (1.0 - dryness), 1.0);
+        if (clip.w > 0.0) {
+            vec2 ndc = clip.xy / clip.w;
+            vec2 bentUv = vec2(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+            // Only where the bent ray lands on the film's own surface (not
+            // past a pool's edge onto something nearer).
+            if (abs(worldAt(bentUv).y - p.y) < 0.02 + 4.0 * t)
+                under = texture(sceneColor, bentUv).rgb;
+        }
+    }
     vec3 soaked = under * (1.0 - 0.6 * c.dried.w * (1.0 - dryness));
 
     bool hasSky = c.sunColor.w > 0.0;

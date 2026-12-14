@@ -59,6 +59,10 @@ namespace york::render {
         // the std140 material parameter block.
         [[nodiscard]] inline const vk::raii::DescriptorSetLayout &getMaterialDescriptorSetLayout() const
             { return materialDescriptorSetLayout_; }
+        // Set 2 of the lit programs: the part's stain atlas (StainAtlases,
+        // stain.glsl), binding 0 colour and coverage, binding 1 wetness.
+        [[nodiscard]] inline const vk::raii::DescriptorSetLayout &getStainDescriptorSetLayout() const
+            { return stainDescriptorSetLayout_; }
         // Built-in depth-only program used to render the light-space shadow map.
         [[nodiscard]] inline const vk::raii::Pipeline &getShadowPipeline() const
             { return shadowPipeline_; }
@@ -68,15 +72,15 @@ namespace york::render {
         [[nodiscard]] inline const vk::raii::Pipeline &getInstancedShadowPipeline() const
             { return instancedShadowPipeline_; }
         // The lean grass/foliage fragment variant of the instanced pipeline.
-        [[nodiscard]] inline const vk::raii::Pipeline &getGrassPipeline() const
-            { return grassPipeline_; }
+        [[nodiscard]] inline const vk::raii::Pipeline &getGrassPipeline(bool opaque) const
+            { return opaque ? opaqueGrassPipeline_ : grassPipeline_; }
         // Transform-instanced vegetation (far trees) shaded by the lean
         // grass.frag instead of the hero standard.frag.
         [[nodiscard]] inline const vk::raii::Pipeline &getFoliagePipeline() const
             { return foliagePipeline_; }
         // Grass clumps into a shadow cascade (shadow layout).
-        [[nodiscard]] inline const vk::raii::Pipeline &getGrassShadowPipeline() const
-            { return grassShadowPipeline_; }
+        [[nodiscard]] inline const vk::raii::Pipeline &getGrassShadowPipeline(bool opaque) const
+            { return opaque ? opaqueGrassShadowPipeline_ : grassShadowPipeline_; }
         [[nodiscard]] inline const vk::raii::PipelineLayout &getShadowPipelineLayout() const
             { return shadowPipelineLayout_; }
         // A compiled engine shader by file name ("vignette.frag"), for passes
@@ -97,9 +101,18 @@ namespace york::render {
         void setShaderProvider(std::function<std::optional<std::vector<uint32_t>>(std::string_view)> provider) {
             shaderProvider_ = std::move(provider);
         }
+        // What the pipeline loads shaders from, for anything that builds its
+        // own (a compute::Context): the packed game's SPIR-V or the directory.
+        [[nodiscard]] const std::function<std::optional<std::vector<uint32_t>>(std::string_view)> &
+        shaderProvider() const noexcept { return shaderProvider_; }
+        [[nodiscard]] const std::filesystem::path &shaderDirectory() const noexcept { return shaderDirectory_; }
+        // Picks the colour and depth formats (cheap). initialize() does it too, so
+        // calling this first only lets the swapchain exist before the slow part.
+        void prepareFormats();
         void initialize();
 
     private:
+        bool formatsPrepared_{false};
         void selectColorFormat();
         void selectDepthFormat();
         void createShaderModules();
@@ -120,6 +133,7 @@ namespace york::render {
         std::vector<CompiledShader> shaders_;
         vk::raii::DescriptorSetLayout descriptorSetLayout_{nullptr};
         vk::raii::DescriptorSetLayout materialDescriptorSetLayout_{nullptr};
+        vk::raii::DescriptorSetLayout stainDescriptorSetLayout_{nullptr};
         vk::raii::PipelineLayout pipelineLayout_{nullptr};
         vk::raii::PipelineLayout shadowPipelineLayout_{nullptr};
         types::UniformRegistry &uniformRegistry_;
@@ -129,6 +143,8 @@ namespace york::render {
         vk::raii::Pipeline shadowPipeline_{nullptr};
         vk::raii::Pipeline instancedPipeline_{nullptr};
         vk::raii::Pipeline grassPipeline_{nullptr};
+        vk::raii::Pipeline opaqueGrassPipeline_{nullptr};
+        vk::raii::Pipeline opaqueGrassShadowPipeline_{nullptr};
         vk::raii::Pipeline foliagePipeline_{nullptr};
         vk::raii::Pipeline grassShadowPipeline_{nullptr};
         vk::raii::Pipeline instancedShadowPipeline_{nullptr};

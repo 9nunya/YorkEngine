@@ -81,6 +81,8 @@ tools/.elevenlabs_key
 *.md
 !/README.md
 !/lsp/README.md
+!/engine/assets/vegetation/README.md
+!/visual/GRAPHICS_REVIEW.md
 imgui.ini
 cmake-build-*/
 .barstool/

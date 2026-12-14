@@ -45,16 +45,23 @@ vec3 windOffset(vec3 world, vec3 origin, vec4 params) {
     vec3 along = wind / speed;
     vec3 across = vec3(-along.z, 0.0, along.x);
     float time = ubo.moonParams.w;
+#ifdef INSTANCE_WIND
+    float gust = inWind.x;
+    float phase = inWind.y;
+    float rock = inWind.z;
+#else
     float gustiness = ubo.wind.w;
     float phase = windHash(origin.xz) * 6.2831853;
     float gust = windGust(origin.xz, wind, time, gustiness);
+
+    float frequency = params.w > 0.0 ? params.w : 0.35;
+    float rock = sin(time * 6.2831853 * frequency + phase) * 0.35 + sin(time * 6.2831853 * frequency * 2.3 + phase * 1.7) * 0.12;
+#endif
 
     // The whole plant: a lean that follows the gusts, plus rocking about it
     // at its own frequency, bending more toward the top.
     float t = clamp((world.y - origin.y) / height, 0.0, 1.2);
     float bend = t * t;
-    float frequency = params.w > 0.0 ? params.w : 0.35;
-    float rock = sin(time * 6.2831853 * frequency + phase) * 0.35 + sin(time * 6.2831853 * frequency * 2.3 + phase * 1.7) * 0.12;
     float sway = params.x * speed * bend * (gust + rock * (0.4 + gust * 0.6));
     vec3 offset = along * sway + across * (params.x * speed * bend * rock * 0.35);
     // Bent things get shorter: keep the length roughly.

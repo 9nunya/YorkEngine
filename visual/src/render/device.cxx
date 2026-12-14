@@ -29,15 +29,26 @@ static VKAPI_ATTR vk::Bool32 VKAPI_CALL debugCallback(const vk::DebugUtilsMessag
 
 namespace york::render {
     Device::Device(const platform::Window &window)
-        : context_{requireVulkanProcAddr()}, window_{window} {}
+        : context_{requireVulkanProcAddr()}, window_{&window} {}
+
+    Device::Device()
+        : context_{requireVulkanProcAddr()} {}
+
+    const platform::Window &Device::getWindow() const {
+        if (window_ == nullptr)
+            throw std::logic_error("a headless device has no window");
+        return *window_;
+    }
 
     Device::~Device() = default;
 
     std::vector<const char *> Device::getRequiredInstanceExtensions() const {
-        uint32_t glfwExtensionCount = 0;
-        const char **glfwExtensions = glfwGetRequiredInstanceExtensions(&glfwExtensionCount);
-
-        std::vector extensions(glfwExtensions, glfwExtensions + glfwExtensionCount);
+        std::vector<const char *> extensions;
+        if (window_ != nullptr) {
+            uint32_t glfwExtensionCount = 0;
+            const char **glfwExtensions = glfwGetRequiredInstanceExtensions(&glfwExtensionCount);
+            extensions.assign(glfwExtensions, glfwExtensions + glfwExtensionCount);
+        }
         if (validationEnabled_)
             extensions.push_back(vk::EXTDebugUtilsExtensionName);
 
@@ -50,14 +61,17 @@ namespace york::render {
         return extensions;
     }
 
-    static std::vector<const char *> requiredDeviceExtensions = {
-        vk::KHRSwapchainExtensionName,
+    std::vector<const char *> Device::requiredDeviceExtensions() const {
+        std::vector<const char *> extensions;
+        if (window_ != nullptr)
+            extensions.push_back(vk::KHRSwapchainExtensionName);
 #if defined(__APPLE__)
-        VK_KHR_PORTABILITY_SUBSET_EXTENSION_NAME
+        extensions.push_back(VK_KHR_PORTABILITY_SUBSET_EXTENSION_NAME);
 #endif
-    };
+        return extensions;
+    }
 
-    bool Device::isDeviceSuitable(vk::raii::PhysicalDevice const &physicalDevice) {
+    bool Device::isDeviceSuitable(vk::raii::PhysicalDevice const &physicalDevice) const {
         // Check if the physicalDevice supports the Vulkan 1.3 API version
         bool supportsVulkan1_3 = physicalDevice.getProperties().apiVersion >= vk::ApiVersion13;
 
@@ -69,8 +83,9 @@ namespace york::render {
 
         // Check if all required physicalDevice extensions are available
         auto availableDeviceExtensions = physicalDevice.enumerateDeviceExtensionProperties();
+        const auto required = requiredDeviceExtensions();
         bool supportsAllRequiredExtensions =
-                std::ranges::all_of(requiredDeviceExtensions,
+                std::ranges::all_of(required,
                                     [&availableDeviceExtensions](auto const &requiredDeviceExtension) {
                                         return std::ranges::any_of(availableDeviceExtensions,
                                                                    [requiredDeviceExtension](
@@ -194,9 +209,12 @@ namespace york::render {
         // find the index of the first queue family that supports graphics
         const std::vector<vk::QueueFamilyProperties> queueFamilyProperties = physicalDevice_.getQueueFamilyProperties();
 
+        // Graphics queues must also take compute (the fluid and soft-body
+        // simulations dispatch on the same queue), and present when windowed.
+        constexpr auto wanted = vk::QueueFlagBits::eGraphics | vk::QueueFlagBits::eCompute;
         for (uint32_t i = 0; i < queueFamilyProperties.size(); i++)
-            if ((queueFamilyProperties[i].queueFlags & vk::QueueFlagBits::eGraphics) &&
-                    physicalDevice_.getSurfaceSupportKHR(i, *surface_))
+            if ((queueFamilyProperties[i].queueFlags & wanted) == wanted &&
+                    (window_ == nullptr || physicalDevice_.getSurfaceSupportKHR(i, *surface_)))
                     return i;
         return ~0;
     }
@@ -259,17 +277,62 @@ namespace york::render {
                 .queueCount = 1,
                 .pQueuePriorities = &queuePriority,
             });
+        // Timeline semaphores let compute readbacks be polled without a fence
+        // per slot; enabled when present (core in 1.2, MoltenVK has them).
+        featureChain.get<vk::PhysicalDeviceFeatures2>().features.shaderStorageImageExtendedFormats =
+            capabilities_.storageImageExtendedFormats;
+        featureChain.get<vk::PhysicalDeviceFeatures2>().features.independentBlend = capabilities_.independentBlend;
+        featureChain.get<vk::PhysicalDeviceFeatures2>().features.drawIndirectFirstInstance =
+            capabilities_.drawIndirectFirstInstance;
+        vk::PhysicalDeviceVulkan12Features vulkan12{};
+        vulkan12.timelineSemaphore = capabilities_.timelineSemaphore;
+        vulkan12.pNext = featureChain.get<vk::PhysicalDeviceVulkan13Features>().pNext;
+        featureChain.get<vk::PhysicalDeviceVulkan13Features>().pNext = &vulkan12;
+        const auto extensions = requiredDeviceExtensions();
         vk::DeviceCreateInfo deviceCreateInfo{
             .pNext = &featureChain.get<vk::PhysicalDeviceFeatures2>(),
             .queueCreateInfoCount = static_cast<uint32_t>(queueCreateInfos.size()),
             .pQueueCreateInfos = queueCreateInfos.data(),
-            .enabledExtensionCount = static_cast<uint32_t>(requiredDeviceExtensions.size()),
-            .ppEnabledExtensionNames = requiredDeviceExtensions.data()
+            .enabledExtensionCount = static_cast<uint32_t>(extensions.size()),
+            .ppEnabledExtensionNames = extensions.data()
         };
 
         device_ = vk::raii::Device(physicalDevice_, deviceCreateInfo);
         queue_ = vk::raii::Queue(device_, gQueueIndex, 0);
         transferQueue_ = vk::raii::Queue(device_, transferQueueIndex, 0);
+    }
+
+    void Device::queryCapabilities() {
+        const auto chain = physicalDevice_.getProperties2<vk::PhysicalDeviceProperties2,
+                                                          vk::PhysicalDeviceVulkan11Properties>();
+        const auto &properties = chain.get<vk::PhysicalDeviceProperties2>().properties;
+        const auto &v11 = chain.get<vk::PhysicalDeviceVulkan11Properties>();
+        const bool computeSubgroups = static_cast<bool>(v11.subgroupSupportedStages & vk::ShaderStageFlagBits::eCompute);
+        capabilities_.subgroupSize = computeSubgroups ? v11.subgroupSize : 0;
+        capabilities_.subgroupArithmetic = computeSubgroups &&
+            static_cast<bool>(v11.subgroupSupportedOperations & vk::SubgroupFeatureFlagBits::eArithmetic);
+        capabilities_.subgroupBallot = computeSubgroups &&
+            static_cast<bool>(v11.subgroupSupportedOperations & vk::SubgroupFeatureFlagBits::eBallot);
+        capabilities_.subgroupShuffle = computeSubgroups &&
+            static_cast<bool>(v11.subgroupSupportedOperations & vk::SubgroupFeatureFlagBits::eShuffle);
+        capabilities_.timestampPeriodNs = properties.limits.timestampPeriod;
+        capabilities_.maxComputeSharedMemory = properties.limits.maxComputeSharedMemorySize;
+        capabilities_.maxComputeWorkGroupInvocations = properties.limits.maxComputeWorkGroupInvocations;
+        const auto families = physicalDevice_.getQueueFamilyProperties();
+        for (const auto &family : families)
+            if ((family.queueFlags & vk::QueueFlagBits::eCompute) && family.timestampValidBits > 0)
+                capabilities_.timestampsOnCompute = true;
+        const auto features = physicalDevice_.getFeatures2<vk::PhysicalDeviceFeatures2,
+                                                           vk::PhysicalDeviceVulkan12Features>();
+        capabilities_.timelineSemaphore = features.get<vk::PhysicalDeviceVulkan12Features>().timelineSemaphore;
+        capabilities_.storageImageExtendedFormats =
+            features.get<vk::PhysicalDeviceFeatures2>().features.shaderStorageImageExtendedFormats;
+        capabilities_.independentBlend = features.get<vk::PhysicalDeviceFeatures2>().features.independentBlend;
+        capabilities_.drawIndirectFirstInstance =
+            features.get<vk::PhysicalDeviceFeatures2>().features.drawIndirectFirstInstance;
+        LOG_INFO("compute: subgroup {} (arith {}, ballot {}, shuffle {}), shared {} B, timeline {}",
+                 capabilities_.subgroupSize, capabilities_.subgroupArithmetic, capabilities_.subgroupBallot,
+                 capabilities_.subgroupShuffle, capabilities_.maxComputeSharedMemory, capabilities_.timelineSemaphore);
     }
 
     void Device::createTransientCommandPool() {
@@ -301,14 +364,22 @@ namespace york::render {
 
         pickPhysicalDevice();
 
-        // setup surface
-        VkSurfaceKHR rawSurface = VK_NULL_HANDLE;
-        const VkResult surfaceResult = glfwCreateWindowSurface(
-            *instance_, window_.nativeHandle(), nullptr, &rawSurface);
-        if (surfaceResult != VK_SUCCESS)
-            throw std::runtime_error("Failed to create the GLFW Vulkan surface.");
-        surface_ = vk::raii::SurfaceKHR{instance_, rawSurface};
+        // setup surface (windowed only)
+        if (window_ != nullptr) {
+            VkSurfaceKHR rawSurface = VK_NULL_HANDLE;
+            VkResult surfaceResult = VK_ERROR_INITIALIZATION_FAILED;
+            // The surface attaches a Metal layer to the window's view, which
+            // AppKit only allows from the thread that owns the window. A boot
+            // thread hands it to the main thread.
+            window_->runOnMainThread([&] {
+                surfaceResult = glfwCreateWindowSurface(*instance_, window_->nativeHandle(), nullptr, &rawSurface);
+            });
+            if (surfaceResult != VK_SUCCESS)
+                throw std::runtime_error("Failed to create the GLFW Vulkan surface.");
+            surface_ = vk::raii::SurfaceKHR{instance_, rawSurface};
+        }
 
+        queryCapabilities();
         createLogicalDevice();
         createTransientCommandPool();
         // Only now is it safe for destructors to wait on the queue. A throw

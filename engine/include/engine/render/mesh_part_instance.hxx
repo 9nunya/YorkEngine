@@ -3,6 +3,7 @@
 
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -55,10 +56,6 @@ namespace york::engine {
         // Closest deformed surface vertex to a world point, and its world frame.
         [[nodiscard]] std::optional<uint32_t> closestSkinVertex(glm::vec3 point);
         [[nodiscard]] PFrame skinVertexWorldPFrame(uint32_t vertex);
-        // Paint a soft, persistent tint on the current skin surface. The tint
-        // is stored per mesh instance and follows subsequent deformations.
-        void paintSkin(glm::vec3 worldPoint, float radius, glm::vec3 tint, float strength);
-        void clearSkinPaint();
         // Hides this skin wherever `garment` (a skinned part on the same
         // skeleton, so sharing this bind space) covers it: a vertex is
         // covered when the line along its normal crosses a garment triangle
@@ -119,7 +116,45 @@ namespace york::engine {
         void resetCloth();
         void stepCloth(float deltaSeconds);
 
+        // ---- Stains --------------------------------------------------------
+        // Lays a stain (blood, mud, water) into this part's UV-space stain
+        // atlas, which the renderer keeps per part and samples at uv0: a soft
+        // patch `radius` metres around `worldPoint` of linear albedo `color`,
+        // adding `amount` (0..1) coverage at its centre, `wetness` (0..1)
+        // wet. The point is taken into the part's model space now, so the
+        // stain stays where it landed as the part moves or deforms. On a
+        // skinned part it is moved onto the nearest surface vertex. Queued
+        // until the next rendered frame takes it (takeStains). Ignored while
+        // StainResolution is 0.
+        void stain(glm::vec3 worldPoint, float radius, glm::vec3 color, float amount = 1.0f, float wetness = 1.0f);
+        // Wipes the atlas (and anything still queued) on the next frame.
+        void clearStains();
+        // Unique, nonzero once the part was first stained; 0 before.
+        [[nodiscard]] uint64_t stainSurface() const noexcept { return stainSurface_; }
+        // Atlas edge in texels: 512 for a skinned part and 256 otherwise
+        // unless set; 0 turns stains off for the part.
+        [[nodiscard]] uint32_t stainResolution() const noexcept;
+        void setStainResolution(uint32_t resolution);
+        [[nodiscard]] bool stainResolutionAuthored() const noexcept { return stainResolution_.has_value(); }
+        // 0..1: how far wetness wicks and spreads through the surface, and how
+        // dark it turns soaked. 0.5 for a part moving as cloth and 0.15
+        // otherwise unless set.
+        [[nodiscard]] float stainAbsorbency() const noexcept;
+        void setStainAbsorbency(float absorbency);
+        [[nodiscard]] bool stainAbsorbencyAuthored() const noexcept { return stainAbsorbency_.has_value(); }
+        // What is queued for the next frame.
+        [[nodiscard]] std::span<const render::StainImpact> pendingStains() const noexcept { return pendingStains_; }
+        [[nodiscard]] bool stainClearPending() const noexcept { return stainClear_; }
+        // Appends the queued impacts to `out` and empties the queue; returns
+        // whether the atlas is to be wiped first.
+        bool takeStains(std::vector<render::StainImpact> &out);
+        // Most impacts queued between two frames; later ones are dropped.
+        static constexpr std::size_t kMaxPendingStains = 256;
+
         [[nodiscard]] render::RenderItem visualTransform() const override;
+
+        // Fired when the queue goes from empty to holding a stain or a clear.
+        Event<> StainsPending;
 
         // Fired after setSkin (a new skeleton, or none).
         Event<> SkinChanged;
@@ -139,7 +174,6 @@ namespace york::engine {
         std::vector<glm::mat4> skinMatrices_;
         std::vector<types::Vertex> deformed_;
         std::vector<types::Vertex> handVertices_;
-        std::vector<glm::vec4> skinPaint_;
         // Per hiding garment (by address, never dereferenced): its covered
         // vertices. hiddenCount_ counts the garments covering each vertex.
         std::vector<std::pair<const void *, std::vector<uint32_t>>> hiders_;
@@ -148,8 +182,15 @@ namespace york::engine {
         void refreshColors();
         struct HandCurl { uint32_t joint; float amount; float direction; };
         std::vector<HandCurl> handCurls_;
+        bool curlsDirty_{false};
         bool poseDirty_{false};
         bool matricesDirty_{false};
+
+        uint64_t stainSurface_{0};
+        std::optional<uint32_t> stainResolution_;
+        std::optional<float> stainAbsorbency_;
+        std::vector<render::StainImpact> pendingStains_;
+        bool stainClear_{false};
 
         struct Cloth;
         std::unique_ptr<Cloth> cloth_;

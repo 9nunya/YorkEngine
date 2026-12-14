@@ -1,0 +1,419 @@
+#version 450
+
+// MPM solver, substep step 3 (fluid/mpm_solver.hxx): grid to particle.
+// Gathers the new velocity and its affine gradient C (APIC), the volume
+// ratio J, the elastic strain of materials with a shear modulus (yield-
+// limited: Herschel-Bulkley plasticity), and the gradient of the liquid's
+// colour field for next substep's surface tension. Then it advects the
+// particle and keeps it out of colliders and inside the container
+// (recording an impact when it arrives at one fast enough). Except on the
+// last substep it then scatters the new state into the next grid for the
+// next substep (p2g.glsl: G2P2G, one particle pass per substep); on the
+// last it writes the render buffer the fluid renderer draws instead.
+layout(local_size_x = 256) in;
+
+#include "mpm/common.glsl"
+
+layout(std430, set = 0, binding = 0) buffer Positions { vec4 positions[]; };
+layout(std430, set = 0, binding = 1) buffer Velocities { vec4 velocities[]; };
+layout(std430, set = 0, binding = 2) writeonly buffer Affine { vec4 affine[]; };
+layout(std430, set = 0, binding = 3) buffer Attributes { uvec4 attributes[]; };
+layout(std430, set = 0, binding = 4) buffer Strain { vec4 strain[]; };
+layout(std430, set = 0, binding = 5) writeonly buffer Surface { vec4 surface[]; };
+layout(std430, set = 0, binding = 6) buffer HashKeys { uint hashKeys[]; };
+layout(std430, set = 0, binding = 7) readonly buffer Nodes { vec4 nodes[]; }; // this substep's grid, after grid.comp
+layout(std430, set = 0, binding = 8) buffer Grid { int grid[]; };             // the next substep's, for scatter()
+layout(std430, set = 0, binding = 9) buffer Report { uint report[]; };
+layout(std430, set = 0, binding = 10) readonly buffer Params {
+    Header h;
+    Material materials[16];
+    Collider colliders[];
+} P;
+layout(std430, set = 0, binding = 11) writeonly buffer Render { vec4 render[]; }; // FluidParticle pairs
+layout(std430, set = 0, binding = 12) writeonly buffer BlockSlots { uint blockSlots[]; };
+// The spray tier's current drops (spray.glsl), appended to by breakUp().
+layout(std430, set = 0, binding = 13) writeonly buffer SprayPositions { uvec4 sprayPositions[]; };
+layout(std430, set = 0, binding = 14) writeonly buffer SprayVelocities { uvec4 sprayVelocities[]; };
+
+layout(push_constant) uniform Push {
+    float dt;
+    uint substep;
+    uint last;
+    uint count;
+} p;
+
+#define MPM_HASH_INSERT
+#include "mpm/hash.glsl"
+#include "mpm/impulse.glsl"
+#include "mpm/p2g.glsl"
+
+#include "mpm/contact.glsl"
+
+// Thickness (m) of the liquid film next to a surface, below the grid's
+// resolution, that wall shear acts across (see gather()): a spreading film's
+// 1.5 mm.
+const float kWallLayer = 1.5e-3;
+
+// A settled film is absorbed (StepParams::absorbMask): a liquid particle
+// resting on a static surface that takes films (Collider::absorbs, walls),
+// slower than kAbsorbSpeed, where the colour field is below kThinFilm and
+// below kFilmAbove a cell out along the surface's normal (a layer or two of
+// particles: liquid thinner than the grid resolves, drawn as lone discs)
+// leaves the solver as an absorbed impact carrying its volume, for the
+// surface layer to draw as a smooth film. Once a frame (the last substep); when the impact list is
+// full it stays for a later frame, so no volume is lost.
+const float kAbsorbSpeed = 0.05;
+const float kThinFilm = 0.8;
+const float kFilmAbove = 0.3;
+
+void absorb(uint i, vec3 position, vec3 v, uvec4 attrib, Material mat, float colour, vec3 fx,
+            float stencilColour[27]) {
+    if (((floatBitsToUint(P.h.removeMax.w) >> attrib.x) & 1u) == 0u || mat.b.w > 0.0 || colour >= kThinFilm)
+        return;
+    Contact contact = nearestSurface(position, P.h.tuning.z);
+    if (contact.distance >= P.h.tuning.z || dot(contact.velocity, contact.velocity) > 1.0e-6 ||
+        length(v - contact.velocity) >= kAbsorbSpeed ||
+        (contact.id != kEmpty && P.colliders[contact.id].meta.y == 0u))
+        return;
+    // Thin along the surface's normal: the stencil's nodes over half a cell
+    // out from the particle along it hold little liquid (a film a layer or
+    // two deep). Inside a pool, or at a pool's edge against a wall, the
+    // liquid goes on that way.
+    float above = 0.0;
+    float nodes = 0.0;
+    for (int k = 0; k < 27; ++k) {
+        vec3 offset = vec3(float(k % 3), float((k / 3) % 3), float(k / 9)) - fx;
+        if (dot(offset, contact.normal) > 0.5) {
+            above += stencilColour[k];
+            nodes += 1.0;
+        }
+    }
+    if (nodes == 0.0 || above / nodes >= kFilmAbove)
+        return;
+    uint slot = atomicAdd(report[kImpactCount], 1u);
+    if (slot >= P.h.sizes.x)
+        return;
+    uint at = kHeaderWords + P.h.sizes.w * 8u + slot * kImpactWords;
+    vec3 onSurface = position - contact.distance * contact.normal;
+    report[at + 0u] = floatBitsToUint(onSurface.x);
+    report[at + 1u] = floatBitsToUint(onSurface.y);
+    report[at + 2u] = floatBitsToUint(onSurface.z);
+    report[at + 3u] = floatBitsToUint(0.0);
+    report[at + 4u] = floatBitsToUint(contact.normal.x);
+    report[at + 5u] = floatBitsToUint(contact.normal.y);
+    report[at + 6u] = floatBitsToUint(contact.normal.z);
+    report[at + 7u] = floatBitsToUint(P.h.scales.x); // its rest volume: mass is kept
+    report[at + 8u] = attrib.x;
+    report[at + 9u] = contact.id;
+    report[at + 10u] = i;
+    report[at + 11u] = 1u;
+    // Aged out: the next frame's compaction (keys.comp) removes it.
+    attributes[i].z = floatBitsToUint(1.0);
+    attributes[i].w = floatBitsToUint(1.0e-30);
+}
+
+// Break-up into spray (StepParams::sprayMask). A liquid particle flying on
+// its own (colour field under kLoneColour: no other particle within about a
+// cell), touching nothing and fast enough that the air would shatter a drop
+// of its volume (aerodynamic break-up: Weber number rho_air v^2 d / sigma
+// over kCriticalWeber; never slower than P.h.spray.z),
+// is a drop or ligament the grid cannot resolve: the tip of a breaking jet,
+// a splash crown's droplets, a spray's lone particles. It leaves the bulk as
+// P.h.sprayCounts.z spray drops sharing its volume exactly (whole units,
+// the remainder on the first), scattered over its own volume and thrown
+// apart a little (the breakup's few percent of its speed), all of one group
+// so they never merge back at once. At most P.h.spray.w particles a frame;
+// with no room left in the spray, the particle stays. Once a frame (the last
+// substep). Returns whether it broke up (it is then aged out like an
+// absorbed film: the next frame's compaction removes it). Only a thin
+// liquid breaks up: viscosity damps the capillary instability that makes
+// droplets (a honey or mud ligament stretches and stays whole), so a
+// material with a yield stress or a viscosity over kBreakupViscosity never
+// does, nor does an elastic one.
+const float kLoneColour = 0.04;
+const float kBreakupViscosity = 0.05; // Pa*s: blood and water break up, honey does not
+const float kCriticalWeber = 12.0;
+const float kBreakupAirDensity = 1.2; // kg/m^3
+const float kBreakupSpread = 0.06;
+
+uint mix32(uint x) {
+    x ^= x >> 16;
+    x *= 0x7feb352du;
+    x ^= x >> 15;
+    x *= 0x846ca68bu;
+    x ^= x >> 16;
+    return x;
+}
+
+bool breakUp(uint i, vec3 position, vec3 v, uvec4 attrib, Material mat, float colour, uint flags) {
+    if (((floatBitsToUint(P.h.spray.x) >> attrib.x) & 1u) == 0u || mat.b.w > 0.0 || mat.a.y > kBreakupViscosity ||
+        mat.a.w > 0.0 || colour >= kLoneColour || (flags & kFlagContact) != 0u)
+        return false;
+    // The drop's diameter from the volume a particle carries.
+    float diameter = pow(6.0 / 3.14159265 * float(P.h.sprayCounts.w) * 1.0e-15, 1.0 / 3.0); // units: MpmSolver::kSprayVolumeUnit
+    float weber = kCriticalWeber * max(mat.b.z, 1.0e-3) / (kBreakupAirDensity * diameter);
+    float least = max(P.h.spray.z * P.h.spray.z, weber);
+    if (dot(v, v) < least)
+        return false;
+    if (atomicAdd(report[kBrokenUp], 1u) >= floatBitsToUint(P.h.spray.w)) {
+        atomicAdd(report[kBrokenUp], 0xFFFFFFFFu);
+        return false;
+    }
+    uint n = max(P.h.sprayCounts.z, 1u);
+    uint capacity = P.h.sprayCounts.y;
+    uint base = report[kSprayCount] + P.h.sprayCounts.x + atomicAdd(report[kSprayAppended], n);
+    if (base + n > capacity) {
+        // No room: the claimed range is left dead (spray_keys.comp counts
+        // what lies under the capacity) and the particle stays in the bulk.
+        for (uint k = 0u; k < n && base + k < capacity; ++k) {
+            sprayPositions[base + k] = uvec4(0u);
+            sprayVelocities[base + k] = uvec4(0u);
+        }
+        atomicAdd(report[kBrokenUp], 0xFFFFFFFFu);
+        return false;
+    }
+    uint total = P.h.sprayCounts.w;
+    uint share = total / n;
+    uint seed = mix32(i * 0x9e3779b9u ^ floatBitsToUint(position.x) ^ mix32(floatBitsToUint(position.y)));
+    uint group = (seed & 0xFFFFFFu) | 1u;
+    float speed = length(v);
+    // Spread over the particle's own volume: a ball of its rest radius.
+    float reach = 0.6 * P.h.tuning.y;
+    for (uint k = 0u; k < n; ++k) {
+        uint a = mix32(seed + k * 0x632be5abu);
+        uint b = mix32(a ^ 0x85ebca6bu);
+        uint c = mix32(b ^ 0xc2b2ae35u);
+        float z = float(a & 0xFFFFu) / 32767.5 - 1.0;
+        float phi = float(b & 0xFFFFu) / 65536.0 * 6.2831853;
+        float s = sqrt(max(1.0 - z * z, 0.0));
+        vec3 dir = vec3(s * cos(phi), s * sin(phi), z);
+        float u = pow(float(c & 0xFFFFu) / 65536.0, 1.0 / 3.0);
+        uint units = k == 0u ? total - share * (n - 1u) : share;
+        sprayPositions[base + k] = uvec4(floatBitsToUint(position + dir * (reach * u)), units);
+        sprayVelocities[base + k] = uvec4(floatBitsToUint(v + dir * (kBreakupSpread * speed * u)),
+                                          (group << 8) | attrib.x);
+    }
+    attributes[i].z = floatBitsToUint(1.0);
+    attributes[i].w = floatBitsToUint(1.0e-30);
+    return true;
+}
+
+// G2P for live particle i: updates and stores its state, and returns it
+// as stored (out parameters, see scatter()).
+void gather(uint i, out vec4 xmOut, out vec4 vjOut, out mat3 COut, out uint material, out vec4 e0Out,
+            out vec4 e1Out, out vec4 gOut) {
+    float h = P.h.origin.w;
+    float dt = p.dt;
+    vec4 xm = positions[i];
+    vec4 vj = velocities[i];
+    uvec4 attrib = attributes[i];
+    Material mat = P.materials[attrib.x];
+
+    ivec3 base;
+    vec3 fx;
+    particleStencil(xm.xyz, base, fx);
+    vec3 w[3];
+    vec3 dw[3];
+    bsplineWeights(fx, w);
+    bsplineSlopes(fx, dw);
+    uint ids[8];
+    stencilBlocks(base, ids);
+
+    vec3 v = vec3(0.0);
+    mat3 B = mat3(0.0);
+    vec3 colourGradient = vec3(0.0);
+    float colour = 0.0;
+    float nodeMass = 0.0;
+    float stencilColour[27];
+    float colourScale = 1.0 / (mat.a.x * h * h * h);
+    for (int z = 0; z < 3; ++z)
+        for (int y = 0; y < 3; ++y)
+            for (int x = 0; x < 3; ++x) {
+                uint node = stencilNode(base, base + ivec3(x, y, z), ids);
+                stencilColour[x + 3 * y + 9 * z] = 0.0;
+                if (node == kEmpty)
+                    continue;
+                vec4 g = nodes[node];
+                float weight = w[x].x * w[y].y * w[z].z;
+                vec3 dpos = (vec3(x, y, z) - fx) * h;
+                v += weight * g.xyz;
+                nodeMass += weight * g.w;
+                B += weight * outerProduct(g.xyz, dpos);
+                float c = min(g.w * colourScale, 1.0);
+                stencilColour[x + 3 * y + 9 * z] = c;
+                colour += weight * c;
+                colourGradient += c * vec3(dw[x].x * w[y].y * w[z].z, w[x].x * dw[y].y * w[z].z,
+                                           w[x].x * w[y].y * dw[z].z) / h;
+            }
+    mat3 C = (4.0 / (h * h)) * B;
+
+    float J = clamp(vj.w * (1.0 + dt * (C[0][0] + C[1][1] + C[2][2])), 0.5, 2.0);
+    // A liquid is never more compressed than the mass round it says: J at
+    // least its rest density over the grid's density at the particle. Where
+    // the liquid is resolved the two agree; a drop or a one-particle stream
+    // striking a wall has almost no mass round it, while the velocity it
+    // loses over one cell would integrate J far below 1 in a substep and
+    // the stiff equation of state would fling it off at many times the
+    // speed it arrived with.
+    if (mat.b.w <= 0.0) {
+        float density = nodeMass / (h * h * h);
+        J = max(J, clamp(mat.a.x / max(density, 1.0e-3), 0.5, 2.0));
+    }
+
+    // Elastic deviatoric strain, Jaumann-rotated, then returned to the von
+    // Mises yield surface: |2 G E| <= sqrt(2) * yield stress.
+    e0Out = vec4(0.0);
+    e1Out = vec4(0.0);
+    if (mat.b.w > 0.0) {
+        vec4 e0 = strain[2u * i];
+        vec4 e1 = strain[2u * i + 1u];
+        mat3 E = mat3(e0.x, e0.w, e1.x,
+                      e0.w, e0.y, e1.y,
+                      e1.x, e1.y, e0.z);
+        mat3 D = 0.5 * (C + transpose(C));
+        mat3 W = 0.5 * (C - transpose(C));
+        float trace = D[0][0] + D[1][1] + D[2][2];
+        E += dt * (D - (trace / 3.0) * mat3(1.0) + W * E - E * W);
+        float trE = E[0][0] + E[1][1] + E[2][2];
+        E -= (trE / 3.0) * mat3(1.0);
+        float norm = 2.0 * mat.b.w * sqrt(dot(E[0], E[0]) + dot(E[1], E[1]) + dot(E[2], E[2]));
+        float limit = sqrt(2.0) * mat.a.w;
+        if (mat.a.w > 0.0 && norm > limit)
+            E *= limit / norm;
+        e0Out = vec4(E[0][0], E[1][1], E[2][2], E[0][1]);
+        e1Out = vec4(E[0][2], E[1][2], 0.0, 0.0);
+        strain[2u * i] = e0Out;
+        strain[2u * i + 1u] = e1Out;
+    }
+
+    float speed = length(v);
+    float maxSpeed = P.h.scales.w;
+    if (speed > maxSpeed)
+        v *= maxSpeed / speed;
+    vec3 position = xm.xyz + dt * v;
+
+    // Contact: impacts on arrival, then the particle pushed out of whatever
+    // it is in (twice, for corners between a collider and a wall).
+    float band = P.h.tuning.z;
+    Contact contact = nearestSurface(position, 2.0 * band);
+    uint flags = attrib.y;
+    if (contact.distance < band) {
+        if ((flags & kFlagContact) == 0u) {
+            float approach = -dot(vj.xyz - contact.velocity, contact.normal);
+            if (approach >= P.h.scales.z) {
+                uint slot = atomicAdd(report[kImpactCount], 1u);
+                if (slot < P.h.sizes.x) {
+                    uint at = kHeaderWords + P.h.sizes.w * 8u + slot * kImpactWords;
+                    vec3 hit = position - min(contact.distance, 0.0) * contact.normal;
+                    report[at + 0u] = floatBitsToUint(hit.x);
+                    report[at + 1u] = floatBitsToUint(hit.y);
+                    report[at + 2u] = floatBitsToUint(hit.z);
+                    report[at + 3u] = floatBitsToUint(approach);
+                    report[at + 4u] = floatBitsToUint(contact.normal.x);
+                    report[at + 5u] = floatBitsToUint(contact.normal.y);
+                    report[at + 6u] = floatBitsToUint(contact.normal.z);
+                    report[at + 7u] = floatBitsToUint(P.h.scales.x * J);
+                    report[at + 8u] = attrib.x;
+                    report[at + 9u] = contact.id;
+                    report[at + 10u] = i;
+                    report[at + 11u] = 0u;
+                }
+            }
+            flags |= kFlagContact;
+        }
+    } else if (contact.distance > 2.0 * band) {
+        flags &= ~kFlagContact;
+    }
+    // Wetting: no-slip viscous wall shear within a cell of a surface. Liquid
+    // spreading over a surface does so as a film far thinner than a cell,
+    // sheared across a wall layer kWallLayer thick: its sliding velocity
+    // decays at 2 mu / (rho kWallLayer^2). Water (0.9 /s) still runs and
+    // slides, blood (17 /s) splats and spreads a few centimetres, honey
+    // (6000 /s) sticks where it lands. With the cell as the layer (the
+    // resolved no-slip shear) a landing drop kept its speed and skated off.
+    if (contact.distance < band) {
+        vec3 rel = v - contact.velocity;
+        vec3 tangent = rel - dot(rel, contact.normal) * contact.normal;
+        float rate = 2.0 * mat.a.y / (mat.a.x * kWallLayer * kWallLayer);
+        v -= (1.0 - exp(-rate * dt)) * tangent;
+    }
+    for (uint pass = 0u; pass < 2u; ++pass) {
+        if (pass > 0u)
+            contact = nearestSurface(position, 0.0);
+        if (contact.distance >= 0.0)
+            break;
+        vec3 before = v;
+        position -= contact.distance * contact.normal;
+        v = boundaryVelocity(v, contact.velocity, contact.normal, contact.friction, contact.stick);
+        if (contact.id != kEmpty) {
+            vec3 reaction = -xm.w * (v - before);
+            addImpulse(contact.id, reaction, cross(position - P.colliders[contact.id].position.xyz, reaction));
+        }
+    }
+    // The grid covers 4096 cells per axis from its origin; keep every
+    // stencil on it (hash.glsl).
+    position = clamp(position, P.h.origin.xyz + 2.0 * h, P.h.origin.xyz + 4093.0 * h);
+
+    xmOut = vec4(position, xm.w);
+    vjOut = vec4(v, J);
+    COut = C;
+    material = attrib.x;
+    gOut = vec4(colourGradient, colour);
+    positions[i] = xmOut;
+    velocities[i] = vjOut;
+    affine[3u * i] = vec4(C[0], 0.0);
+    affine[3u * i + 1u] = vec4(C[1], 0.0);
+    affine[3u * i + 2u] = vec4(C[2], 0.0);
+    attributes[i].y = flags;
+    surface[i] = vec4(colourGradient, colour);
+    atomicMax(report[kMaxSpeed], floatBitsToUint(length(v)));
+    if (p.last != 0u) {
+        // Drawn at its volume, but a lone drop (J raised to the density
+        // round it) no larger than at rest.
+        // A particle broken up into spray is drawn as its drops already.
+        bool broken = breakUp(i, position, v, attrib, mat, colour, flags);
+        render[2u * i] = vec4(position, broken ? 0.0 : P.h.tuning.y * pow(min(J, 1.0), 1.0 / 3.0));
+        render[2u * i + 1u] = vec4(v, 0.0);
+        if (!broken)
+            absorb(i, position, v, attrib, mat, colour, fx, stencilColour);
+    }
+}
+
+shared uint sBounds[6];
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    bool live = i < report[kCount];
+    // The new state, handed to scatter() exactly as it is stored.
+    vec4 xm = vec4(0.0), vj = vec4(0.0), e0 = vec4(0.0), e1 = vec4(0.0);
+    mat3 C = mat3(0.0);
+    uint material = 0u;
+    vec4 g = vec4(0.0);
+    if (live)
+        gather(i, xm, vj, C, material, e0, e1, g);
+    else if (p.last != 0u && i < p.count) {
+        // Past the live particles: nothing to draw.
+        render[2u * i] = vec4(0.0);
+        render[2u * i + 1u] = vec4(0.0);
+    }
+    if (p.last == 0u)
+        scatter(live, xm, vj, C, material, e0, e1, g);
+    else {
+        // The frame's bounds (kBounds): reduced in shared memory, then one
+        // atomic per word per group.
+        uint lane = gl_LocalInvocationIndex;
+        if (lane < 6u)
+            sBounds[lane] = 0u;
+        barrier();
+        if (live) {
+            for (uint axis = 0u; axis < 3u; ++axis) {
+                uint key = orderedBits(xm[axis]);
+                atomicMax(sBounds[axis], ~key);
+                atomicMax(sBounds[3u + axis], key);
+            }
+        }
+        barrier();
+        if (lane < 6u && sBounds[lane] != 0u)
+            atomicMax(report[kBounds + lane], sBounds[lane]);
+    }
+}

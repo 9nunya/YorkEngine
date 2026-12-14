@@ -1,9 +1,12 @@
 #include "render/renderer.hxx"
+#include "render/gpu_markers.hxx"
+#include "platform/boot_timeline.hxx"
 #include "util/logger.hxx"
 
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -24,6 +27,35 @@
 
 namespace york::render {
     namespace {
+        // A tree's root drives every vertex of the crown. Evaluate the field
+        // once when streaming the instance. Grass has resident (unchanging)
+        // instances and evaluates the same field in wind.glsl.
+        float windHash(glm::vec2 p) {
+            return glm::fract(std::sin(glm::dot(p, glm::vec2{127.1f, 311.7f})) * 43758.5453f);
+        }
+
+        float windNoise(glm::vec2 p) {
+            const auto i = glm::floor(p);
+            const auto f = glm::smoothstep(glm::vec2{0}, glm::vec2{1}, glm::fract(p));
+            return glm::mix(glm::mix(windHash(i), windHash(i + glm::vec2{1, 0}), f.x),
+                            glm::mix(windHash(i + glm::vec2{0, 1}), windHash(i + glm::vec2{1, 1}), f.x), f.y);
+        }
+
+        glm::vec4 instanceWind(const glm::vec2 root, const glm::vec2 along, const float speed,
+                               const SkySettings &sky, const InstanceBatch &batch) {
+            if (speed < 1.0e-3f || (batch.windSway <= 0 && batch.flutter <= 0))
+                return {};
+            const auto p = root - along * (sky.time * std::max(speed, 1.0f) * 1.4f);
+            const float waves = windNoise({glm::dot(p, along) * 0.11f,
+                                           glm::dot(p, glm::vec2{-along.y, along.x}) * 0.035f});
+            const float field = glm::smoothstep(0.25f, 1.15f, windNoise(p * 0.018f) * 0.55f + waves * 0.75f);
+            const float gust = glm::mix(0.75f, 0.25f + 1.35f * field, std::clamp(sky.gustiness, 0.0f, 1.0f));
+            const float phase = windHash(root) * 6.2831853f;
+            const float angle = sky.time * 6.2831853f * (batch.swayFrequency > 0 ? batch.swayFrequency : 0.35f);
+            const float rock = std::sin(angle + phase) * 0.35f + std::sin(angle * 2.3f + phase * 1.7f) * 0.12f;
+            return {gust, phase, rock, 0.0f};
+        }
+
         // Opt-in per-stage frame timing (YORK_FRAME_TIMING=1). It splits the
         // render frame into the parts that block on the GPU (the slot fence,
         // the image acquire, the present) and the parts that are pure CPU
@@ -93,10 +125,7 @@ namespace york::render {
         };
         TriangleCounts gTriangles;
 
-        // GPU-side per-pass timing, printed alongside FrameProfiler. The six
-        // deltas between the renderer's seven stage boundaries are the GPU
-        // cost of each pass; this is where a GPU-bound frame actually spends
-        // its milliseconds.
+        // GPU-side per-pass timing, printed alongside FrameProfiler.
         class GpuPassProfiler {
         public:
             static GpuPassProfiler &instance() {
@@ -104,7 +133,8 @@ namespace york::render {
                 return profiler;
             }
 
-            void record(double shadow, double sky, double opaque, double fog, double post, double effects) {
+            void record(double preparation, double shadow, double sky, double opaque, double fog, double post, double effects) {
+                preparation_ += preparation;
                 shadow_ += shadow;
                 sky_ += sky;
                 opaque_ += opaque;
@@ -117,9 +147,10 @@ namespace york::render {
                     return;
                 const double n = static_cast<double>(frames_);
                 std::fprintf(stderr,
-                    "[frame] gpu %.2f ms  shadow %.2f | sky+clouds %.2f | opaque(grass/trees) %.2f | "
+                    "[frame] gpu %.2f ms  prep(stains/liquid) %.2f | shadow %.2f | sky+clouds %.2f | opaque(grass/trees) %.2f | "
                     "fog+ao %.2f | post(bloom/dof/mblur) %.2f | effects+ui %.2f\n",
-                    (shadow_ + sky_ + opaque_ + fog_ + post_ + effects_) / n, shadow_ / n, sky_ / n, opaque_ / n,
+                    (preparation_ + shadow_ + sky_ + opaque_ + fog_ + post_ + effects_) / n,
+                    preparation_ / n, shadow_ / n, sky_ / n, opaque_ / n,
                     fog_ / n, post_ / n, effects_ / n);
                 if (gTriangles.frames > 0) {
                     const double f = static_cast<double>(gTriangles.frames) * 1000.0;
@@ -127,14 +158,14 @@ namespace york::render {
                                  gTriangles.scene / f, gTriangles.trees / f, gTriangles.grass / f, gTriangles.shadow / f);
                     gTriangles = {};
                 }
-                shadow_ = sky_ = opaque_ = fog_ = post_ = effects_ = 0.0;
+                preparation_ = shadow_ = sky_ = opaque_ = fog_ = post_ = effects_ = 0.0;
                 frames_ = 0;
                 lastReport_ = now;
             }
 
         private:
             std::chrono::steady_clock::time_point lastReport_{std::chrono::steady_clock::now()};
-            double shadow_{}, sky_{}, opaque_{}, fog_{}, post_{}, effects_{};
+            double preparation_{}, shadow_{}, sky_{}, opaque_{}, fog_{}, post_{}, effects_{};
             std::uint64_t frames_{};
         };
     }
@@ -149,20 +180,33 @@ namespace york::render {
         // exception unwinding; the null device has nothing to wait for.
         if (device_.isInitialized())
             device_.getDevice().waitIdle();
+        if (gpuTimingEnabled_)
+            gpu_markers::destroy();
     }
 
     void Renderer::initialize() {
+        namespace boot = platform::boot;
         createShadowResources();
+        boot::mark("  passes: shadow map");
         // Before the frame sets are written: they bind its sky map.
         static_assert(Atmosphere::kSlots >= maxFramesInFlight);
         atmosphere_ = std::make_unique<Atmosphere>(device_, pipeline_);
+        boot::mark("  passes: atmosphere");
         static_assert(PostProcess::kSlots >= maxFramesInFlight);
         postProcess_ = std::make_unique<PostProcess>(device_, pipeline_);
+        boot::mark("  passes: post-process");
         fluidRenderer_ = std::make_unique<FluidRenderer>(device_, pipeline_);
+        boot::mark("  passes: fluid renderer");
+        static_assert(StainAtlases::kSlots >= maxFramesInFlight);
+        stainAtlases_ = std::make_unique<StainAtlases>(
+            device_, [this](const std::string_view name) { return pipeline_.shaderModule(name); });
+        boot::mark("  passes: stain atlases");
         static_assert(ScreenEffects::kSlots >= maxFramesInFlight);
         screenEffects_ = std::make_unique<ScreenEffects>(device_, pipeline_);
+        boot::mark("  passes: screen effects");
         static_assert(UiOverlay::kSlots >= maxFramesInFlight);
         uiOverlay_ = std::make_unique<UiOverlay>(device_, pipeline_);
+        boot::mark("  passes: ui overlay");
         createUniformResources();
         createCommandPool();
         createDepthResources();
@@ -170,6 +214,7 @@ namespace york::render {
         createSyncObjects();
         createRenderFinishedSemaphores();
         createGpuTimestamps();
+        boot::mark("  passes: frame resources");
     }
 
     void Renderer::createGpuTimestamps() {
@@ -189,6 +234,7 @@ namespace york::render {
         info.queryType = vk::QueryType::eTimestamp;
         info.queryCount = kGpuStages * maxFramesInFlight;
         timestampPool_ = vk::raii::QueryPool{device_.getDevice(), info};
+        gpu_markers::create(device_.getDevice(), timestampPeriodNs_, maxFramesInFlight);
     }
 
     void Renderer::writeGpuStage(vk::raii::CommandBuffer &commandBuffer, const uint32_t frameIndex,
@@ -215,7 +261,8 @@ namespace york::render {
         const auto span = [&](const GpuStage from, const GpuStage to) {
             return stamps[to] >= stamps[from] ? static_cast<double>(stamps[to] - stamps[from]) * toMs : 0.0;
         };
-        GpuPassProfiler::instance().record(span(Begin, AfterShadow), span(AfterShadow, AfterSky),
+        GpuPassProfiler::instance().record(span(Begin, AfterPreparation), span(AfterPreparation, AfterShadow),
+                                           span(AfterShadow, AfterSky),
                                            span(AfterSky, AfterOpaque), span(AfterOpaque, AfterFog),
                                            span(AfterFog, AfterPost), span(AfterPost, End));
     }
@@ -312,7 +359,7 @@ namespace york::render {
                 .type = vk::DescriptorType::eUniformBuffer,
                 .descriptorCount = mfTimesUbCount
             },
-            // bindings 1-3 of set 0: shadow, sky and puddle map, per frame slot.
+            // bindings 1-3 of set 0: shadow, sky and liquid stain map, per frame slot.
             vk::DescriptorPoolSize{
                 .type = vk::DescriptorType::eCombinedImageSampler,
                 .descriptorCount = 3 * maxFramesInFlight
@@ -380,12 +427,12 @@ namespace york::render {
             device_.getDevice().updateDescriptorSets(write, {});
         }
 
-        // binding 3: this slot's puddle map (fixed size, never reallocated).
-        createPuddleResources();
+        // binding 3: this slot's liquid stain map (fixed size, never reallocated).
+        createStainMapResources();
         for (uint32_t frame = 0; frame < maxFramesInFlight; ++frame) {
             const vk::DescriptorImageInfo puddleInfo{
-                .sampler = *puddleSampler_,
-                .imageView = *puddleSlots_[frame].view,
+                .sampler = *stainMapSampler_,
+                .imageView = *stainMapSlots_[frame].view,
                 .imageLayout = vk::ImageLayout::eShaderReadOnlyOptimal,
             };
             const vk::WriteDescriptorSet write{
@@ -418,10 +465,9 @@ namespace york::render {
         }
     }
 
-    void Renderer::createPuddleResources() {
-        constexpr uint32_t size = WeatherFrameData::kPuddleMapSize;
-        constexpr vk::DeviceSize bytes = static_cast<vk::DeviceSize>(size) * size * 4 * sizeof(uint16_t);
-        puddleSampler_ = device_.getDevice().createSampler(vk::SamplerCreateInfo{
+    void Renderer::createStainMapResources() {
+        constexpr uint32_t size = kLiquidStainMapSize;
+        stainMapSampler_ = device_.getDevice().createSampler(vk::SamplerCreateInfo{
             .magFilter = vk::Filter::eLinear, .minFilter = vk::Filter::eLinear,
             .mipmapMode = vk::SamplerMipmapMode::eNearest,
             .addressModeU = vk::SamplerAddressMode::eClampToEdge,
@@ -429,9 +475,10 @@ namespace york::render {
             .addressModeW = vk::SamplerAddressMode::eClampToEdge,
             .maxLod = 0.0f,
         });
-        for (PuddleSlot &slot : puddleSlots_) {
+        for (StainMapSlot &slot : stainMapSlots_) {
+            // RGBA8 unorm: the layer packs linear colour and amount per cell.
             slot.image = device_.getDevice().createImage(vk::ImageCreateInfo{
-                .imageType = vk::ImageType::e2D, .format = vk::Format::eR16G16B16A16Sfloat,
+                .imageType = vk::ImageType::e2D, .format = vk::Format::eR8G8B8A8Unorm,
                 .extent = {size, size, 1}, .mipLevels = 1, .arrayLayers = 1,
                 .samples = vk::SampleCountFlagBits::e1, .tiling = vk::ImageTiling::eOptimal,
                 .usage = vk::ImageUsageFlagBits::eTransferDst | vk::ImageUsageFlagBits::eSampled,
@@ -445,47 +492,48 @@ namespace york::render {
             });
             slot.image.bindMemory(*slot.memory, 0);
             slot.view = device_.getDevice().createImageView(vk::ImageViewCreateInfo{
-                .image = *slot.image, .viewType = vk::ImageViewType::e2D, .format = vk::Format::eR16G16B16A16Sfloat,
+                .image = *slot.image, .viewType = vk::ImageViewType::e2D, .format = vk::Format::eR8G8B8A8Unorm,
                 .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1},
             });
-            auto staging = util::vulkan::createBuffer(
-                device_, bytes, vk::BufferUsageFlagBits::eTransferSrc,
-                vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent);
-            slot.staging = std::move(staging.buffer);
-            slot.stagingMemory = std::move(staging.memory);
-            slot.stagingMapped = slot.stagingMemory.mapMemory(0, bytes);
-            std::memset(slot.stagingMapped, 0, static_cast<std::size_t>(bytes));
         }
     }
 
-    // Copies the frame's puddle map into this slot's image when it is newer
-    // than what the slot holds (the first frame clears it to dry).
-    void Renderer::uploadPuddles(vk::raii::CommandBuffer &commandBuffer, const uint32_t frameIndex,
-                                 const RenderFrame &frame) {
-        PuddleSlot &slot = puddleSlots_[frameIndex];
-        constexpr uint32_t size = WeatherFrameData::kPuddleMapSize;
-        constexpr std::size_t bytes = static_cast<std::size_t>(size) * size * 4 * sizeof(uint16_t);
-        const auto &data = frame.weather.puddles;
-        const bool fresh = data && data->size() * sizeof(uint16_t) == bytes && slot.version != frame.weather.puddleVersion;
-        if (slot.initialized && !fresh)
+    void Renderer::uploadStainMap(vk::raii::CommandBuffer &commandBuffer, const uint32_t frameIndex) {
+        StainMapSlot &slot = stainMapSlots_[frameIndex];
+        const fluid::SurfaceLayer *layer = liquid_ != nullptr ? &liquid_->surface() : nullptr;
+        const bool copy = layer != nullptr && layer->placements()[1].size == kLiquidStainMapSize &&
+                          layer->stainMap().size() >= vk::DeviceSize{kLiquidStainMapSize} * kLiquidStainMapSize * 4;
+        slot.holds = copy;
+        if (slot.initialized && !copy)
             return;
-        if (fresh) {
-            std::memcpy(slot.stagingMapped, data->data(), bytes);
-            slot.version = frame.weather.puddleVersion;
-        }
         transitionImageLayout(commandBuffer, *slot.image, vk::ImageAspectFlagBits::eColor,
                               vk::ImageLayout::eUndefined, vk::ImageLayout::eTransferDstOptimal,
-                              vk::PipelineStageFlagBits::eFragmentShader, vk::AccessFlagBits::eShaderRead,
-                              vk::PipelineStageFlagBits::eTransfer, vk::AccessFlagBits::eTransferWrite);
-        const vk::BufferImageCopy region{
-            .imageSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1},
-            .imageExtent = {size, size, 1},
-        };
-        commandBuffer.copyBufferToImage(*slot.staging, *slot.image, vk::ImageLayout::eTransferDstOptimal, region);
+                              vk::PipelineStageFlagBits::eVertexShader | vk::PipelineStageFlagBits::eFragmentShader,
+                              vk::AccessFlagBits::eShaderRead, vk::PipelineStageFlagBits::eTransfer,
+                              vk::AccessFlagBits::eTransferWrite);
+        if (copy) {
+            // The layer's collect kernel wrote the map this frame.
+            const vk::MemoryBarrier written{.srcAccessMask = vk::AccessFlagBits::eShaderWrite,
+                                            .dstAccessMask = vk::AccessFlagBits::eTransferRead};
+            commandBuffer.pipelineBarrier(vk::PipelineStageFlagBits::eComputeShader, vk::PipelineStageFlagBits::eTransfer,
+                                          {}, written, {}, {});
+            const vk::BufferImageCopy region{
+                .imageSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1},
+                .imageExtent = {kLiquidStainMapSize, kLiquidStainMapSize, 1},
+            };
+            commandBuffer.copyBufferToImage(layer->stainMap().handle(), *slot.image,
+                                            vk::ImageLayout::eTransferDstOptimal, region);
+        } else {
+            // No liquid yet: nothing stained.
+            commandBuffer.clearColorImage(*slot.image, vk::ImageLayout::eTransferDstOptimal,
+                                          vk::ClearColorValue{std::array<float, 4>{0.0f, 0.0f, 0.0f, 0.0f}},
+                                          vk::ImageSubresourceRange{vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1});
+        }
         transitionImageLayout(commandBuffer, *slot.image, vk::ImageAspectFlagBits::eColor,
                               vk::ImageLayout::eTransferDstOptimal, vk::ImageLayout::eShaderReadOnlyOptimal,
                               vk::PipelineStageFlagBits::eTransfer, vk::AccessFlagBits::eTransferWrite,
-                              vk::PipelineStageFlagBits::eFragmentShader, vk::AccessFlagBits::eShaderRead);
+                              vk::PipelineStageFlagBits::eVertexShader | vk::PipelineStageFlagBits::eFragmentShader,
+                              vk::AccessFlagBits::eShaderRead);
         slot.initialized = true;
     }
 
@@ -681,11 +729,19 @@ namespace york::render {
         frameUniforms.cloudColor = glm::vec4{glm::max(sky.cloudColor, glm::vec3{0.0f}), 0.0f};
 
         const WeatherFrameData &weather = frame.weather;
-        const float cell = std::max(weather.puddleCellSize, 1.0e-3f);
+        // The liquid stain map lies over the surface layer's level 1.
+        bool stained = false;
+        if (liquid_ != nullptr) {
+            const fluid::SurfaceLayer::Placement &level = liquid_->surface().placements()[1];
+            if (level.size == kLiquidStainMapSize) {
+                const float cell = std::max(level.cellSize, 1.0e-3f);
+                frameUniforms.liquidStainArea = glm::vec4{level.origin,
+                                                          1.0f / (cell * static_cast<float>(kLiquidStainMapSize)), cell};
+                stained = true;
+            }
+        }
         frameUniforms.weather = glm::vec4{std::clamp(weather.wetness, 0.0f, 1.0f), std::clamp(weather.rain, 0.0f, 1.0f),
-                                          weather.time, weather.puddles ? 1.0f : 0.0f};
-        frameUniforms.puddleArea = glm::vec4{weather.puddleOrigin,
-                                             1.0f / (cell * static_cast<float>(WeatherFrameData::kPuddleMapSize)), cell};
+                                          weather.time, stained ? 1.0f : 0.0f};
 
         // Grass colours and trampling, from whichever grass batch carries
         // them (every grass batch of a frame names the same data).
@@ -726,6 +782,7 @@ namespace york::render {
         if (gpuTimingEnabled_) {
             commandBuffer.resetQueryPool(*timestampPool_, frameIndex * kGpuStages, kGpuStages);
             gpuStageWritten_[frameIndex] = true;
+            gpu_markers::beginSlot(commandBuffer, frameIndex);
         }
         writeGpuStage(commandBuffer, frameIndex, Begin);
         ++gTriangles.frames;
@@ -734,11 +791,33 @@ namespace york::render {
         const vk::Image image = swapchain_.getImages()[imageIndex];
         const vk::ImageView imageView = swapchain_.getImageViews()[imageIndex];
 
-        uploadPuddles(commandBuffer, frameIndex, frame);
+        // Stains first: every pass below may sample the atlases.
+        recordStains(commandBuffer, frameIndex, assets, frame);
+        gpu_markers::mark(commandBuffer, "stains");
+        // The GPU liquid's step, then the liquids' particles and the
+        // ellipsoids they are drawn as (a compute pre-pass), read by the
+        // shadow pass and the scene pass.
+        fluidRenderer_->beginCompute(frameIndex);
+        if (liquid_ != nullptr && liquid_->due()) {
+            try {
+                liquidFrames_[frameIndex] = liquid_->record(*commandBuffer);
+            } catch (const std::exception &error) {
+                LOG_ERROR("the GPU liquid could not step and is switched off: {}", error.what());
+                liquid_.reset();
+                liquidFailed_ = true;
+            }
+        }
+        gpu_markers::mark(commandBuffer, "liquidSim");
+        fluidRenderer_->upload(commandBuffer, frameIndex, frame, liquid_.get());
+        // After the liquid's step: the grass reads the stains it left.
+        uploadStainMap(commandBuffer, frameIndex);
+        writeGpuStage(commandBuffer, frameIndex, AfterPreparation);
+        gpu_markers::mark(commandBuffer, "fluidPrep");
         // The light-space shadow pass runs first: its depth image is sampled
         // by the scene pass, wherever that one draws.
         recordShadowPass(commandBuffer, frameIndex, assets, frame);
         writeGpuStage(commandBuffer, frameIndex, AfterShadow);
+        gpu_markers::mark(commandBuffer, "shadow");
 
         if (viewportExtent_) {
             // Offscreen mode: scene into this slot's target, then the window
@@ -808,6 +887,7 @@ namespace york::render {
         // The sky map (image lighting for everything below) and the clouds.
         atmosphere_->recordBeforeScene(commandBuffer, frameIndex, frameSet, frame.sky);
         writeGpuStage(commandBuffer, frameIndex, AfterSky);
+        gpu_markers::mark(commandBuffer, "skyMap+clouds");
         transitionImageLayout(commandBuffer, postProcess_->sceneImage(frameIndex), vk::ImageAspectFlagBits::eColor,
                               vk::ImageLayout::eUndefined,
                               vk::ImageLayout::eColorAttachmentOptimal,
@@ -898,6 +978,9 @@ namespace york::render {
             0,
             sets,
             {});
+        // Set 2 (stains): instanced geometry has none; each item binds its own.
+        commandBuffer.bindDescriptorSets(vk::PipelineBindPoint::eGraphics, *pipeline_.getPipelineLayout(), 2,
+                                         std::array{stainAtlases_->defaultSampleSet()}, {});
 
         // Negative-height viewport keeps +Y up in clip space, the same for the
         // window and for offscreen targets.
@@ -910,14 +993,20 @@ namespace york::render {
         commandBuffer.setViewport(0, viewport);
         commandBuffer.setScissor(0, scissor);
 
+        // The near instanced foliage covers much of the ground in outdoor
+        // views. Fill its depth before running the layered terrain material.
+        gpu_markers::mark(commandBuffer, "opaque: begin");
+        drawInstanced(commandBuffer, frameIndex, assets, frame, *pipeline_.getPipelineLayout(), false);
+        gpu_markers::mark(commandBuffer, "opaque: foliage");
         drawSceneObjects(commandBuffer, frameIndex, assets, frame, *pipeline_.getPipelineLayout(),
                          true, false, false, pipeline_);
-        drawInstanced(commandBuffer, frameIndex, assets, frame, *pipeline_.getPipelineLayout(), false);
+        gpu_markers::mark(commandBuffer, "opaque: objects");
         // The sky lands only where no opaque geometry wrote depth.
         if (frame.sky.enabled)
             atmosphere_->recordSky(commandBuffer, frameIndex, frameSet, extent);
         commandBuffer.endRendering();
         writeGpuStage(commandBuffer, frameIndex, AfterOpaque);
+        gpu_markers::mark(commandBuffer, "opaque: sky");
 
         // Opaque depth is final: from here it is sampled (fog, soft
         // particles) and only tested (transparents), never written.
@@ -930,16 +1019,27 @@ namespace york::render {
                               vk::AccessFlagBits::eDepthStencilAttachmentRead | vk::AccessFlagBits::eShaderRead);
         // Occluded sky light comes off the opaque scene before the fog lands.
         postProcess_->recordAmbientOcclusion(commandBuffer, frameIndex, frame);
+        gpu_markers::mark(commandBuffer, "gtao");
         // Mirror what is on screen into wet and smooth surfaces (before the
         // fog, which then lies over the reflection as over the surface).
         postProcess_->recordReflections(commandBuffer, frameIndex, frame, atmosphere_->skyMapView(),
                                         atmosphere_->skyMapSampler());
+        gpu_markers::mark(commandBuffer, "ssr");
         // Liquid lying on surfaces (blood, puddles, oil) is part of the
         // surface: on it before the fog lands.
-        fluidRenderer_->recordStains(commandBuffer, frameIndex, frame, postProcess_->sceneImage(frameIndex), extent,
-                                     postProcess_->sceneView(frameIndex), depthBuffer.view(), frameSet,
-                                     atmosphere_->skyMapView(), atmosphere_->skyMapSampler());
+        fluidRenderer_->recordSurface(commandBuffer, frameIndex, frame, postProcess_->sceneImage(frameIndex), extent,
+                                      postProcess_->sceneView(frameIndex), depthBuffer.view(), frameSet,
+                                      atmosphere_->skyMapView(), atmosphere_->skyMapSampler(), liquid_.get());
+        gpu_markers::mark(commandBuffer, "fluidSurface");
+        // Liquids: one smooth surface each over the lit opaque scene (they
+        // refract and reflect it), written into the scene depth too, so the
+        // fog lands on them and the lens passes see them.
+        fluidRenderer_->record(commandBuffer, frameIndex, frame, postProcess_->sceneImage(frameIndex), extent,
+                               postProcess_->sceneView(frameIndex), depthBuffer.image(), depthBuffer.view(), frameSet,
+                               atmosphere_->skyMapView(), atmosphere_->skyMapSampler());
+        gpu_markers::mark(commandBuffer, "fluid");
         atmosphere_->recordFog(commandBuffer, frameIndex, frameSet, frame.sky);
+        gpu_markers::mark(commandBuffer, "fogVolume");
 
         // Second pass over the same images: fog over everything opaque (and
         // the sky), then transparent geometry, which is not written to depth.
@@ -960,26 +1060,25 @@ namespace york::render {
         drawSceneObjects(commandBuffer, frameIndex, assets, frame, *pipeline_.getPipelineLayout(),
                          true, true, false, pipeline_);
         commandBuffer.endRendering();
-        // Liquids: one smooth surface each over everything so far (they
-        // refract and reflect it), before the lens and exposure see it.
-        fluidRenderer_->record(commandBuffer, frameIndex, frame, postProcess_->sceneImage(frameIndex), extent,
-                               postProcess_->sceneView(frameIndex), depthBuffer.view(), atmosphere_->skyMapView(),
-                               atmosphere_->skyMapSampler());
         writeGpuStage(commandBuffer, frameIndex, AfterFog);
+        gpu_markers::mark(commandBuffer, "fogApply+transparent");
 
         // HDR -> bloom, exposure, tonemapping -> the output image. The tonemap
         // samples the scene HDR (at `extent`) through a linear sampler and
         // writes `outputExtent`, upscaling the render-scaled scene to native.
         postProcess_->record(commandBuffer, frameIndex, colorImage, colorView, outputExtent, frame);
         writeGpuStage(commandBuffer, frameIndex, AfterPost);
+        gpu_markers::mark(commandBuffer, "tonemap/aa");
 
         // Screen effects and UI go over the finished scene at native
         // resolution, so vignettes and HUD stay crisp above the upscaled scene.
         screenEffects_->record(commandBuffer, frameIndex, colorImage, colorView, outputExtent,
                                colorIsTransferSource, frame.vignettes);
+        gpu_markers::mark(commandBuffer, "screenFx");
         // The UI goes over everything, vignettes included.
         uiOverlay_->record(commandBuffer, frameIndex, colorView, outputExtent, frame.ui);
         writeGpuStage(commandBuffer, frameIndex, End);
+        gpu_markers::mark(commandBuffer, "ui");
     }
 
     void Renderer::recordOverlayPass(vk::raii::CommandBuffer &commandBuffer,
@@ -1324,11 +1423,11 @@ namespace york::render {
         });
         vk::DeviceSize needed = 0;
         for (const InstanceBatch &batch : frame.instanced) {
-            needed += batch.transforms.size_bytes();
+            needed += batch.transforms.size() * sizeof(MeshInstanceData);
             if (hasShadow && batch.castsShadows)
                 for (uint32_t c = 0; c < 4; ++c)
                     if (batch.shadowCascades & (1u << c))
-                        needed += batch.transforms.size_bytes();
+                        needed += batch.transforms.size() * sizeof(MeshInstanceData);
         }
         if (needed == 0)
             return;
@@ -1336,6 +1435,12 @@ namespace york::render {
         vk::DeviceSize offset = 0;
         auto *bytes = static_cast<std::byte *>(ring.mapped);
         const float windSpeed = glm::length(glm::vec2{frame.sky.wind.x, frame.sky.wind.z});
+        const glm::vec2 along = glm::vec2{frame.sky.wind.x, frame.sky.wind.z} / std::max(windSpeed, 1.0e-3f);
+        const auto append = [&](const glm::mat4 &model, const InstanceBatch &batch) {
+            const MeshInstanceData instance{model, instanceWind({model[3].x, model[3].z}, along, windSpeed, frame.sky, batch)};
+            std::memcpy(bytes + offset, &instance, sizeof(instance));
+            offset += sizeof(instance);
+        };
         const glm::mat4 mainViewProj = frame.projectionUnjittered * frame.camera.view;
         // Can this instance's padded local AABB touch the clip volume of `vp`
         // (Vulkan: -w <= x,y <= w and 0 <= z <= w)? The padding covers the
@@ -1377,8 +1482,7 @@ namespace york::render {
                 for (const glm::mat4 &model : batch.transforms) {
                     if (!instanceInClip(mainViewProj, model, center, extent, padding))
                         continue;
-                    std::memcpy(bytes + offset, &model, sizeof(model));
-                    offset += sizeof(model);
+                    append(model, batch);
                     ++visible;
                 }
                 ring.offsets[index] = visible ? start : kNoDeformation;
@@ -1397,8 +1501,7 @@ namespace york::render {
                 for (const glm::mat4 &model : batch.transforms) {
                     if (!instanceInClip(vp, model, center, extent, padding))
                         continue;
-                    std::memcpy(bytes + offset, &model, sizeof(model));
-                    offset += sizeof(model);
+                    append(model, batch);
                     ++shadow.counts[index];
                 }
                 if (shadow.counts[index] == 0)
@@ -1413,9 +1516,18 @@ namespace york::render {
                                  const glm::mat4 &shadowViewProj, const uint32_t cascade) const {
         const DeformedVertexRing &ring = instanceRings_[frameIndex];
         vk::Pipeline boundPipeline{};
+        // Set 2 (stains): drawSceneObjects leaves the last item's atlas bound;
+        // instances have none.
+        if (!shadowPass && !frame.instanced.empty())
+            commandBuffer.bindDescriptorSets(vk::PipelineBindPoint::eGraphics, pipelineLayout, 2,
+                                             std::array{stainAtlases_->defaultSampleSet()}, {});
         // Grass draws come in runs of one kind over many tiles: only the
         // first instance differs, so mesh, material and push constants are
         // bound once per run.
+        const GrassFrameData *grass = nullptr;
+        for (const auto &batch : frame.instanced) {
+            if ((grass = batch.grassFrame)) break;
+        }
         std::optional<MeshId> grassMesh;
         vk::DescriptorSet grassMaterial{};
         std::optional<std::array<glm::vec4, 6>> grassPushed;
@@ -1431,7 +1543,8 @@ namespace york::render {
                 if (shadowPass && (!batch.castsShadows || (batch.shadowCascades & (1u << cascade)) == 0 ||
                                    !sphereInClip(shadowViewProj, batch.grassBounds)))
                     continue;
-                const vk::Pipeline wanted = shadowPass ? *pipeline_.getGrassShadowPipeline() : *pipeline_.getGrassPipeline();
+                const vk::Pipeline wanted = shadowPass ? *pipeline_.getGrassShadowPipeline(batch.opaqueClumps)
+                                                       : *pipeline_.getGrassPipeline(batch.opaqueClumps);
                 if (wanted != boundPipeline) {
                     commandBuffer.bindPipeline(vk::PipelineBindPoint::eGraphics, wanted);
                     boundPipeline = wanted;
@@ -1450,10 +1563,27 @@ namespace york::render {
                                        std::max(batch.flutter, 0.0f), std::max(batch.swayFrequency, 0.0f)};
                 // Main pass: grass.vert reads the LOD from the (otherwise
                 // unused) model slot. Shadow: the cascade, wind, then the LOD.
+                // Each blade otherwise tests every interaction at every
+                // vertex. The batch sphere encloses all the clump roots.
+                // Pack the mask above the colour flag for both pipelines.
+                static_assert(GrassFrameData::kMaxTouches < 23);
+                uint32_t mask = 0;
+                if (grass) {
+                    for (uint32_t i = 0; i < std::min<uint32_t>(grass->touchCount, GrassFrameData::kMaxTouches); ++i) {
+                        const glm::vec4 &touch = grass->touch[i];
+                        const glm::vec4 &sphere = batch.grassBounds;
+                        const glm::vec2 delta{touch.x - sphere.x, touch.z - sphere.z};
+                        const float reach = touch.w + sphere.w;
+                        if (sphere.w <= 0.0f || glm::dot(delta, delta) <= reach * reach)
+                            mask |= 1u << i;
+                    }
+                }
+                glm::vec4 lod = batch.grassLod;
+                lod.w = static_cast<float>((mask << 1u) | (lod.w > 0.5f ? 1u : 0u));
                 const std::array<glm::vec4, 6> push = shadowPass
                     ? std::array<glm::vec4, 6>{shadowViewProj[0], shadowViewProj[1], shadowViewProj[2], shadowViewProj[3],
-                                               params, batch.grassLod}
-                    : std::array<glm::vec4, 6>{batch.grassLod, glm::vec4{0.0f}, glm::vec4{0.0f}, glm::vec4{0.0f},
+                                               params, lod}
+                    : std::array<glm::vec4, 6>{lod, glm::vec4{0.0f}, glm::vec4{0.0f}, glm::vec4{0.0f},
                                                batch.color, params};
                 if (grassPushed != push) {
                     commandBuffer.pushConstants(pipelineLayout,
@@ -1510,15 +1640,7 @@ namespace york::render {
             commandBuffer.bindIndexBuffer(mesh.geometry().getIndexBuffer(), 0, vk::IndexType::eUint32);
             const glm::vec4 params{std::max(batch.windSway, 0.0f), std::max(batch.plantHeight, 0.01f),
                                    std::max(batch.flutter, 0.0f), std::max(batch.swayFrequency, 0.0f)};
-            if (shadowPass) {
-                // The shadow program's "model" is the cascade's projection.
-                struct { glm::mat4 model; glm::vec4 params; } constants{shadowViewProj, params};
-                commandBuffer.pushConstants(pipelineLayout, vk::ShaderStageFlagBits::eVertex, 0, sizeof(constants), &constants);
-            } else {
-                struct { glm::mat4 model; glm::vec4 color; glm::vec4 params; } constants{glm::mat4{1.0f}, batch.color, params};
-                commandBuffer.pushConstants(pipelineLayout,
-                    vk::ShaderStageFlagBits::eVertex | vk::ShaderStageFlagBits::eFragment, 0, sizeof(constants), &constants);
-            }
+            std::optional<glm::vec4> pushedWind;
             const auto instances = shadowPass ? shadow.counts[index] : instanceCounts_[frameIndex][index];
             for (const auto &primitive : mesh.primitives()) {
                 const std::optional<MaterialId> materialId = batch.materialOverride
@@ -1526,6 +1648,27 @@ namespace york::render {
                     : primitive.materialIndex
                     ? std::optional<MaterialId>{MaterialId{static_cast<uint64_t>(*primitive.materialIndex) + 1}}
                     : std::nullopt;
+                glm::vec4 primitiveWind = params;
+                if (batch.canopyWind && (params.x > 0.0f || params.z > 0.0f)) {
+                    const auto *material = materialId ? &assets.material(*materialId) : nullptr;
+                    const bool foliage = material && (material->foliage ||
+                        (material->doubleSided && material->alphaMode == types::MaterialAlphaMode::Mask));
+                    if (!foliage) primitiveWind.x = primitiveWind.z = 0.0f;
+                }
+                if (pushedWind != primitiveWind) {
+                    if (shadowPass) {
+                        struct { glm::mat4 model; glm::vec4 params; } constants{shadowViewProj, primitiveWind};
+                        commandBuffer.pushConstants(pipelineLayout, vk::ShaderStageFlagBits::eVertex,
+                                                    0, sizeof(constants), &constants);
+                    } else {
+                        struct { glm::mat4 model; glm::vec4 color; glm::vec4 params; } constants{
+                            glm::mat4{1.0f}, batch.color, primitiveWind};
+                        commandBuffer.pushConstants(pipelineLayout,
+                            vk::ShaderStageFlagBits::eVertex | vk::ShaderStageFlagBits::eFragment,
+                            0, sizeof(constants), &constants);
+                    }
+                    pushedWind = primitiveWind;
+                }
                 // Both passes read the material (the shadow one for alpha masks).
                 const std::array materialSets{materialId ? assets.materialDescriptorSet(*materialId)
                                                          : assets.fallbackDescriptorSet()};
@@ -1558,6 +1701,42 @@ namespace york::render {
             ring.offsets[index] = offset;
             offset += item.deformedVertices.size_bytes();
         }
+    }
+
+    void Renderer::recordStains(vk::raii::CommandBuffer &commandBuffer, const uint32_t frameIndex,
+                                const VisualAssets &assets, const RenderFrame &frame) {
+        const DeformedVertexRing &ring = deformedRings_[frameIndex];
+        std::vector<StainAtlases::Draw> draws;
+        for (std::size_t index = 0; index < frame.items.size(); ++index) {
+            const RenderItem &item = frame.items[index];
+            if (item.stainSurface == 0 || item.stainResolution == 0)
+                continue;
+            StainAtlases::Draw draw{
+                .surface = item.stainSurface,
+                .resolution = item.stainResolution,
+                .absorbency = item.stainAbsorbency,
+                .clear = item.stainClear,
+                .impacts = item.stainImpacts,
+                .meshKey = item.mesh.value,
+            };
+            // A hidden part keeps its atlas alive without drawing into it
+            // (its deformed vertices were not uploaded; the engine keeps its
+            // impacts queued until it is drawn again).
+            if (item.visible) {
+                const auto &mesh = assets.mesh(item.mesh);
+                const bool deformed = index < ring.offsets.size() && ring.offsets[index] != kNoDeformation;
+                draw.vertexBuffer = deformed ? *ring.buffer : mesh.geometry().getVertexBuffer();
+                draw.vertexOffset = deformed ? ring.offsets[index] : 0;
+                draw.indexBuffer = mesh.geometry().getIndexBuffer();
+                draw.primitives = mesh.primitives();
+                const glm::mat4 &world = item.worldTransform;
+                draw.scale = {glm::length(glm::vec3{world[0]}), glm::length(glm::vec3{world[1]}),
+                              glm::length(glm::vec3{world[2]})};
+            }
+            draws.push_back(draw);
+        }
+        const double now = std::chrono::duration<double>(std::chrono::steady_clock::now() - stainClock_).count();
+        stainAtlases_->record(*commandBuffer, frameIndex, draws, now);
     }
 
     void Renderer::drawSceneObjects(vk::raii::CommandBuffer &commandBuffer,
@@ -1596,6 +1775,7 @@ namespace york::render {
         // this collapses a bind-per-primitive into a handful of binds.
         vk::Pipeline boundPipeline{};
         vk::DescriptorSet boundMaterial{};
+        vk::DescriptorSet boundStain{};
         for (std::size_t itemIndex = 0; itemIndex < frame.items.size(); ++itemIndex) {
             const RenderItem &item = frame.items[itemIndex];
             if (!item.visible)
@@ -1641,7 +1821,8 @@ namespace york::render {
                     glm::mat4 model;
                     glm::vec4 color;
                     glm::vec4 params;
-                } constants{item.worldTransform, item.color, {item.roughnessOverride, 0.0f, 0.0f, 0.0f}};
+                } constants{item.worldTransform, item.color,
+                            {item.roughnessOverride, item.stainAbsorbency, 0.0f, 0.0f}};
                 commandBuffer.pushConstants(
                     pipelineLayout,
                     vk::ShaderStageFlagBits::eVertex | vk::ShaderStageFlagBits::eFragment,
@@ -1685,6 +1866,14 @@ namespace york::render {
                         commandBuffer.bindDescriptorSets(
                             vk::PipelineBindPoint::eGraphics, pipelineLayout, 1, std::array{materialSet}, {});
                         boundMaterial = materialSet;
+                    }
+                    if (!shadowPass) {
+                        const vk::DescriptorSet stainSet = stainAtlases_->sampleSet(item.stainSurface);
+                        if (stainSet != boundStain) {
+                            commandBuffer.bindDescriptorSets(
+                                vk::PipelineBindPoint::eGraphics, pipelineLayout, 2, std::array{stainSet}, {});
+                            boundStain = stainSet;
+                        }
                     }
                 } else {
                     const vk::Pipeline wantedPipeline = *pipeline.getShadowPipeline();
@@ -1799,6 +1988,27 @@ namespace york::render {
             drawInstanced(commandBuffer, frameIndex, assets, frame, *pipeline_.getShadowPipelineLayout(), true, viewProj,
                           cascade);
         }
+        // Liquid drops shade only the two nearest cascades: theirs are
+        // drop-sized shadows, and those cascades are redrawn often enough
+        // (every frame, every other) to follow a moving liquid.
+        if (anyShadowLight) {
+            const auto shadowLight = std::ranges::find_if(frame.lights, [](const types::Light &light) {
+                return light.type == types::LightType::Directional && light.castsShadows;
+            });
+            const glm::vec3 towardLight = glm::length(shadowLight->directionToLight) > 1.0e-6f
+                ? glm::normalize(shadowLight->directionToLight) : glm::vec3{0.0f, 1.0f, 0.0f};
+            for (uint32_t cascade = 0; cascade < 2; ++cascade) {
+                if (!cascadeDue_[cascade])
+                    continue;
+                const float x = static_cast<float>((cascade % 2) * half);
+                const float y = static_cast<float>((cascade / 2) * half);
+                commandBuffer.setViewport(0, vk::Viewport(x, y + static_cast<float>(half), static_cast<float>(half),
+                                                          -static_cast<float>(half), 0.0f, 1.0f));
+                commandBuffer.setScissor(0, vk::Rect2D{{static_cast<int32_t>(x), static_cast<int32_t>(y)}, {half, half}});
+                fluidRenderer_->recordShadows(commandBuffer, frameIndex, frame, *descriptorSets_[frameIndex],
+                                              cascadeViewProj_[cascade], towardLight);
+            }
+        }
 
         commandBuffer.endRendering();
 
@@ -1885,6 +2095,14 @@ namespace york::render {
         // This slot's previous submission has completed, so its GPU timestamps
         // are ready to read before the command buffer is reset and rewritten.
         readGpuTimestamps(currentFrame_);
+        if (gpuTimingEnabled_)
+            gpu_markers::collect(currentFrame_);
+        // ... and the liquid step it recorded has finished: its report is in.
+        if (liquid_ != nullptr && liquidFrames_[currentFrame_] != 0) {
+            liquid_->retire(std::exchange(liquidFrames_[currentFrame_], 0));
+            for (fluid::LiquidResult &result : liquid_->takeResults())
+                liquidResults_.push_back(std::move(result));
+        }
         const vk::Semaphore imageAvailableSemaphore = *imageAvailableSemaphores_[currentFrame_];
         const auto acquireResult = swapchain_.getSwapchain().acquireNextImage(
             UINT64_MAX, imageAvailableSemaphore);
@@ -1968,6 +2186,51 @@ namespace york::render {
                                      vk::to_string(presentResult));
 
         currentFrame_ = (currentFrame_ + 1) % maxFramesInFlight;
+    }
+
+    fluid::LiquidWorld *Renderer::liquidWorld() {
+        if (liquid_ == nullptr && !liquidFailed_) {
+            try {
+                liquid_ = std::make_unique<fluid::LiquidWorld>(fluidRenderer_->compute());
+            } catch (const std::exception &error) {
+                LOG_ERROR("no GPU liquid on this device: {}", error.what());
+                liquidFailed_ = true;
+            }
+        }
+        return liquid_.get();
+    }
+
+    void Renderer::applyLiquid(const fluid::LiquidFrame &frame) {
+        if (frame.empty() && liquid_ == nullptr)
+            return;
+        if (fluid::LiquidWorld *world = liquidWorld())
+            world->apply(frame);
+    }
+
+    void Renderer::stepLiquid(const fluid::LiquidFrame &frame) {
+        if (frame.empty() && liquid_ == nullptr)
+            return;
+        fluid::LiquidWorld *world = liquidWorld();
+        if (world == nullptr)
+            return;
+        try {
+            world->step(frame);
+        } catch (const std::exception &error) {
+            LOG_ERROR("the GPU liquid could not step and is switched off: {}", error.what());
+            liquid_.reset();
+            liquidFailed_ = true;
+            return;
+        }
+        for (fluid::LiquidResult &result : world->takeResults())
+            liquidResults_.push_back(std::move(result));
+    }
+
+    std::vector<fluid::LiquidResult> Renderer::takeLiquidResults() {
+        return std::exchange(liquidResults_, {});
+    }
+
+    std::vector<std::pair<std::string, double>> Renderer::liquidTimings() {
+        return liquid_ != nullptr ? liquid_->timings() : std::vector<std::pair<std::string, double>>{};
     }
 
     void Renderer::recreate() {

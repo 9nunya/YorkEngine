@@ -200,9 +200,6 @@ namespace york::editor {
             return std::nullopt;
         }
 
-        [[nodiscard]] render::ShaderStage stageOf(const fs::path &shader) {
-            return shader.extension() == ".vert" ? render::ShaderStage::Vertex : render::ShaderStage::Fragment;
-        }
     }
 
     GameBuilder::GameBuilder(const engine::Project &project, EditorLog &log) : project_{project}, log_{log} {}
@@ -386,7 +383,7 @@ namespace york::editor {
             const std::string name{meta.name};
             const fs::path file = shaderDir / name;
             const std::string glsl = render::expandIncludes(engine::scene::readFile(file), shaderDir);
-            const std::vector<std::uint32_t> words = compiler.compile(glsl, stageOf(file), name);
+            const std::vector<std::uint32_t> words = compiler.compile(glsl, meta.stage, name);
             if (words.empty())
                 return fail("Shader failed to compile: " + name);
             ++shaders;

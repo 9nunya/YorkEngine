@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <span>
 #include <vector>
 
 #include "engine/core/event.hxx"
@@ -53,12 +54,8 @@ namespace york::engine::physics {
             BodyHandle body{};
             bool moving{false};                 // false: a static body that never moves
         };
-        // The deepest penetration of the sphere into any gathered collider.
-        [[nodiscard]] std::optional<Contact> deepest(glm::vec3 center, float radius) const;
-        [[nodiscard]] std::size_t size() const noexcept { return entries_.size(); }
-
-    private:
-        friend class Simulation;
+        // One gathered collider: its body's pose (the collider's own
+        // localPose is still to be applied), world bounds and motion.
         struct Entry {
             BodyHandle body{};
             Collider collider{};
@@ -69,6 +66,13 @@ namespace york::engine::physics {
             glm::vec3 angularVelocity{0.0f};
             bool moving{false};
         };
+        // The deepest penetration of the sphere into any gathered collider.
+        [[nodiscard]] std::optional<Contact> deepest(glm::vec3 center, float radius) const;
+        [[nodiscard]] std::size_t size() const noexcept { return entries_.size(); }
+        [[nodiscard]] std::span<const Entry> entries() const noexcept { return entries_; }
+
+    private:
+        friend class Simulation;
         std::vector<Entry> entries_;
     };
 
@@ -160,6 +164,7 @@ namespace york::engine::physics {
         [[nodiscard]] PhysicalInstance *instance(BodyHandle handle) const noexcept;
         [[nodiscard]] const RigidBody *body(BodyHandle handle) const noexcept;
         [[nodiscard]] std::size_t bodyCount() const noexcept;
+        [[nodiscard]] std::vector<glm::vec3> movingBodyPositions() const;
         void setLinearVelocity(BodyHandle handle, glm::vec3 velocity);
         void setAngularVelocity(BodyHandle handle, glm::vec3 velocity);
         void setKinematicTarget(BodyHandle handle, PFrame target);
@@ -173,8 +178,8 @@ namespace york::engine::physics {
                                                        float maxDistance, QueryFilter filter = {}) const;
         // Every non-sensor collider (matching the filter) whose bounds touch
         // the box [minimum, maximum].
-        [[nodiscard]] ColliderProbe probeRegion(glm::vec3 minimum, glm::vec3 maximum,
-                                                QueryFilter filter = {}) const;
+        [[nodiscard]] ColliderProbe probeRegion(glm::vec3 minimum, glm::vec3 maximum, QueryFilter filter = {},
+                                                bool movingOnly = false) const;
         // Returns the first surface hit; initial overlaps have distance zero.
         [[nodiscard]] std::optional<QueryHit> sweepSphere(glm::vec3 center, float radius,
             glm::vec3 direction, float maxDistance, QueryFilter filter = {}) const;

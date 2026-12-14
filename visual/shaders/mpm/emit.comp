@@ -1,0 +1,48 @@
+#version 450
+
+// MPM solver, frame step 1 (fluid/mpm_solver.hxx): new particles from the
+// frame's upload appended after the live ones. The count itself is advanced
+// by the compaction that follows (keys.comp reads count + emitted).
+layout(local_size_x = 256) in;
+
+#include "mpm/common.glsl"
+
+struct Emit {
+    vec4 positionMaterial; // xyz position, w material id (uint bits)
+    vec4 velocityLifetime; // xyz velocity, w lifetime (s, <= 0 forever)
+};
+
+layout(std430, set = 0, binding = 0) readonly buffer Uploads { Emit uploads[]; };
+layout(std430, set = 0, binding = 1) writeonly buffer Positions { vec4 positions[]; };
+layout(std430, set = 0, binding = 2) writeonly buffer Velocities { vec4 velocities[]; };
+layout(std430, set = 0, binding = 3) writeonly buffer Affine { vec4 affine[]; };
+layout(std430, set = 0, binding = 4) writeonly buffer Attributes { uvec4 attributes[]; };
+layout(std430, set = 0, binding = 5) writeonly buffer Strain { vec4 strain[]; };
+layout(std430, set = 0, binding = 6) writeonly buffer Surface { vec4 surface[]; };
+layout(std430, set = 0, binding = 7) readonly buffer Report { uint report[]; };
+layout(std430, set = 0, binding = 8) readonly buffer Params {
+    Header h;
+    Material materials[16];
+    Collider colliders[];
+} P;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= P.h.sizes.y)
+        return;
+    uint to = report[kCount] + i;
+    if (to >= P.h.sizes.z)
+        return;
+    Emit e = uploads[i];
+    uint material = min(floatBitsToUint(e.positionMaterial.w), kMaxMaterials - 1u);
+    float mass = P.materials[material].a.x * P.h.scales.x;
+    positions[to] = vec4(e.positionMaterial.xyz, mass);
+    velocities[to] = vec4(e.velocityLifetime.xyz, 1.0);
+    affine[3u * to] = vec4(0.0);
+    affine[3u * to + 1u] = vec4(0.0);
+    affine[3u * to + 2u] = vec4(0.0);
+    attributes[to] = uvec4(material, 0u, floatBitsToUint(0.0), floatBitsToUint(e.velocityLifetime.w));
+    strain[2u * to] = vec4(0.0);
+    strain[2u * to + 1u] = vec4(0.0);
+    surface[to] = vec4(0.0);
+}

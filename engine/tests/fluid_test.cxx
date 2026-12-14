@@ -1,138 +1,46 @@
+// FluidTest: the World's liquid (Fluid, FluidMaterial, FluidSystem) on the
+// GPU solver, the surface layer its settled films become, and the wall
+// runs (WallRuns, pure arithmetic).
+//
+// The GPU half runs the FluidSystem standalone (its own headless device, as a
+// server or a headless engine does); without a Vulkan device it is skipped
+// (77) after the parts that need no GPU have passed.
+#include <algorithm>
+#include <chrono>
 #include <cmath>
+#include <cstdlib>
+#include <cstring>
 #include <iostream>
 #include <memory>
+#include <numbers>
+#include <set>
 #include <stdexcept>
+#include <string>
+#include <vector>
 
 #include <glm/glm.hpp>
+#include <glm/gtc/quaternion.hpp>
 
+#include "engine/core/engine.hxx"
 #include "engine/core/world/world.hxx"
 #include "engine/fluid/fluid_instance.hxx"
-#include "engine/fluid/fluid_solver.hxx"
-#include "engine/fluid/fluid_stains.hxx"
+#include "engine/fluid/fluid_material.hxx"
+#include "engine/fluid/fluid_wall_runs.hxx"
 #include "engine/fluid/fluid_system.hxx"
 #include "engine/physics/simulation.hxx"
+#include "engine/render/mesh_part_instance.hxx"
 #include "engine/render/part_instance.hxx"
+#include "compute/context.hxx"
+#include "render/device.hxx"
 
 namespace {
-    using namespace york::engine::fluid;
-
-    void check(const bool condition, const char *message) {
-        if (!condition) throw std::runtime_error(message);
-    }
-
-    FluidSettings smallSettings() {
-        FluidSettings s;
-        s.smoothingRadius = 0.10f;
-        s.particleRadius = 0.025f;
-        s.solverIterations = 6;
-        return s;
-    }
-
-    // Peak particle speed over the whole set, for the settle test.
-    float peakSpeed(const FluidSolver &solver) {
-        float m = 0.0f;
-        for (std::size_t i = 0; i < solver.particleCount(); ++i)
-            m = std::max(m, glm::length(solver.velocities()[i]));
-        return m;
-    }
-
-    // A dropped block of liquid lands on the floor, never sinks through it,
-    // stays finite and bounded (no explosion), and dissipates toward rest
-    // instead of gaining energy. Tier 1 spreads on a floor rather than holding a
-    // deep pool -- deep standing water is the height-field tier -- so this
-    // asserts the guarantees Tier 1 actually makes, not a mirror-flat pond.
-    void testSettlesOnGround() {
-        FluidSolver solver(smallSettings());
-        solver.setGroundPlane(true, 0.0f);
-        const std::size_t added = solver.emit(EmitBox{{-0.1f, 0.3f, -0.1f}, {0.1f, 0.5f, 0.1f}});
-        check(added > 20, "emit should seed a block of particles");
-
-        for (int i = 0; i < 60; ++i) solver.step(1.0f / 120.0f);
-        const float early = peakSpeed(solver); // just after impact
-        for (int i = 0; i < 740; ++i) solver.step(1.0f / 120.0f);
-        const float late = peakSpeed(solver);  // long after
-
-        float lowest = 1e9f;
-        for (std::size_t i = 0; i < solver.particleCount(); ++i) {
-            const glm::vec3 p = solver.positions()[i];
-            const glm::vec3 v = solver.velocities()[i];
-            check(std::isfinite(p.x) && std::isfinite(p.y) && std::isfinite(p.z), "position must be finite");
-            check(std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z), "velocity must be finite");
-            lowest = std::min(lowest, p.y);
-        }
-        check(lowest > -0.03f, "no particle should sink through the floor");
-        check(late < 8.0f, "velocities must stay bounded (no explosion)");
-        check(late < early, "the liquid must dissipate, not gain energy");
-    }
-
-    // Incompressibility: particles seeded overlapping push apart until the
-    // density constraint is satisfied, so the closest pair ends up near the
-    // rest spacing rather than stacked on top of each other.
-    void testRelaxesOverlap() {
-        FluidSolver solver(smallSettings());
-        solver.setGroundPlane(false);
-        solver.setGravity({0.0f, 0.0f, 0.0f});
-        // All within a tenth of a radius: badly overlapping.
-        for (int i = 0; i < 27; ++i) {
-            const float t = static_cast<float>(i) * 0.001f;
-            solver.addParticle({t, t, t});
-        }
-        const float before = solver.minSpacing();
-        for (int i = 0; i < 120; ++i) solver.step(1.0f / 120.0f);
-        const float after = solver.minSpacing();
-        std::cout << "overlap: min spacing " << before << " -> " << after << "\n";
-        check(after > before * 2.0f, "overlapping particles must spread apart");
-        check(after > solver.settings().particleRadius, "spacing should reach particle scale");
-    }
-
-    // A single particle under gravity rests on the floor at about its radius,
-    // not through it and not floating above it.
-    void testOneParticleRestsOnFloor() {
-        FluidSolver solver(smallSettings());
-        solver.setGroundPlane(true, 0.0f);
-        solver.addParticle({0.0f, 0.5f, 0.0f});
-        for (int i = 0; i < 300; ++i) solver.step(1.0f / 120.0f);
-        const float y = solver.positions()[0].y;
-        check(std::abs(y - solver.settings().particleRadius) < 0.01f, "particle should rest at ~radius above the floor");
-    }
-
-    // Same seed, same steps, identical result: the solver is deterministic, so
-    // it can live in the headless test/replay path like the rigid solver.
-    void testDeterministic() {
-        auto run = [] {
-            FluidSolver solver(smallSettings());
-            solver.setGroundPlane(true, 0.0f);
-            solver.emit(EmitBox{{-0.08f, 0.2f, -0.08f}, {0.08f, 0.4f, 0.08f}, {0.3f, 0.0f, 0.0f}});
-            for (int i = 0; i < 150; ++i) solver.step(1.0f / 120.0f);
-            glm::vec3 sum{0.0f};
-            for (std::size_t i = 0; i < solver.particleCount(); ++i) sum += solver.positions()[i];
-            return sum;
-        };
-        const glm::vec3 a = run();
-        const glm::vec3 b = run();
-        check(a == b, "two identical runs must match bit for bit");
-    }
-
-    // Particles falling past the kill plane are reaped, so splatter does not
-    // accumulate forever.
-    void testReapBelowKill() {
-        FluidSettings s = smallSettings();
-        s.killBelowY = -2.0f;
-        FluidSolver solver(s);
-        solver.setGroundPlane(false);
-        solver.addParticle({0.0f, 0.0f, 0.0f});
-        const std::size_t before = solver.particleCount();
-        for (int i = 0; i < 200; ++i) solver.step(1.0f / 120.0f); // falls freely
-        check(before == 1, "one particle seeded");
-        check(solver.particleCount() == 0, "particle past the kill plane should be reaped");
-    }
-}
-
-namespace world_coupled {
     using namespace york::engine;
     using namespace york::engine::physics;
+    namespace gpu = ::york::fluid;
 
-    void check(const bool condition, const char *message) {
+    constexpr int kSkip = 77;
+
+    void check(const bool condition, const std::string &message) {
         if (!condition) throw std::runtime_error(message);
     }
 
@@ -148,312 +56,959 @@ namespace world_coupled {
         return raw;
     }
 
-    FluidInstance *addFluid(World &world) {
+    FluidInstance *addFluid(World &world, const std::string_view preset) {
         auto fluid = std::make_unique<FluidInstance>();
+        auto material = std::make_unique<FluidMaterialInstance>();
+        material->setPreset(preset);
+        fluid->addChild(std::move(material));
         FluidInstance *raw = fluid.get();
         world.addChild(std::move(fluid));
         return raw;
     }
 
-    // Liquid poured onto a floor Part (no built-in ground plane: the World's
-    // body holds it) comes to rest on top, reports where it landed with the
-    // floor's normal, and is drawn one drop per particle.
-    void testRestsOnWorldFloor() {
-        World world;
-        Simulation simulation{world};
-        FluidSystem fluids{world, simulation};
-        addBox(world, {0.0f, -0.5f, 0.0f}, {4.0f, 1.0f, 4.0f}, BodyMode::Static);
-        FluidInstance *fluid = addFluid(world);
-        // Particles kept as particles (no stains), drawing their shadows.
-        fluid->setStainsEnabled(false);
-        fluid->setCastShadows(true);
-        const std::size_t poured = fluid->emit({0.0f, 0.4f, 0.0f}, {0.0f, -2.0f, 0.0f}, 300, 0.08f, 0.2f);
-        check(poured == 300, "emit did not add every particle");
-        for (int tick = 0; tick < 600; ++tick) simulation.step();
-        const auto positions = fluid->solver().positions();
-        check(positions.size() == 300, "particles were lost on the floor");
-        float lowest = 1.0e9f;
-        for (const glm::vec3 &p : positions) lowest = std::min(lowest, p.y);
-        std::cout << "floor: lowest " << lowest << " m\n";
-        check(lowest > -0.005f, "liquid sank into the floor body");
-        const auto impacts = fluid->takeImpacts();
-        check(!impacts.empty(), "landing on the floor reported no impacts");
-        bool upward = true;
-        for (const auto &impact : impacts) upward = upward && impact.normal.y > 0.9f && impact.speed > 0.0f;
-        check(upward, "floor impacts should face up with a speed");
-        check(fluid->takeImpacts().empty(), "impacts were not cleared by the take");
-
-        fluids.setDropMesh(york::render::MeshId{7});
-        std::vector<york::render::InstanceBatch> batches;
-        std::vector<york::render::FluidDraw> draws;
-        fluids.build(batches, draws);
-        check(batches.size() == 1 && batches.front().transforms.size() == 300, "one drop per particle in one batch");
-        check(batches.front().mesh.value == 7, "drops use the drop mesh");
-        check(batches.front().shadowOnly, "the drop batch only casts shadows (the surface is the fluid renderer's)");
-        check(draws.size() == 1 && draws.front().particles.size() == 300, "one surface per liquid, every particle in it");
-        const glm::vec3 a = draws.front().absorption;
-        check(a.x >= 0.0f && a.y >= 0.0f && a.z >= 0.0f, "absorption is non-negative");
-    }
-
-    // Poured onto a static floor, the liquid leaves the simulation as stains:
-    // no particles left, every drop's volume in the stains, the landings
-    // still reported, and drawn as stains with no drop shadows by default.
-    void testStainsOnWorldFloor() {
-        World world;
-        Simulation simulation{world};
-        FluidSystem fluids{world, simulation};
-        addBox(world, {0.0f, -0.5f, 0.0f}, {4.0f, 1.0f, 4.0f}, BodyMode::Static);
-        FluidInstance *fluid = addFluid(world);
-        check(fluid->applyPreset("Blood"), "Blood is a preset");
-        check(!fluid->applyPreset("Lava"), "an unknown preset is refused");
-        const std::size_t poured = fluid->emit({0.0f, 0.4f, 0.0f}, {0.0f, -2.0f, 0.0f}, 200, 0.08f, 0.2f);
-        for (int tick = 0; tick < 600; ++tick) simulation.step();
-        check(fluid->particleCount() == 0, "liquid on a static floor should all have become stains");
-        const auto stains = fluid->stains().stains();
-        float volume = 0.0f;
-        for (const fluid::Stain &stain : stains) volume += stain.volume;
-        const float expected = static_cast<float>(poured) * fluid->particleVolume();
-        std::cout << "stains: " << stains.size() << " from " << poured << " drops, volume " << volume << " of "
-                  << expected << " m^3\n";
-        glm::vec3 lo{1e9f}, hi{-1e9f};
-        float biggest = 0.0f;
-        for (const fluid::Stain &stain : stains) {
-            lo = glm::min(lo, stain.position);
-            hi = glm::max(hi, stain.position);
-            biggest = std::max(biggest, stain.volume);
-        }
-        std::cout << "stains span " << hi.x - lo.x << " x " << hi.z - lo.z << " m, biggest holds "
-                  << biggest / expected * 100.0f << "%\n";
-        check(!stains.empty() && stains.size() < poured / 2, "a pour should pool into stains, not one per drop");
-        check(std::abs(volume - expected) < expected * 1.0e-3f, "stains must hold all the liquid poured");
-        for (const fluid::Stain &stain : stains) {
-            check(stain.normal.y > 0.99f && !stain.wall, "floor stains lie flat");
-            check(std::abs(stain.position.y) < 0.02f, "stains lie on the floor's top");
-            check(stain.radius > 0.0f, "a stain has spread");
-        }
-        check(!fluid->takeImpacts().empty(), "landings are still reported");
-
-        fluids.setDropMesh(york::render::MeshId{7});
-        std::vector<york::render::InstanceBatch> batches;
-        std::vector<york::render::FluidDraw> draws;
-        fluids.build(batches, draws);
-        check(batches.empty(), "no drop shadows unless CastShadows");
-        check(draws.size() == 1 && draws.front().particles.empty() && draws.front().stains.size() == stains.size(),
-              "stains are drawn with the liquid");
-        const std::size_t floorStains = stains.size();
-        {
-            // A static crate with blood on it, then destroyed: its stains go.
-            Part *crate = addBox(world, {2.0f, 0.25f, 0.0f}, {0.5f, 0.5f, 0.5f}, BodyMode::Static);
-            fluid->emit({2.0f, 0.7f, 0.0f}, {0.0f, -1.0f, 0.0f}, 10, 0.02f, 0.0f);
-            for (int tick = 0; tick < 120; ++tick) simulation.step();
-            const std::size_t withCrate = fluid->stains().size();
-            check(withCrate > floorStains, "blood on the crate stains it");
-            crate->destroy();
-            for (int tick = 0; tick < 4; ++tick) simulation.step();
-            std::cout << "crate: " << withCrate << " stains with it, " << fluid->stains().size() << " after\n";
-            check(fluid->stains().size() == floorStains, "a destroyed part's stains go with it");
-        }
-    }
-
-    // Blood thrown at a static wall runs down it; drops landing on a body
-    // that moves stay particles (nothing to lie still on).
-    void testRunsDownWall() {
-        World world;
-        Simulation simulation{world, {.gravity = {0.0f, -9.81f, 0.0f}}};
-        FluidSystem fluids{world, simulation};
-        addBox(world, {0.0f, 1.0f, -0.6f}, {3.0f, 2.0f, 0.2f}, BodyMode::Static);
-        FluidInstance *fluid = addFluid(world);
-        fluid->applyPreset("Blood");
-        fluid->emit({0.0f, 1.2f, 0.0f}, {0.0f, 0.5f, -4.0f}, 60, 0.02f, 0.3f);
-        for (int tick = 0; tick < 1200; ++tick) simulation.step();
-        float run = 0.0f;
-        bool onWall = false;
-        for (const fluid::Stain &stain : fluid->stains().stains()) {
-            onWall = onWall || stain.wall;
-            if (stain.wall) run = std::max(run, stain.runLength);
-        }
-        std::cout << "wall: " << fluid->stains().size() << " stains, longest run " << run << " m\n";
-        check(onWall, "blood thrown at a wall stains it");
-        check(run > 0.05f, "a wall stain holding more than the wall holds runs down it");
-    }
-
-    // Drops sitting on a platform moving sideways go with it: the surface's
-    // own velocity is what they rest against.
-    void testCarriedByMovingBody() {
-        World world;
-        Simulation simulation{world, {.gravity = {0.0f, -9.81f, 0.0f}}};
-        FluidSystem fluids{world, simulation};
-        Part *platform = addBox(world, {0.0f, -0.5f, 0.0f}, {3.0f, 1.0f, 3.0f}, BodyMode::Kinematic);
-        FluidInstance *fluid = addFluid(world);
-        fluid->setFriction(0.9f);
-        fluid->emit({0.0f, 0.1f, 0.0f}, {0.0f, 0.0f, 0.0f}, 40, 0.05f, 0.0f);
-        const BodyHandle handle = simulation.bodyFor(*platform).value();
-        const float speed = 1.0f;
-        float x = 0.0f;
-        for (int tick = 0; tick < 450; ++tick) {
-            x += speed / 300.0f;
-            simulation.setKinematicTarget(handle, PFrame{.position = {x, -0.5f, 0.0f}});
+    // Physics ticks (300 Hz) for `seconds`, the engine's per-frame update at 60 Hz.
+    void run(Simulation &simulation, FluidSystem &fluids, const float seconds) {
+        const int ticks = static_cast<int>(std::lround(seconds * 300.0f));
+        for (int tick = 0; tick < ticks; ++tick) {
             simulation.step();
+            if (tick % 5 == 4) fluids.update(1.0f / 60.0f);
         }
-        float mean = 0.0f;
-        for (const glm::vec3 &v : fluid->solver().velocities()) mean += v.x;
-        mean /= static_cast<float>(fluid->particleCount());
-        std::cout << "carried: platform " << speed << " m/s, drops " << mean << " m/s\n";
-        check(mean > 0.6f * speed, "drops on a moving body were not carried with it");
+    }
+
+    // ---- No GPU needed ---------------------------------------------------------
+
+    // Presets set what the solver is given; any edit makes the material Custom.
+    void testPresets() {
+        FluidMaterialInstance material;
+        check(material.preset() == "Water", "a new FluidMaterial is water");
+        const gpu::Material water = material.solverMaterial();
+        check(water.density == 1000.0f && water.viscosity == 0.001f && water.shearModulus == 0.0f &&
+                  std::abs(water.surfaceTension - 0.072f) < 1e-6f,
+              "Water maps to water's density, viscosity and surface tension");
+
+        material.setPreset("Honey");
+        const gpu::Material honey = material.solverMaterial();
+        check(honey.viscosity == 10.0f && honey.density == 1420.0f, "Honey is 10 Pa*s at 1420 kg/m^3");
+
+        material.setPreset("Gelatin");
+        const gpu::Material gel = material.solverMaterial();
+        check(gel.shearModulus > 1000.0f && gel.yieldStress > 0.0f, "Gelatin is an elastic solid that yields");
+
+        material.setPreset("Mud");
+        const gpu::Material mud = material.solverMaterial();
+        check(mud.flowIndex < 1.0f && mud.yieldStress > 0.0f && material.opacity() == 1.0f,
+              "Mud is opaque, shear-thinning and has a yield stress");
+
+        material.setPreset("Blood");
+        check(material.extinction().r < material.extinction().g, "blood keeps red and absorbs green");
+        const glm::vec3 stain = material.stainColor();
+        check(stain.r > stain.g * 3.0f, "blood stains red");
+
+        material.setPreset("Oil");
+        check(material.iridescence() > 0.0f && material.wallRunSettings().dryTime == 0.0f, "oil shimmers and never dries");
+        check(material.surfaceMaterial(true).evaporation == 0.0f, "an oil pool never evaporates");
+        material.setPreset("Blood");
+        const gpu::SurfaceMaterial bloodPool = material.surfaceMaterial(true);
+        check(bloodPool.evaporation > 0.0f && bloodPool.solids > 0.0f && bloodPool.staining > 0.0f,
+              "a blood pool dries to a residue that stains");
+        check(material.surfaceMaterial(false).solids == 0.0f, "with Stains off it leaves no residue");
+        material.setPreset("Honey");
+        const gpu::SurfaceMaterial honeyPool = material.surfaceMaterial(true);
+        material.setPreset("Water");
+        const gpu::SurfaceMaterial waterPool = material.surfaceMaterial(false);
+        check(honeyPool.viscosity > 1000.0f * waterPool.viscosity && honeyPool.poolDepth > waterPool.poolDepth,
+              "honey creeps and stands deeper than water");
+        material.setPreset("Oil");
+
+        // Setting a value it already has keeps the preset (a saved preset
+        // loads its own values back); changing one makes it Custom.
+        material.setPreset("Honey");
+        material.setDensity(1420.0f);
+        check(material.preset() == "Honey", "re-setting the preset's own value keeps the preset");
+        material.setViscosity(2.0f);
+        check(material.preset() == "Custom" && material.solverMaterial().viscosity == 2.0f,
+              "an edited material is Custom with the edit");
+        bool refused = false;
+        try {
+            material.setPreset("Lava");
+        } catch (const std::invalid_argument &) {
+            refused = true;
+        }
+        check(refused, "an unknown preset is refused");
+        std::cout << "presets: ok\n";
+    }
+
+    // Emit, EmitBox and EmitStream lay particles at the solver's spacing.
+    void testEmits() {
+        World world;
+        Simulation simulation{world};
+        FluidSystem fluids{world, simulation};
+        // A stand-in renderer: the frames the system would hand it.
+        std::vector<gpu::LiquidFrame> frames;
+        fluids.setRenderer([&frames](const gpu::LiquidFrame &frame) {
+            frames.push_back(frame);
+            return std::vector<gpu::LiquidResult>{};
+        });
+        FluidInstance *fluid = addFluid(world, "Honey");
+        const float v0 = FluidInstance::kParticleVolume;
+
+        // 10.5 particles' worth: 10 now, the half carried over.
+        check(fluid->emit({0, 1, 0}, {0, 0, 0}, 10.5f * v0, 0.0f) == 10, "Emit lays volume / particle volume");
+        check(fluid->emit({0, 1, 0}, {0, 0, 0}, 0.6f * v0, 0.0f) == 1, "the remainder carries over");
+        // A cone of 0.3 rad round +x at 4 m/s.
+        fluid->emit({0, 1, 0}, {4, 0, 0}, 200.0f * v0, 0.3f);
+        // A 3 x 3 x 3 block, rotated.
+        const PFrame frame{.position = {0, 2, 0}, .rotation = glm::angleAxis(0.5f, glm::vec3{0, 1, 0})};
+        check(fluid->emitBox(frame, glm::vec3{3.0f * FluidInstance::kSpacing}, {}) == 27, "EmitBox fills at the spacing");
+        check(fluid->particleCount() == 238, "the count includes what is not sent yet");
+
+        const std::optional<gpu::LiquidFrame> taken = fluids.takeFrame();
+        check(taken && taken->emits.size() == 238, "a frame carries every emitted particle");
+        check(taken->materials.size() == 1 && taken->materials[0].viscosity == 10.0f,
+              "the frame's material table holds the Fluid's material in its slot");
+        int inCone = 0;
+        for (std::size_t i = 11; i < 211; ++i) {
+            const glm::vec3 v = taken->emits[i].velocity;
+            if (std::abs(glm::length(v) - 4.0f) < 1e-3f && v.x / glm::length(v) >= std::cos(0.3f) - 1e-4f) ++inCone;
+        }
+        check(inCone == 200, "a spread emit keeps its speed and stays within the cone");
+
+        // A jet 2 m/s down, 1 cm across: a 5-particle disk every 7.5 mm.
+        fluid->emitStream({0, 1, 0}, {0, -2, 0}, 0.01f, 1.0f, 0.5f);
+        // A layer due tau into a frame goes in at origin - v tau, so each
+        // frame's layers lie one spacing apart up the jet from the nozzle.
+        int emitted = 0;
+        bool spaced = true;
+        for (int f = 0; f < 40; ++f) {
+            for (int tick = 0; tick < 5; ++tick) simulation.step();
+            const std::optional<gpu::LiquidFrame> next = fluids.takeFrame();
+            if (!next) continue;
+            emitted += static_cast<int>(next->emits.size());
+            std::set<float> heights;
+            for (const gpu::EmitParticle &p : next->emits) heights.insert(p.position.y);
+            spaced = spaced && heights.size() * 5 == next->emits.size();
+            float previous = -1.0f;
+            for (const float y : heights) {
+                if (previous >= 0.0f) spaced = spaced && std::abs(y - previous - FluidInstance::kSpacing) < 1e-5f;
+                spaced = spaced && y >= 1.0f - 1e-5f && y <= 1.0f + 2.0f / 60.0f + 1e-5f;
+                previous = y;
+            }
+        }
+        const int expected = static_cast<int>(std::round(0.5f * 2.0f / FluidInstance::kSpacing)) * 5;
+        std::cout << "stream: " << emitted << " particles (expected about " << expected << ")\n";
+        check(std::abs(emitted - expected) <= 10 && emitted % 5 == 0, "a stream lays one disk per spacing travelled");
+        check(spaced, "a frame's layers are whole disks a spacing apart, behind the nozzle by their time");
+
+        // A host stepping the world without drawing it: the system steps the
+        // liquid itself after two undrawn frames.
+        frames.clear();
+        fluid->emit({0, 1, 0}, {}, v0, 0.0f);
+        run(simulation, fluids, 0.1f);
+        check(!frames.empty(), "undrawn frames are stepped through the renderer anyway");
+
+        fluid->clear();
+        const std::optional<gpu::LiquidFrame> cleared = fluids.takeFrame();
+        check(cleared && (cleared->clearMask & 1u) != 0, "Clear sends its slot's clear");
+        std::cout << "emits: ok\n";
+    }
+
+
+    // Rendered mode, reports one to two frames late: liquid emitted far from
+    // any reported liquid keeps the solids under it in the frames after its
+    // own, before its report is back (else it fell through the floor).
+    void testSolidsRoundInFlightEmits() {
+        World world;
+        Simulation simulation{world};
+        FluidSystem fluids{world, simulation};
+        fluids.setRenderer([](const gpu::LiquidFrame &) { return std::vector<gpu::LiquidResult>{}; });
+        addBox(world, {0.0f, -0.5f, 0.0f}, {1.0f, 1.0f, 1.0f}, BodyMode::Static);
+        addBox(world, {6.0f, -0.5f, 0.0f}, {1.0f, 1.0f, 1.0f}, BodyMode::Static);
+        FluidInstance *fluid = addFluid(world, "Blood");
+        fluid->emit({6.0f, 0.05f, 0.0f}, {0.0f, -1.0f, 0.0f}, 20.0f * FluidInstance::kParticleVolume, 0.0f);
+        const auto floorSent = [&](const char *when) {
+            const auto &colliders = fluids.lastColliders();
+            const bool sent = std::ranges::any_of(colliders, [&](const gpu::Collider &c) {
+                return c.shape == gpu::ColliderShape::Box && std::abs(c.position.x - 6.0f) < 1e-3f;
+            });
+            check(sent, std::string{"the floor under the emitted liquid is sent "} + when);
+        };
+        for (int tick = 0; tick < 5; ++tick) simulation.step();
+        check(fluids.takeFrame().has_value(), "a frame with the emit");
+        floorSent("with the emit");
+        for (int frame = 0; frame < 2; ++frame) {
+            for (int tick = 0; tick < 5; ++tick) simulation.step();
+            check(fluids.takeFrame().has_value(), "a frame after the emit");
+            floorSent("while its report is not back");
+        }
+        std::cout << "in-flight emits keep their solids: ok\n";
+    }
+
+    // ---- On the GPU ------------------------------------------------------------
+
+    // Liquid poured onto a floor appears on the GPU, lands, fires Impacted
+    // with the floor as `hit`, and settles into a pool in the surface layer.
+    void testPourOntoFloor() {
+        World world;
+        Simulation simulation{world};
+        FluidSystem fluids{world, simulation};
+        Part *floor = addBox(world, {0.0f, -0.5f, 0.0f}, {2.0f, 1.0f, 2.0f}, BodyMode::Static);
+        FluidInstance *fluid = addFluid(world, "Blood");
+        std::vector<FluidImpact> impacts;
+        auto connection = fluid->Impacted.connect([&impacts](const FluidImpact &impact) { impacts.push_back(impact); });
+        const int added = fluid->emitBox(PFrame{.position = {0.0f, 0.2f, 0.0f}}, glm::vec3{0.06f}, {0.0f, -1.0f, 0.0f});
+        check(added == 512, "an 8 x 8 x 8 block");
+        const auto started = std::chrono::steady_clock::now();
+        run(simulation, fluids, 0.1f);
+        check(fluids.gpuAvailable(), "a headless GPU device simulates the liquid");
+        check(fluids.lastReport().has_value(), "the GPU reported back");
+        std::cout << "pour: " << fluid->particleCount() << " particles after 0.1 s, report says "
+                  << fluids.lastReport()->particles << "\n";
+        check(fluid->particleCount() == 512 && fluids.lastReport()->particles == 512, "GPU particles appear, all of them");
+        check(!fluids.lastColliders().empty(), "the floor is sent as a collider");
+        {
+            std::vector<york::render::FluidDraw> draws;
+            fluids.build(draws);
+            check(draws.size() == 1 && draws.front().run == 0, "the Fluid is drawn from its GPU run");
+            check(std::abs(draws.front().radius - fluid->particleSize()) < 1e-6f, "the drawn radius is ParticleSize");
+        }
+        run(simulation, fluids, 0.6f);
+        const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
+        float volume = 0.0f;
+        bool upward = true, onFloor = true;
+        for (const FluidImpact &impact : impacts) {
+            volume += impact.volume;
+            upward = upward && impact.normal.y > 0.8f && impact.speed > 0.0f;
+            onFloor = onFloor && impact.hit == floor;
+        }
+        std::cout << "impacts: " << impacts.size() << " events, " << volume * 1e6f << " ml (poured "
+                  << 512.0f * FluidInstance::kParticleVolume * 1e6f << " ml), " << seconds << " s wall\n";
+        check(!impacts.empty(), "Impacted fires when the liquid lands");
+        check(upward, "floor impacts face up with a speed");
+        check(onFloor, "Impacted's hit is the floor Part");
+        // A 4.5 cm block spreads to a pool a few millimetres deep: thinner
+        // than a particle, it leaves the solver for the layer.
+        run(simulation, fluids, 3.0f);
+        check(fluids.lastSurfaceReport().has_value(), "the surface layer reported back");
+        const double pooled = fluids.lastSurfaceReport()->volume[0];
+        std::cout << "pool: " << pooled * 1e6 << " ml in the layer, " << fluid->particleCount() << " particles left\n";
+        check(pooled > 0.5 * 512.0 * FluidInstance::kParticleVolume, "the spread pour lies in the surface layer");
+        std::vector<york::render::FluidDraw> draws;
+        fluids.build(draws);
+        check(draws.size() == 1 && draws.front().run == 0, "the Fluid keeps its slot (its pool's look) while it pools");
+
+        // Clear empties it on the GPU, its pool too.
+        fluid->clear();
+        run(simulation, fluids, 0.2f);
+        check(fluid->particleCount() == 0 && fluids.lastReport()->particles == 0, "Clear removes the liquid");
+        check(fluids.lastSurfaceReport()->volume[0] == 0.0 && fluids.lastSurfaceReport()->residue[0] == 0.0,
+              "Clear removes its pool and residue");
+        check(!fluids.slotOf(*fluid).has_value(), "a cleared Fluid gives its slot back");
+        connection.disconnect();
+    }
+
+    // Blood striking a MeshPart with staining on stains it in its colour.
+    void testStainsMeshPart() {
+        World world;
+        Simulation simulation{world};
+        FluidSystem fluids{world, simulation};
+        auto shirt = std::make_unique<MeshPartInstance>(york::render::MeshId{}, "Shirt");
+        shirt->setSize({0.6f, 0.2f, 0.6f});
+        shirt->setPosition({0.0f, 0.0f, 0.0f});
+        shirt->setBodyMode(BodyMode::Static);
+        shirt->setStainResolution(256);
+        MeshPartInstance *mesh = shirt.get();
+        world.addChild(std::move(shirt));
+        FluidInstance *fluid = addFluid(world, "Blood");
+        Instance *hit = nullptr;
+        auto connection = fluid->Impacted.connect([&hit](const FluidImpact &impact) {
+            if (impact.hit != nullptr) hit = impact.hit;
+        });
+        fluid->emit({0.0f, 0.3f, 0.0f}, {0.0f, -2.0f, 0.0f}, 3.0e-6f, 0.1f);
+        run(simulation, fluids, 0.5f);
+        const auto stains = mesh->pendingStains();
+        std::cout << "mesh stains: " << stains.size() << " pending\n";
+        check(hit == mesh, "Impacted reports the MeshPart");
+        check(!stains.empty(), "an impact stains a MeshPart with staining on");
+        const glm::vec3 blood = fluid->effectiveMaterial()->stainColor();
+        check(glm::length(stains.front().color - blood) < 1e-4f && stains.front().wetness == 1.0f,
+              "the stain is the liquid's colour, wet");
+        check(fluid->wallRuns().size() == 0, "a MeshPart is stained, not given a wall run");
+
+        // With Stains off it is not.
+        const std::size_t before = mesh->pendingStains().size();
+        fluid->setStainsEnabled(false);
+        fluid->emit({0.1f, 0.3f, 0.0f}, {0.0f, -2.0f, 0.0f}, 3.0e-6f, 0.1f);
+        run(simulation, fluids, 0.5f);
+        check(mesh->pendingStains().size() == before, "Stains off leaves the MeshPart clean");
+        connection.disconnect();
+    }
+
+    // A removed Fluid's liquid goes, and its slot is reused by another.
+    void testSlots() {
+        World world;
+        Simulation simulation{world};
+        FluidSystem fluids{world, simulation};
+        addBox(world, {0.0f, -0.5f, 0.0f}, {2.0f, 1.0f, 2.0f}, BodyMode::Static);
+        FluidInstance *water = addFluid(world, "Water");
+        FluidInstance *honey = addFluid(world, "Honey");
+        // Still falling when counted (a blob settled on the floor thins
+        // into the surface layer).
+        water->emit({0.0f, 0.8f, 0.0f}, {}, 100.0f * FluidInstance::kParticleVolume, 0.0f);
+        honey->emit({0.3f, 0.8f, 0.0f}, {}, 50.0f * FluidInstance::kParticleVolume, 0.0f);
+        run(simulation, fluids, 0.1f);
+        check(fluids.slotOf(*water) == 0u && fluids.slotOf(*honey) == 1u, "each Fluid has its own material slot");
+        check(fluids.lastReport()->materials[0].count == 100 && fluids.lastReport()->materials[1].count == 50,
+              "each slot holds its Fluid's particles");
+        water->destroy();
+        run(simulation, fluids, 0.1f);
+        check(fluids.lastReport()->materials[0].count == 0 && fluids.lastReport()->materials[1].count == 50,
+              "a removed Fluid's liquid goes with it");
+        std::cout << "slots: ok\n";
+    }
+
+
+    // Spray thrown at a wall: in flight it is counted and drawn, where it
+    // strikes it fires Impacted on the wall and runs down it (the finest
+    // droplets, slowed by the air, fall short onto the floor). The Fluid
+    // keeps its slot while its liquid lies on the wall and floor, and gives
+    // it back once cleared.
+    void testSprayStrikesWall() {
+        World world;
+        Simulation simulation{world};
+        FluidSystem fluids{world, simulation};
+        Part *wall = addBox(world, {0.6f, 1.0f, 0.0f}, {0.1f, 2.0f, 1.0f}, BodyMode::Static);
+        Part *floor = addBox(world, {0.0f, -0.5f, 0.0f}, {2.0f, 1.0f, 2.0f}, BodyMode::Static);
+        FluidInstance *fluid = addFluid(world, "Blood");
+        float volume = 0.0f, wallVolume = 0.0f;
+        int impacts = 0;
+        bool facing = true;
+        auto connection = fluid->Impacted.connect([&](const FluidImpact &impact) {
+            volume += impact.volume;
+            ++impacts;
+            if (impact.hit == wall) {
+                wallVolume += impact.volume;
+                facing = facing && impact.normal.x < -0.9f;
+            } else {
+                facing = facing && impact.hit == floor && impact.normal.y > 0.9f;
+            }
+        });
+        const float thrown = 4.0e-7f;
+        const int droplets = fluid->emitSpray({0.0f, 1.0f, 0.0f}, {5.0f, 0.3f, 0.0f}, thrown, 0.2f, 0.0003f, 0.0015f);
+        check(droplets > 100, "EmitSpray makes droplets (" + std::to_string(droplets) + ")");
+        check(fluid->sprayCount() == droplets, "droplets count as in flight at once");
+        run(simulation, fluids, 1.0f / 30.0f);
+        check(fluids.slotOf(*fluid).has_value(), "spray alone holds a slot");
+        {
+            std::vector<york::render::FluidDraw> draws;
+            fluids.build(draws);
+            check(draws.size() == 1 && draws.front().spray && draws.front().run == 0, "the spray is drawn from its run");
+        }
+        run(simulation, fluids, 1.0f);
+        std::cout << "spray: " << droplets << " droplets, " << impacts << " impacts, "
+                  << volume / thrown * 100.0f << "% of the volume (" << wallVolume / thrown * 100.0f
+                  << "% on the wall); wall runs " << fluid->wallRuns().size() << "\n";
+        check(impacts > 0, "spray striking a wall fires Impacted");
+        check(facing, "spray impacts face the spray (the wall's face, the floor's top)");
+        check(wallVolume > 0.8f * thrown, "most of the spray reaches the wall");
+        check(volume > 0.95f * thrown, "the impacts carry the spray's volume");
+        check(fluid->wallRuns().size() > 0, "spray on the wall becomes wall runs");
+        check(fluid->sprayCount() == 0 && fluids.lastReport()->sprayDrops == 0, "no droplet is left in flight");
+        check(fluids.slotOf(*fluid).has_value(), "the Fluid keeps its slot while its liquid lies about");
+        fluid->clear();
+        run(simulation, fluids, 0.2f);
+        check(fluid->wallRuns().size() == 0, "Clear takes its wall runs");
+        check(!fluids.slotOf(*fluid).has_value(), "a cleared Fluid gives its slot back");
+        connection.disconnect();
+    }
+
+    // Positions (xyz, mass) and velocities (xyz, J) of the standalone
+    // liquid's live particles.
+    struct Downloaded {
+        std::vector<glm::vec4> positions, velocities;
+    };
+    Downloaded download(FluidSystem &fluids) {
+        Downloaded out;
+        gpu::LiquidWorld *liquid = fluids.standaloneLiquid();
+        york::compute::Context *context = fluids.standaloneContext();
+        if (liquid == nullptr || context == nullptr || !fluids.lastReport()) return out;
+        const uint32_t count = fluids.lastReport()->particles;
+        if (count == 0) return out;
+        const vk::DeviceSize bytes = count * sizeof(glm::vec4);
+        york::compute::Buffer positions{context->device(), bytes, york::compute::Memory::Readback};
+        york::compute::Buffer velocities{context->device(), bytes, york::compute::Memory::Readback};
+        context->submitAndWait([&](const vk::CommandBuffer commands) {
+            context->copy(commands, liquid->solver().positions(), positions, bytes);
+            context->copy(commands, liquid->solver().velocities(), velocities, bytes);
+        });
+        out.positions.resize(count);
+        out.velocities.resize(count);
+        std::memcpy(out.positions.data(), positions.mapped(), bytes);
+        std::memcpy(out.velocities.data(), velocities.mapped(), bytes);
+        return out;
+    }
+
+    // A thin stream of a liquid poured from 0.8 m onto a pedestal's top
+    // splats, spreads a little and stays: it neither bursts outward on
+    // landing nor skates off the edges.
+    void testStreamLandsAndStays(const std::string_view preset, const float mustStay) {
+        World world;
+        Simulation simulation{world};
+        FluidSystem fluids{world, simulation};
+        addBox(world, {0.0f, -0.5f, 0.0f}, {6.0f, 1.0f, 6.0f}, BodyMode::Static);
+        // A 0.5 m pedestal, its top 0.4 m square.
+        constexpr float kTop = 0.5f, kHalf = 0.2f;
+        addBox(world, {0.0f, kTop * 0.5f, 0.0f}, {2.0f * kHalf, kTop, 2.0f * kHalf}, BodyMode::Static);
+        FluidInstance *fluid = addFluid(world, preset);
+        fluid->setMaxParticles(30000);
+        fluid->setStainsEnabled(false);
+        // The showcase's pour: 9 mm across, 0.12 l/s, leaving at 0.5 m/s.
+        fluid->emitStream({0.0f, kTop + 0.8f, 0.0f}, {0.0f, -0.5f, 0.0f}, 0.009f, 1.2e-4f, 3.0f);
+        float fastest = 0.0f;
+        for (int step = 0; step < 30; ++step) {
+            run(simulation, fluids, 0.1f);
+            if (fluids.lastReport()) fastest = std::max(fastest, fluids.lastReport()->maxSpeed);
+        }
+        // Settled: 2 s after the pour ends.
+        run(simulation, fluids, 2.0f);
+        const Downloaded state = download(fluids);
+        const auto count = static_cast<int>(state.positions.size());
+        int onTop = 0, sliding = 0;
+        float minJ = 2.0f;
+        for (int i = 0; i < count; ++i) {
+            const glm::vec3 x{state.positions[i]};
+            const glm::vec3 v{state.velocities[i]};
+            minJ = std::min(minJ, state.velocities[i].w);
+            if (std::abs(x.x) <= kHalf + 0.01f && std::abs(x.z) <= kHalf + 0.01f && x.y >= kTop - 0.01f) ++onTop;
+            if (glm::length(glm::vec2{v.x, v.z}) > 0.5f) ++sliding;
+        }
+        std::cout << preset << " stream onto a pedestal: " << count << " particles, " << onTop << " on top ("
+                  << (count > 0 ? 100.0f * static_cast<float>(onTop) / static_cast<float>(count) : 0.0f)
+                  << " %), " << sliding << " sliding over 0.5 m/s, fastest during the pour " << fastest
+                  << " m/s, settled min J " << minJ << "\n";
+        // What settled thinner than a particle is in the surface layer: on
+        // the pedestal's top (its bed there), or anywhere.
+        double layerTop = 0.0, layerAll = 0.0;
+        if (gpu::LiquidWorld *liquid = fluids.standaloneLiquid()) {
+            const auto cells = liquid->surface().download(0);
+            const gpu::SurfaceLayer::Placement &p = liquid->surface().placements()[0];
+            const double area = static_cast<double>(p.cellSize) * p.cellSize;
+            for (uint32_t j = 0; j < p.size; ++j)
+                for (uint32_t i = 0; i < p.size; ++i) {
+                    const auto &cell = cells[j * p.size + i];
+                    if (cell.depth <= 0.0) continue;
+                    layerAll += cell.depth * area;
+                    if (std::abs(cell.bed - kTop) < 0.01f) layerTop += cell.depth * area;
+                }
+        }
+        const double particle = FluidInstance::kParticleVolume;
+        const double total = count * particle + layerAll;
+        const double stayed = onTop * particle + layerTop;
+        std::cout << preset << ": " << layerAll * 1e6 << " ml in the surface layer, " << layerTop * 1e6
+                  << " ml of it on the pedestal; " << 100.0 * stayed / std::max(total, 1e-12) << " % stayed\n";
+        // 3 s of 4-particle disks every 7.5 mm at 0.5 m/s.
+        check(total > 700.0 * particle, std::string{preset} + ": the stream was poured");
+        // Free fall from 0.8 m at 0.5 m/s lands at ~4 m/s: nothing should go faster.
+        check(fastest < 6.0f, std::string{preset} + ": landing does not fling liquid faster than it fell");
+        check(stayed >= mustStay * total, std::string{preset} + ": the liquid stays on the pedestal");
+        check(sliding == 0, std::string{preset} + ": settled liquid does not skate");
+    }
+
+    // A settled film too thin for the grid (one particle deep) is handed to
+    // the surface layer, Stains on or off: its volume is kept as a pool and
+    // the particles leave the solver. A deep pool is not absorbed.
+    void testSettledFilmBecomesPuddle() {
+        const auto setUp = [](World &world) {
+            addBox(world, {0.0f, -0.5f, 0.0f}, {2.0f, 1.0f, 2.0f}, BodyMode::Static);
+        };
+        const float spacing = FluidInstance::kSpacing;
+        // A film one particle deep, 12 x 12 particles, resting on the floor.
+        const glm::vec3 film{12.0f * spacing, spacing, 12.0f * spacing};
+        for (const bool stains : {true, false}) {
+            World world;
+            Simulation simulation{world};
+            FluidSystem fluids{world, simulation};
+            setUp(world);
+            FluidInstance *fluid = addFluid(world, "Blood");
+            fluid->setStainsEnabled(stains);
+            const int added = fluid->emitBox(PFrame{.position = {0.0f, 0.5f * spacing, 0.0f}}, film, {});
+            run(simulation, fluids, 1.5f);
+            const gpu::LiquidWorld *liquid = fluids.standaloneLiquid();
+            check(liquid != nullptr && fluids.lastSurfaceReport().has_value(), "the surface layer stepped");
+            const double pooled = fluids.lastSurfaceReport()->volume[0];
+            const double gone = liquid->surface().evaporatedTotal()[0] + liquid->surface().soakedTotal()[0];
+            const double poured = static_cast<double>(added) * FluidInstance::kParticleVolume;
+            const int left = static_cast<int>(fluids.lastReport()->particles);
+            std::cout << "settled film (Stains " << (stains ? "on" : "off") << "): " << added << " particles -> " << left
+                      << " left, the layer holds " << pooled * 1e6 << " ml (and " << gone * 1e6
+                      << " ml evaporated or soaked in) of " << poured * 1e6 << " ml\n";
+            check(left <= added / 20, "a settled film leaves the solver");
+            const double kept = pooled + gone + static_cast<double>(left) * FluidInstance::kParticleVolume;
+            check(std::abs(kept - poured) <= 0.02 * poured, "the film's volume is kept in the layer");
+        }
+        // A pool 6 particles deep in a basin keeps its liquid.
+        World world;
+        Simulation simulation{world};
+        FluidSystem fluids{world, simulation};
+        setUp(world);
+        const float inner = 6.0f * spacing;
+        for (const glm::vec3 side : {glm::vec3{1, 0, 0}, glm::vec3{-1, 0, 0}, glm::vec3{0, 0, 1}, glm::vec3{0, 0, -1}}) {
+            const glm::vec3 size = side.x != 0.0f ? glm::vec3{0.05f, 0.1f, 0.2f} : glm::vec3{0.2f, 0.1f, 0.05f};
+            addBox(world, side * (inner + 0.025f) + glm::vec3{0.0f, 0.05f, 0.0f}, size, BodyMode::Static);
+        }
+        FluidInstance *fluid = addFluid(world, "Blood");
+        const int added = fluid->emitBox(PFrame{.position = {0.0f, 3.0f * spacing, 0.0f}},
+                                         glm::vec3{12.0f * spacing, 6.0f * spacing, 12.0f * spacing}, {});
+        run(simulation, fluids, 1.5f);
+        const int left = static_cast<int>(fluids.lastReport()->particles);
+        std::cout << "deep pool: " << added << " particles -> " << left << " left\n";
+        check(left >= added * 9 / 10, "a pool the grid resolves stays liquid");
+    }
+
+    // Where every litre poured has gone, as the engine sees it: particles,
+    // the surface layer (and what it spilled, gathered toward a particle),
+    // wall runs and what they drained, evaporated and soaked away (m^3).
+    struct Ledger {
+        double particles{0.0}, layer{0.0}, spill{0.0}, walls{0.0}, drains{0.0}, gone{0.0}, lost{0.0};
+        [[nodiscard]] double total() const { return particles + layer + spill + walls + drains + gone + lost; }
+    };
+    Ledger ledger(FluidSystem &fluids, FluidInstance &fluid) {
+        // The newest step's reports taken first, so every entry is of the
+        // same moment.
+        fluids.update(0.0f);
+        Ledger out;
+        out.particles = static_cast<double>(fluids.lastReport() ? fluids.lastReport()->particles : 0) *
+                        FluidInstance::kParticleVolume;
+        // A report counts the particles alive as its frame began: those its
+        // frame absorbed as films are in its impacts too (and gone next frame).
+        if (fluids.lastReport())
+            for (const gpu::Impact &impact : fluids.lastReport()->impacts)
+                if (impact.absorbed == gpu::Impact::kFilm) out.particles -= impact.volume;
+        if (const auto &surface = fluids.lastSurfaceReport()) {
+            for (std::size_t m = 0; m < surface->volume.size(); ++m) out.layer += surface->volume[m];
+            out.lost = surface->lost;
+        }
+        if (gpu::LiquidWorld *liquid = fluids.standaloneLiquid()) {
+            out.spill = liquid->spillReservoir();
+            for (std::size_t m = 0; m < 15; ++m)
+                out.gone += liquid->surface().evaporatedTotal()[m] + liquid->surface().soakedTotal()[m];
+        }
+        out.walls = fluid.wallRuns().liquidVolume();
+        out.gone += fluid.wallRuns().evaporated();
+        out.drains = fluids.pendingDrains();
+        return out;
+    }
+
+    // Oil (it never evaporates) dropped as a block onto a pedestal: it lands,
+    // spreads into a pool, overflows the top's edges (the layer spills it
+    // back into the solver as drops), runs down the sides (wall runs,
+    // draining to the floor) and pools on the floor. Every millilitre is
+    // accounted for at every stage, to 0.5 %.
+    void testVolumeConserved() {
+        World world;
+        Simulation simulation{world};
+        FluidSystem fluids{world, simulation};
+        addBox(world, {0.0f, -0.5f, 0.0f}, {6.0f, 1.0f, 6.0f}, BodyMode::Static);
+        constexpr float kTop = 0.4f, kHalf = 0.2f;
+        addBox(world, {0.0f, kTop * 0.5f, 0.0f}, {2.0f * kHalf, kTop, 2.0f * kHalf}, BodyMode::Static);
+        FluidInstance *fluid = addFluid(world, "Oil");
+        fluid->setMaxParticles(30000);
+        fluid->setSprayBreakup(false);
+        const int added = fluid->emitBox(PFrame{.position = {0.0f, kTop + 0.05f, 0.0f}}, glm::vec3{0.3f, 0.03f, 0.3f}, {});
+        const double poured = static_cast<double>(added) * FluidInstance::kParticleVolume;
+        double worst = 0.0;
+        Ledger last;
+        for (int second = 1; second <= 10; ++second) {
+            run(simulation, fluids, 1.0f);
+            last = ledger(fluids, *fluid);
+            const double error = std::abs(last.total() - poured) / poured;
+            worst = std::max(worst, error);
+            std::cout << "ledger " << second << " s: particles " << last.particles * 1e6 << ", layer "
+                      << last.layer * 1e6 << ", spilling " << last.spill * 1e6 << ", walls " << last.walls * 1e6
+                      << ", draining " << last.drains * 1e6 << ", gone " << last.gone * 1e6 << ", lost "
+                      << last.lost * 1e6 << " ml of " << poured * 1e6 << " (" << error * 100.0 << " %)\n";
+        }
+        const auto &surface = fluids.lastSurfaceReport();
+        check(surface.has_value() && surface->hasBounds && surface->boundsMin.y < 0.01f,
+              "the overflow reaches the floor and pools there");
+        check(last.layer > 0.9 * poured, "the oil ends up pooled");
+        check(last.gone == 0.0, "oil does not evaporate");
+        check(worst < 0.005, "the liquid's volume is conserved to 0.5 % (" + std::to_string(worst * 100.0) + " %)");
+    }
+
+    // The showcase's pour (1.45 l of water from 0.8 m onto a 0.8 m square
+    // pedestal, 1 m up) settles into one smooth pool on its top: one
+    // connected piece with no dry holes in it, not the rings and filaments
+    // of particles a film one particle deep makes.
+    void testPedestalPool() {
+        World world;
+        Simulation simulation{world};
+        FluidSystem fluids{world, simulation};
+        addBox(world, {0.0f, -0.5f, 0.0f}, {6.0f, 1.0f, 6.0f}, BodyMode::Static);
+        constexpr float kTop = 1.0f, kHalf = 0.4f;
+        addBox(world, {0.0f, kTop * 0.5f, 0.0f}, {2.0f * kHalf, kTop, 2.0f * kHalf}, BodyMode::Static);
+        FluidInstance *fluid = addFluid(world, "Water");
+        fluid->setMaxParticles(40000);
+        fluid->setStainsEnabled(false);
+        fluid->emitStream({0.0f, kTop + 0.8f, 0.0f}, {0.0f, -0.5f, 0.0f}, 0.011f, 2.3e-4f, 6.3f);
+        run(simulation, fluids, 10.0f);
+        gpu::LiquidWorld *liquid = fluids.standaloneLiquid();
+        check(liquid != nullptr, "the liquid ran on the GPU");
+        const auto cells = liquid->surface().download(0);
+        const gpu::SurfaceLayer::Placement &p = liquid->surface().placements()[0];
+        // The top's cells: wet (liquid on the top's bed) or dry.
+        const int n = static_cast<int>(p.size);
+        std::vector<int> state(cells.size(), -1); // -1 not on the top, 0 dry, 1 wet
+        int top = 0, wet = 0;
+        double onTop = 0.0;
+        for (int j = 0; j < n; ++j)
+            for (int i = 0; i < n; ++i) {
+                const glm::vec2 c = p.origin + (glm::vec2{static_cast<float>(i), static_cast<float>(j)} + 0.5f) * p.cellSize;
+                if (std::abs(c.x) >= kHalf || std::abs(c.y) >= kHalf) continue;
+                const auto &cell = cells[j * n + i];
+                const bool isWet = cell.depth > 1.0e-5 && std::abs(cell.bed - kTop) < 0.01f;
+                state[j * n + i] = isWet ? 1 : 0;
+                ++top;
+                wet += isWet ? 1 : 0;
+                if (isWet) onTop += cell.depth * p.cellSize * p.cellSize;
+            }
+        // Flood fill: wet pieces, and dry cells reached from the top's rim
+        // (a dry cell they cannot reach is a hole in the pool).
+        const auto flood = [&](const int from, const int value, std::vector<char> &seen) {
+            std::vector<int> stack{from};
+            seen[from] = 1;
+            while (!stack.empty()) {
+                const int at = stack.back();
+                stack.pop_back();
+                const int x = at % n, y = at / n;
+                const int dx[4]{1, -1, 0, 0}, dy[4]{0, 0, 1, -1};
+                for (int k = 0; k < 4; ++k) {
+                    const int a = x + dx[k], b = y + dy[k];
+                    if (a < 0 || b < 0 || a >= n || b >= n) continue;
+                    const int next = b * n + a;
+                    if (!seen[next] && state[next] == value) {
+                        seen[next] = 1;
+                        stack.push_back(next);
+                    }
+                }
+            }
+        };
+        std::vector<char> seen(cells.size(), 0);
+        int pieces = 0;
+        for (std::size_t i = 0; i < cells.size(); ++i)
+            if (state[i] == 1 && !seen[i]) {
+                ++pieces;
+                flood(static_cast<int>(i), 1, seen);
+            }
+        std::vector<char> outside(cells.size(), 0);
+        for (int j = 0; j < n; ++j)
+            for (int i = 0; i < n; ++i) {
+                const int at = j * n + i;
+                if (state[at] != 0 || outside[at]) continue;
+                // A dry top cell next to the rim (off the top).
+                bool rim = false;
+                const int dx[4]{1, -1, 0, 0}, dy[4]{0, 0, 1, -1};
+                for (int k = 0; k < 4; ++k) {
+                    const int a = i + dx[k], b = j + dy[k];
+                    rim = rim || a < 0 || b < 0 || a >= n || b >= n || state[b * n + a] == -1;
+                }
+                if (rim) flood(at, 0, outside);
+            }
+        int holes = 0;
+        for (std::size_t i = 0; i < cells.size(); ++i) holes += state[i] == 0 && !outside[i] ? 1 : 0;
+        std::cout << "pedestal pool: " << wet << " of " << top << " top cells wet ("
+                  << 100.0 * wet / std::max(top, 1) << " %), " << pieces << " piece(s), " << holes
+                  << " dry cells inside it, " << onTop * 1e3 << " l on the top, " << fluid->particleCount()
+                  << " particles left\n";
+        check(pieces == 1, "the pour lies on the top as one pool");
+        check(holes == 0, "the pool has no dry holes (no ring)");
+        check(wet >= top / 2, "the pool covers most of the top");
+    }
+
+    // ---- Drawn by an Engine's renderer ------------------------------------------
+
+    // Pixels of a capture that differ from `empty` (the same view with no
+    // liquid): the liquid on screen.
+    int liquidPixels(const CameraCapture &frame, const CameraCapture &empty) {
+        int count = 0;
+        for (std::size_t i = 0; i + 3 < frame.rgba.size(); i += 4) {
+            int difference = 0;
+            for (std::size_t c = 0; c < 3; ++c)
+                difference = std::max(difference, std::abs(int{frame.rgba[i + c]} - int{empty.rgba[i + c]}));
+            if (difference > 24) ++count;
+        }
+        return count;
+    }
+
+
+    // Spray alone (no bulk particle anywhere) is drawn: a mist thrown across
+    // the view shows in the frames it flies through.
+    void testRenderedSprayAlone() {
+        Engine engine{EngineConfig{.windowWidth = 160, .windowHeight = 90, .windowVisible = false}};
+        engine.initialize();
+        const std::string setup = engine.scripting().execute(R"luau(
+            local floor = Instance.new("Part")
+            floor.Shape = "Box"
+            floor.BodyMode = "Static"
+            floor.Size = Vector3.new(8, 1, 8)
+            floor.Position = Vector3.new(0, -0.5, 0)
+            floor.Color = Color3.new(0.75, 0.75, 0.72)
+            floor.Parent = game.World
+            game.Camera.PFrame = PFrame.new(Vector3.new(0, 0.5, 1.2),
+                Quaternion.lookAt(vector.normalize(Vector3.new(0, -0.1, -1)), Vector3.new(0, 1, 0)))
+        )luau", "rendered_spray_setup");
+        check(setup.empty(), "luau: " + setup);
+        constexpr uint32_t kWidth = 160, kHeight = 90;
+        for (int i = 0; i < 4; ++i) {
+            engine.step(1.0f / 60.0f);
+            (void)engine.captureCamera(nullptr, kWidth, kHeight);
+        }
+        const CameraCapture empty = engine.captureCamera(nullptr, kWidth, kHeight);
+        const std::string throwSpray = engine.scripting().execute(R"luau(
+            local fluid = Instance.new("Fluid")
+            fluid.Name = "Mist"
+            local material = Instance.new("FluidMaterial")
+            material.Preset = "Blood"
+            material.Parent = fluid
+            fluid.ShutterTime = 0.02
+            fluid.Parent = game.World
+            fluid:EmitSpray(Vector3.new(-0.4, 0.5, 0), Vector3.new(2.5, 1.5, 0), 2e-5, 0.35, 0.0005, 0.002)
+        )luau", "rendered_spray_throw");
+        check(throwSpray.empty(), "luau: " + throwSpray);
+        int most = 0, framesSeen = 0;
+        for (int frame = 0; frame < 30; ++frame) {
+            engine.step(1.0f / 60.0f);
+            const int pixels = liquidPixels(engine.captureCamera(nullptr, kWidth, kHeight), empty);
+            most = std::max(most, pixels);
+            if (pixels > 0) ++framesSeen;
+        }
+        std::cout << "rendered spray alone: seen in " << framesSeen << " of 30 frames, at most " << most << " pixels\n";
+        // Millimetre droplets are a fraction of a pixel here (drawn by
+        // coverage), so a mist is a scatter of pixels, not a body.
+        check(most > 8, "spray alone is drawn");
+        check(framesSeen >= 10, "spray in flight is drawn frame after frame");
+    }
+
+    // A stream poured for 21 s in front of the camera, drawn every frame by
+    // the renderer that steps the GPU liquid: it never vanishes or flickers.
+    // The liquid spreads until its bounds reach round the camera (the case
+    // that once drew nothing: an unbounded screen footprint). Paced three
+    // ways: a render frame per simulated frame; two render frames per
+    // simulated frame, the second with nothing new to step (a 120 Hz display
+    // on a 60 Hz simulation); and a render frame every second simulated one
+    // (30 Hz drawing, the system stepping the undrawn frame itself).
+    void testRenderedStreamStaysVisible(const int simFramesPerDraw, const int drawsPerSimFrame, const char *name) {
+        Engine engine{EngineConfig{.windowWidth = 160, .windowHeight = 90, .windowVisible = false}};
+        engine.initialize();
+        const std::string setup = engine.scripting().execute(R"luau(
+            local floor = Instance.new("Part")
+            floor.Shape = "Box"
+            floor.BodyMode = "Static"
+            floor.Size = Vector3.new(8, 1, 8)
+            floor.Position = Vector3.new(0, -0.5, 0)
+            floor.Color = Color3.new(0.75, 0.75, 0.72)
+            floor.Parent = game.World
+            game.Camera.PFrame = PFrame.new(Vector3.new(0, 0.55, 0.95),
+                Quaternion.lookAt(vector.normalize(Vector3.new(0, -0.35, -0.95)), Vector3.new(0, 1, 0)))
+        )luau", "rendered_stream_setup");
+        check(setup.empty(), "luau: " + setup);
+        constexpr uint32_t kWidth = 160, kHeight = 90;
+        // The empty view, settled.
+        for (int i = 0; i < 4; ++i) {
+            engine.step(1.0f / 60.0f);
+            (void)engine.captureCamera(nullptr, kWidth, kHeight);
+        }
+        const CameraCapture empty = engine.captureCamera(nullptr, kWidth, kHeight);
+
+        const std::string pour = engine.scripting().execute(R"luau(
+            local fluid = Instance.new("Fluid")
+            fluid.Name = "Pour"
+            local material = Instance.new("FluidMaterial")
+            material.Preset = "Blood"
+            material.Parent = fluid
+            fluid.MaxParticles = 40000
+            fluid.CastShadows = false
+            fluid.Stains = false
+            fluid.Parent = game.World
+            fluid:EmitStream(Vector3.new(0, 0.9, 0), Vector3.new(0.15, -1.2, 0), 0.011, 2e-4, 30)
+        )luau", "rendered_stream_pour");
+        check(pour.empty(), "luau: " + pour);
+
+        constexpr float kSeconds = 21.0f;
+        const int simFrames = static_cast<int>(kSeconds * 60.0f);
+        int previous = -1, fewest = 1 << 30, drawn = 0;
+        for (int frame = 0; frame < simFrames; ++frame) {
+            engine.step(1.0f / 60.0f);
+            if ((frame + 1) % simFramesPerDraw != 0) continue;
+            for (int draw = 0; draw < drawsPerSimFrame; ++draw) {
+                const int pixels = liquidPixels(engine.captureCamera(nullptr, kWidth, kHeight), empty);
+                const float t = static_cast<float>(frame + 1) / 60.0f;
+                // From when the stream has reached the floor in view.
+                if (t < 1.0f) continue;
+                ++drawn;
+                if (pixels < fewest) fewest = pixels;
+                if (pixels == 0)
+                    throw std::runtime_error(std::string{name} + ": the liquid vanished at " + std::to_string(t) + " s");
+                if (previous > 0 && static_cast<float>(pixels) < 0.6f * static_cast<float>(previous))
+                    throw std::runtime_error(std::string{name} + ": the liquid flickered at " + std::to_string(t) +
+                                             " s (" + std::to_string(previous) + " -> " + std::to_string(pixels) +
+                                             " pixels)");
+                previous = pixels;
+            }
+        }
+        // The liquid poured: particles, and what has settled into the layer.
+        int particles = 0;
+        for (const FluidInstance *fluid : engine.fluids().fluids()) particles += fluid->particleCount();
+        const auto &surface = engine.fluids().lastSurfaceReport();
+        const double pooled = surface ? surface->volume[0] : 0.0;
+        const double poured = particles + pooled / FluidInstance::kParticleVolume;
+        std::cout << "rendered stream (" << name << "): " << particles << " particles and " << pooled * 1e6
+                  << " ml pooled\n";
+        check(poured > 8000.0, std::string{name} + ": only " + std::to_string(poured) + " particles' worth poured");
+        std::cout << "rendered stream (" << name << "): " << drawn << " frames drawn, at least " << fewest
+                  << " liquid pixels in each, last " << previous << "\n";
     }
 }
 
-// The surface layer alone: landings join or start stains, slanted ones
-// stretch, puddles evaporate, the field keeps to its budget.
-namespace surface {
+// Wall runs alone: landings on a wall join or start runs, slanted ones
+// stretch, what the wall cannot hold runs down to the floor and drains onto
+// it (volume kept), water dries away and blood stays, the budget holds.
+namespace walls {
     using namespace york::engine::fluid;
 
-    void testDepositsJoinAndSpread() {
-        StainField field;
-        StainSettings settings;
+    void check(const bool condition, const char *message) {
+        if (!condition) throw std::runtime_error(message);
+    }
+
+    const glm::vec3 kWall{-1.0f, 0.0f, 0.0f};
+
+    void testJoinAndSpread() {
+        WallRuns runs;
+        WallRunSettings settings;
         settings.filmThickness = 0.001f;
         settings.spreadTime = 0.5f;
         settings.dryTime = 0.0f;
-        field.setSettings(settings);
-        const float drop = 2.0e-6f;
-        for (int i = 0; i < 20; ++i)
-            field.deposit({0.001f * static_cast<float>(i), 0.0f, 0.0f}, {0.0f, 1.0f, 0.0f}, {0.0f, -1.0f, 0.0f}, drop, 0);
-        check(field.size() == 1, "slow drops landing on one spot pool into one stain");
-        const float small = field.stains()[0].radius;
-        for (int i = 0; i < 300; ++i) field.step(1.0f / 60.0f);
-        const float spread = field.stains()[0].radius;
-        const float full = std::sqrt(field.areaFor(20.0f * drop) / 3.14159265f);
-        std::cout << "spread: " << small << " -> " << spread << " m (full " << full << ")\n";
-        check(spread > small * 2.0f, "a stain spreads after it lands");
-        check(std::abs(spread - full) < full * 0.05f, "it spreads to the area its volume covers");
-        field.deposit({1.0f, 0.0f, 0.0f}, {0.0f, 1.0f, 0.0f}, {0.0f, -1.0f, 0.0f}, drop, 0);
-        check(field.size() == 2, "a drop landing well away starts its own stain");
-        field.deposit({0.0f, 0.0f, 0.0f}, {0.0f, 1.0f, 0.0f}, {0.0f, -1.0f, 0.0f}, drop, 5);
-        check(field.size() == 3, "on another body it is another stain");
+        runs.setSettings(settings);
+        check(!runs.deposit({0.0f, 1.0f, 0.0f}, {0.0f, 1.0f, 0.0f}, {}, 1.0e-6f, 0), "a floor is not a wall");
+        const float drop = 2.0e-7f;
+        for (int i = 0; i < 5; ++i)
+            check(runs.deposit({0.0f, 1.0f, 0.001f * static_cast<float>(i)}, kWall, {1.0f, 0.0f, 0.0f}, drop, 0),
+                  "a wall takes the drop");
+        check(runs.size() == 1, "slow drops landing on one spot make one run");
+        const float small = runs.runs()[0].radius;
+        std::vector<WallDrain> drains;
+        for (int i = 0; i < 300; ++i) runs.step(1.0f / 60.0f, drains);
+        check(runs.runs()[0].radius > small * 1.5f, "a landing spreads");
+        runs.deposit({0.0f, 2.0f, 1.0f}, kWall, {1.0f, 0.0f, 0.0f}, drop, 0);
+        check(runs.size() == 2, "a drop landing well away starts its own run");
+        runs.deposit({0.0f, 1.0f, 0.0f}, kWall, {1.0f, 0.0f, 0.0f}, drop, 5);
+        check(runs.size() == 3, "on another body it is another run");
     }
 
     void testSlantedSplat() {
-        StainField field;
-        // At 30 degrees to the floor, 6 m/s: an ellipse twice as long as wide.
-        const glm::vec3 velocity = glm::vec3{std::cos(0.5236f), -std::sin(0.5236f), 0.0f} * 6.0f;
-        field.deposit({0.0f, 0.0f, 0.0f}, {0.0f, 1.0f, 0.0f}, velocity, 2.0e-6f, 0);
-        const Stain &stain = field.stains()[0];
-        std::cout << "splat: elongation " << stain.elongation << ", splash " << stain.splash << "\n";
-        check(std::abs(stain.elongation - 2.0f) < 0.05f, "length over width is 1 / sin(angle of impact)");
-        check(stain.along.x > 0.99f, "it stretches the way the drop was going");
-        check(stain.splash > 0.3f, "a fast landing splashes");
+        WallRuns runs;
+        // At 30 degrees to the wall, 6 m/s, sliding up it: twice as long as wide.
+        const glm::vec3 velocity = glm::vec3{std::sin(0.5236f), std::cos(0.5236f), 0.0f} * 6.0f;
+        runs.deposit({0.0f, 1.0f, 0.0f}, kWall, velocity, 2.0e-6f, 0);
+        const WallRun &run = runs.runs()[0];
+        std::cout << "wall splat: elongation " << run.elongation << ", splash " << run.splash << "\n";
+        check(std::abs(run.elongation - 2.0f) < 0.05f, "length over width is 1 / sin(angle of impact)");
+        check(run.along.y > 0.99f, "it stretches the way the drop was going");
+        check(run.splash > 0.3f, "a fast landing splashes");
     }
 
-    void testEvaporatesAndBudget() {
-        StainField field;
-        StainSettings settings;
+    void testRunsDownAndDrains() {
+        WallRuns runs;
+        WallRunSettings settings;
+        settings.filmThickness = 0.0008f;
+        settings.dryTime = 0.0f;
+        settings.runSpeed = 0.35f;
+        runs.setSettings(settings);
+        // 20 ml thrown 0.4 m up a wall: more than the wall and its streak hold.
+        const float thrown = 2.0e-5f;
+        runs.deposit({0.0f, 0.4f, 0.0f}, kWall, {1.0f, 0.0f, 0.0f}, thrown, 0, 0.4f);
+        std::vector<WallDrain> drains;
+        for (int i = 0; i < 60 * 20; ++i) runs.step(1.0f / 60.0f, drains);
+        double drained = 0.0;
+        bool atFoot = true;
+        for (const WallDrain &d : drains) {
+            drained += d.volume;
+            atFoot = atFoot && std::abs(d.position.y) < 1e-3f && d.position.x < 0.0f;
+        }
+        const WallRun &run = runs.runs()[0];
+        std::cout << "wall run: " << run.runLength << " m down, " << drained * 1e6 << " ml drained, "
+                  << runs.liquidVolume() * 1e6 << " ml held of " << thrown * 1e6 << "\n";
+        check(std::abs(run.runLength - 0.4f) < 1e-3f, "the run reaches the floor and stops there");
+        check(drained > 0.5 * thrown && atFoot, "what the wall cannot hold drains onto the floor at its foot");
+        check(std::abs(drained + runs.liquidVolume() - thrown) < 1e-4 * thrown, "draining keeps the volume");
+        // With no floor it runs on, at most 1.5 m, and keeps what it has.
+        WallRuns free;
+        free.setSettings(settings);
+        free.deposit({0.0f, 0.4f, 0.0f}, kWall, {1.0f, 0.0f, 0.0f}, thrown, 0);
+        drains.clear();
+        for (int i = 0; i < 60 * 20; ++i) free.step(1.0f / 60.0f, drains);
+        check(drains.empty() && free.runs()[0].runLength <= 1.5f, "with no floor nothing drains");
+    }
+
+    void testDriesAndBudget() {
+        WallRuns runs;
+        WallRunSettings settings;
         settings.dryTime = 2.0f;
         settings.residue = 0.0f;
-        settings.maxStains = 8;
-        field.setSettings(settings);
+        settings.maxRuns = 8;
+        runs.setSettings(settings);
         for (int i = 0; i < 20; ++i)
-            field.deposit({static_cast<float>(i), 0.0f, 0.0f}, {0.0f, 1.0f, 0.0f}, {}, 1.0e-6f, 0);
-        check(field.size() == 8, "the field keeps to MaxStains");
-        // A pool still being fed outlasts small spots made after it.
-        field.clear();
-        field.deposit({50.0f, 0.0f, 0.0f}, {0.0f, 1.0f, 0.0f}, {}, 1.0e-6f, 0);
-        for (int i = 0; i < 30; ++i) field.deposit({50.0f, 0.0f, 0.0f}, {0.0f, 1.0f, 0.0f}, {}, 1.0e-6f, 0);
-        for (int i = 0; i < 20; ++i)
-            field.deposit({static_cast<float>(i), 0.0f, 0.0f}, {0.0f, 1.0f, 0.0f}, {}, 1.0e-6f, 0);
-        bool pool = false;
-        for (const Stain &stain : field.stains()) pool = pool || stain.position.x == 50.0f;
-        check(field.size() == 8 && pool, "when full the least stain goes, not a big pool");
-        field.removeBody(0);
-        check(field.size() == 8, "terrain stains are not a body's");
-        field.clear();
-        for (int i = 0; i < 150; ++i) field.step(1.0f / 60.0f);
-        check(field.size() == 0, "water with no residue dries away");
+            runs.deposit({0.0f, 1.0f, static_cast<float>(i)}, kWall, {}, 1.0e-6f, 0);
+        check(runs.size() == 8, "the runs keep to their budget");
+        std::vector<WallDrain> drains;
+        for (int i = 0; i < 150; ++i) runs.step(1.0f / 60.0f, drains);
+        check(runs.size() == 0, "water with no residue dries away");
+        check(runs.liquidVolume() == 0.0 && runs.evaporated() > 0.0, "what dried is counted as evaporated");
 
         settings.residue = 1.0f;
-        field.setSettings(settings);
-        field.deposit({}, {0.0f, 1.0f, 0.0f}, {}, 1.0e-6f, 0);
-        for (int i = 0; i < 150; ++i) field.step(1.0f / 60.0f);
-        check(field.size() == 1 && field.dryness(field.stains()[0]) == 1.0f, "blood dries and stays");
-    }
-
-    // Rain: no interactions between drops, so the solver skips the
-    // neighbour search; the drops still fall and land as wet spots.
-    void testBallisticRain() {
-        FluidSettings s;
-        s.particleRadius = 0.0015f;
-        s.smoothingRadius = 0.004f;
-        s.solverIterations = 0;
-        s.depositOnContact = true;
-        FluidMaterial m;
-        m.viscosity = 0.0f;
-        m.cohesion = 0.0f;
-        FluidSolver solver{s, m};
-        for (int i = 0; i < 400; ++i)
-            solver.addParticle({static_cast<float>(i % 20) * 0.1f, 1.0f + static_cast<float>(i / 20) * 0.05f, 0.0f},
-                               {0.0f, -6.0f, 0.0f});
-        std::size_t deposited = 0;
-        for (int i = 0; i < 120; ++i) {
-            solver.step(1.0f / 120.0f);
-            deposited += solver.deposits().size();
-            for (const Deposit &d : solver.deposits())
-                check(d.normal.y > 0.99f && d.velocity.y < 0.0f, "rain lands on the ground plane moving down");
-        }
-        check(deposited == 400 && solver.particleCount() == 0, "every raindrop landed and left");
-    }
-}
-
-// Cost and determinism across thread counts: the same pour, stepped on one
-// thread and on four, ends bit-identical; prints the per-step cost of each.
-#include <chrono>
-#include "engine/physics/detail/workers.hxx"
-namespace threaded {
-    using namespace york::engine::fluid;
-    void testSameOnAnyThreads() {
-        const auto run = [](unsigned threads, double &ms) {
-            FluidSettings s;
-            s.particleRadius = 0.02f;
-            s.smoothingRadius = 0.052f;
-            s.maxParticles = 20000;
-            FluidSolver solver{s, {}};
-            const float side = 13 * 0.026f;
-            solver.emit({{0.0f, 0.05f, 0.0f}, {side, side + 0.05f, side}, {0.0f, 0.0f, 0.0f}});
-            york::engine::physics::detail::Workers workers{threads};
-            if (threads > 1)
-                solver.setParallel([&workers](std::size_t count, const std::function<void(std::size_t, std::size_t)> &work) {
-                    workers.parallelFor(count, work);
-                });
-            const auto started = std::chrono::steady_clock::now();
-            for (int i = 0; i < 60; ++i) solver.step(1.0f / 120.0f);
-            ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count() / 60.0;
-            return std::vector<glm::vec3>(solver.positions().begin(), solver.positions().end());
-        };
-        double one = 0.0, four = 0.0;
-        const auto a = run(1, one);
-        const auto b = run(4, four);
-        std::cout << a.size() << " particles: " << one << " ms/step on 1 thread, " << four << " on 4\n";
-        check(a.size() == b.size(), "thread count changed the particle count");
-        bool same = true;
-        for (std::size_t i = 0; i < a.size(); ++i) same = same && a[i] == b[i];
-        check(same, "thread count changed the result");
+        runs.setSettings(settings);
+        runs.deposit({0.0f, 1.0f, 0.0f}, kWall, {}, 1.0e-6f, 0);
+        for (int i = 0; i < 150; ++i) runs.step(1.0f / 60.0f, drains);
+        check(runs.size() == 1 && runs.dryness(runs.runs()[0]) == 1.0f && runs.liquidVolume() == 0.0,
+              "blood dries and stays, holding no liquid");
     }
 }
 
 int main() {
     try {
-        testSettlesOnGround();
-        testRelaxesOverlap();
-        testOneParticleRestsOnFloor();
-        testDeterministic();
-        testReapBelowKill();
-        world_coupled::testRestsOnWorldFloor();
-        world_coupled::testStainsOnWorldFloor();
-        world_coupled::testRunsDownWall();
-        world_coupled::testCarriedByMovingBody();
-        surface::testDepositsJoinAndSpread();
-        surface::testSlantedSplat();
-        surface::testEvaporatesAndBudget();
-        surface::testBallisticRain();
-        threaded::testSameOnAnyThreads();
+        testPresets();
+        testEmits();
+        testSolidsRoundInFlightEmits();
+        walls::testJoinAndSpread();
+        walls::testSlantedSplat();
+        walls::testRunsDownAndDrains();
+        walls::testDriesAndBudget();
+    } catch (const std::exception &e) {
+        std::cerr << "fluid_test failed: " << e.what() << '\n';
+        return 1;
+    }
+    try {
+        york::render::Device device;
+        device.initialize();
+    } catch (const std::exception &error) {
+        std::cerr << "no headless Vulkan device, GPU liquid tests skipped: " << error.what() << '\n';
+        return kSkip;
+    }
+    try {
+        testPourOntoFloor();
+        testStainsMeshPart();
+        testSlots();
+        testSprayStrikesWall();
+        testSettledFilmBecomesPuddle();
+        testVolumeConserved();
+        testPedestalPool();
+        testStreamLandsAndStays("Blood", 0.95f);
+        testStreamLandsAndStays("Honey", 0.95f);
+        // Water may run off the edge; it must not burst or skate.
+        testStreamLandsAndStays("Water", 0.0f);
+        testRenderedSprayAlone();
+        testRenderedStreamStaysVisible(1, 1, "a frame drawn per simulated frame");
+        testRenderedStreamStaysVisible(1, 2, "two drawn per simulated frame");
+        testRenderedStreamStaysVisible(2, 1, "one drawn per two simulated frames");
     } catch (const std::exception &e) {
         std::cerr << "fluid_test failed: " << e.what() << '\n';
         return 1;

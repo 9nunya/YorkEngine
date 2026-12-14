@@ -1,0 +1,105 @@
+#version 450
+
+// MPM solver, spray step 3 (spray.glsl): each drop's merge partner this
+// frame: the drop of the same liquid (and another group) it would touch
+// soonest while both fly on for the frame's dt. Gravity moves both alike,
+// so the test is on straight relative motion: the earliest t in [0, dt]
+// with |d + w t| <= r_i + r_j (d, w their relative position and velocity),
+// swept, so drops that cross within one frame still meet. Ties go to the
+// lower index. spray_step.comp merges a pair only when each is the other's
+// partner, so each drop merges at most once a frame and no two threads
+// claim the same drop: deterministic and exactly volume-conserving.
+// Candidates come from the 27 hashed cells round the drop (the cell is
+// sized to the frame's fastest relative travel, MpmSolver::recordSpray).
+layout(local_size_x = 256) in;
+
+#include "mpm/common.glsl"
+#include "mpm/spray.glsl"
+
+layout(std430, set = 0, binding = 0) readonly buffer SortedPositions { uvec4 positions[]; };
+layout(std430, set = 0, binding = 1) readonly buffer SortedVelocities { uvec4 velocities[]; };
+layout(std430, set = 0, binding = 2) readonly buffer Cells { uint cells[]; };
+layout(std430, set = 0, binding = 3) writeonly buffer Partners { uint partners[]; };
+layout(std430, set = 0, binding = 4) buffer Report { uint report[]; };
+layout(std430, set = 0, binding = 5) readonly buffer Params {
+    Header h;
+    Material materials[16];
+    Collider colliders[];
+} P;
+
+layout(push_constant) uniform Push {
+    uint count;
+} p;
+
+// At most this many candidates are tested per drop (a dense cloud).
+const uint kMaxCandidates = 96u;
+
+void main() {
+    uint j = gl_GlobalInvocationID.x;
+    uint live = report[kSprayNext];
+    if (j == 0u)
+        report[kSprayCount] = live; // spray_gather.comp has read the old count
+    if (j >= p.count || j >= live)
+        return;
+    Drop a = unpackDrop(positions[j], velocities[j]);
+    uint units = a.units;
+    uint meta = a.meta;
+    uint material = meta & kMaterialMask;
+    uint group = meta >> 8;
+    float r = sprayRadius(units);
+    float dt = P.h.gravity.w;
+    float cellSize = P.h.spray.y;
+    ivec3 home = sprayCell(a.x, cellSize);
+
+    uint best = kEmpty;
+    float bestT = 1.0e30;
+    uint tested = 0u;
+    for (int n = 0; n < 27 && tested < kMaxCandidates; ++n) {
+        ivec3 cell = home + ivec3(n % 3, (n / 3) % 3, n / 9) - ivec3(1);
+        uint key = sprayKey(material, cell);
+        uint start = cells[key];
+        if (start == kEmpty)
+            continue;
+        uint end = cells[65536u + key];
+        for (uint k = start; k < end && tested < kMaxCandidates; ++k) {
+            if (k == j)
+                continue;
+            Drop b = unpackDrop(positions[k], velocities[k]);
+            // A bucket can hold other cells' drops (and two cells searched
+            // can share one): each drop counts in its own cell only.
+            if (sprayCell(b.x, cellSize) != cell)
+                continue;
+            ++tested;
+            if (group != 0u && (b.meta >> 8) == group)
+                continue;
+            uint otherUnits = b.units;
+            // The merged volume must still fit its 32-bit count.
+            if (otherUnits > 0x7FFFFFFFu - min(units, 0x7FFFFFFFu))
+                continue;
+            float reach = r + sprayRadius(otherUnits);
+            vec3 d = b.x - a.x;
+            vec3 w = b.v - a.v;
+            float c = dot(d, d) - reach * reach;
+            float t;
+            if (c <= 0.0) {
+                t = 0.0;
+            } else {
+                float a = dot(w, w);
+                float b = dot(d, w);
+                if (b >= 0.0 || a <= 0.0)
+                    continue; // moving apart
+                float disc = b * b - a * c;
+                if (disc < 0.0)
+                    continue; // passes by
+                t = (-b - sqrt(disc)) / a;
+                if (t > dt)
+                    continue;
+            }
+            if (t < bestT || (t == bestT && k < best)) {
+                bestT = t;
+                best = k;
+            }
+        }
+    }
+    partners[j] = best;
+}

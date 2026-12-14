@@ -191,7 +191,7 @@ namespace york::engine {
         void changed() { ++version_; }
         void place() const;
 
-        std::string treeAsset_;
+        std::string treeAsset_{"builtin:birch"};
         int count_{4000};
         int seed_{7};
         float minScale_{0.8f};

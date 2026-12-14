@@ -1,0 +1,245 @@
+#version 450
+
+// Liquid anisotropy, step 2 (render/fluid_anisotropy.hxx): each drop's
+// ellipsoid, after Yu & Turk, "Reconstructing Surfaces of Particle-Based
+// Fluids Using Anisotropic Kernels" (SCA 2010 / TOG 2013).
+//   neighbours   the same liquid's drops within p.support metres (twice
+//                that for a drop with fewer than two there), found through
+//                the spatial hash (27 or 125 cells, each candidate's own
+//                cell checked: a bucket can hold other cells' points).
+//                Threads take the drops in hash order, so neighbouring
+//                threads read neighbouring cells.
+//   covariance   weighted (w = 1 - (d / h)^3) round their weighted mean
+//   smoothing    the centre moved toward that mean (Laplacian, lambda),
+//                less so with few neighbours
+//   shape        eigenvectors of the covariance are the axes, eigenvalues
+//                their stretch, clamped to at most p.maxRatio between the
+//                longest and the shortest, and scaled to keep the drop's
+//                volume (geometric mean of the axes = its radius). With one
+//                neighbour or none (Yu & Turk's N_eps, here 2 instead of 25
+//                so a single-file stream still reads as a line) a sphere.
+//   motion blur  a drop with few neighbours is swept along its velocity for
+//                the shutter time: its extent along the motion grows by
+//                |v| * shutter / 2 each way (a sphere becomes a capsule-like
+//                ellipsoid 2r + |v| t long), at most p.maxStretch radii.
+// Written per drop: the smoothed centre and the drop's radius, then three
+// orthogonal unit axes, each with its semi-axis length (m) in w.
+layout(local_size_x = 256) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer Particles { vec4 particles[]; }; // FluidParticle pairs
+layout(std430, set = 0, binding = 1) readonly buffer Points { vec4 points[]; };
+layout(std430, set = 0, binding = 2) readonly buffer SortedIndex { uint sortedIndex[]; };
+layout(std430, set = 0, binding = 3) readonly buffer CellStart { uint cellStart[]; };
+layout(std430, set = 0, binding = 4) readonly buffer CellEnd { uint cellEnd[]; };
+layout(std430, set = 0, binding = 5) writeonly buffer Ellipsoids { vec4 ellipsoids[]; }; // FluidEllipsoid quads
+// A GPU solver's VkDrawIndirectCommand per liquid {6, count, 0, first}
+// (fluid/mpm_solver.hxx drawCommands()): read when p.run names one.
+layout(std430, set = 0, binding = 6) readonly buffer Runs { uint runs[]; };
+
+layout(push_constant) uniform Push {
+    uint first;       // this liquid's first drop
+    uint count;       // and how many it has
+    uint total;       // drops in the hash (every liquid's)
+    uint bucketMask;
+    float cellSize;   // the hash's cell (>= support)
+    float support;    // neighbour radius h (m)
+    float shutter;    // s of motion a lone drop is swept along
+    float maxStretch; // longest semi-axis, in drop radii
+    float maxRatio;   // k_r: longest over shortest axis
+    float smoothing;  // lambda
+    uint run;         // 0xFFFFFFFF: first and count as pushed; else the liquid's entry in Runs
+    float radiusScale; // drawn radius over the particle's own
+} p;
+
+// This liquid's drops: as pushed, or this frame's run the solver wrote.
+uint liquidFirst() { return p.run == 0xFFFFFFFFu ? p.first : runs[4u * p.run + 3u]; }
+uint liquidCount() { return p.run == 0xFFFFFFFFu ? p.count : runs[4u * p.run + 1u]; }
+
+#include "compute/spatial_hash.glsl"
+
+// One Jacobi rotation zeroing a[Q][P] (P < Q, literal indices: a matrix
+// indexed by a variable would live in memory instead of registers).
+#define JACOBI_ROTATE(P, Q)                                                         \
+    {                                                                               \
+        float apq = a[Q][P];                                                        \
+        if (abs(apq) > 1.0e-30) {                                                   \
+            float theta = (a[Q][Q] - a[P][P]) / (2.0 * apq);                        \
+            float t = (theta >= 0.0 ? 1.0 : -1.0) / (abs(theta) + sqrt(theta * theta + 1.0)); \
+            float c = inversesqrt(t * t + 1.0);                                     \
+            float s = t * c;                                                        \
+            mat3 j = mat3(1.0);                                                     \
+            j[P][P] = c;                                                            \
+            j[Q][Q] = c;                                                            \
+            j[Q][P] = s;                                                            \
+            j[P][Q] = -s;                                                           \
+            a = transpose(j) * a * j;                                               \
+            v = v * j;                                                              \
+        }                                                                           \
+    }
+
+// Eigen-decomposition of a symmetric 3x3 (cyclic Jacobi). Returns the
+// eigenvalues; the eigenvectors are the columns of `vectors`.
+vec3 eigenSymmetric(mat3 a, out mat3 vectors) {
+    mat3 v = mat3(1.0);
+    for (int sweep = 0; sweep < 6; ++sweep) {
+        float off = abs(a[1][0]) + abs(a[2][0]) + abs(a[2][1]);
+        if (off < 1.0e-6 * (abs(a[0][0]) + abs(a[1][1]) + abs(a[2][2])) + 1.0e-30)
+            break;
+        JACOBI_ROTATE(0, 1)
+        JACOBI_ROTATE(0, 2)
+        JACOBI_ROTATE(1, 2)
+    }
+    vectors = v;
+    return vec3(a[0][0], a[1][1], a[2][2]);
+}
+
+// Swaps eigenpairs K and K + 1 when out of order (literal indices).
+#define ORDER_PAIR(K)                                                               \
+    if (values[K] < values[K + 1]) {                                                \
+        float value = values[K];                                                    \
+        values[K] = values[K + 1];                                                  \
+        values[K + 1] = value;                                                      \
+        vec3 column = vectors[K];                                                   \
+        vectors[K] = vectors[K + 1];                                                \
+        vectors[K + 1] = column;                                                    \
+    }
+
+// The eigenpairs ordered by eigenvalue, largest first.
+void sortDescending(inout vec3 values, inout mat3 vectors) {
+    ORDER_PAIR(0)
+    ORDER_PAIR(1)
+    ORDER_PAIR(0)
+}
+
+// Weighted sums over the drops of this liquid within `h` of `position`:
+// of the offsets d = x_j - x_i (relative, so millimetre drops keep their
+// precision) and of d d^T, the drop itself included, with w = 1 - (|d|/h)^3.
+// `reach` cells either way (h <= reach * cellSize).
+void gather(uint i, vec3 position, int reach, float h, out float totalWeight, out vec3 sum, out mat3 outer,
+            out int neighbours) {
+    totalWeight = 0.0;
+    sum = vec3(0.0);
+    outer = mat3(0.0);
+    neighbours = 0;
+    uint first = liquidFirst();
+    uint last = first + liquidCount();
+    int side = 2 * reach + 1;
+    ivec3 home = hashCell(position, p.cellSize);
+    for (int n = 0; n < side * side * side; ++n) {
+        ivec3 cell = home + ivec3(n % side, (n / side) % side, n / (side * side)) - ivec3(reach);
+        uint bucket = hashBucket(cell, p.bucketMask);
+        uint start = cellStart[bucket];
+        if (start == 0xFFFFFFFFu)
+            continue;
+        uint end = cellEnd[bucket];
+        for (uint k = start; k < end; ++k) {
+            uint j = sortedIndex[k];
+            if (j < first || j >= last)
+                continue;
+            vec3 other = points[j].xyz;
+            // A bucket can hold other cells' points (and two of the cells
+            // searched can share one): each point counts in its own cell only.
+            if (hashCell(other, p.cellSize) != cell)
+                continue;
+            vec3 d = other - position;
+            float distance2 = dot(d, d);
+            if (distance2 >= h * h)
+                continue;
+            float q = sqrt(distance2) / h;
+            float w = 1.0 - q * q * q;
+            totalWeight += w;
+            sum += w * d;
+            outer += w * mat3(d * d.x, d * d.y, d * d.z);
+            if (j != i)
+                ++neighbours;
+        }
+    }
+}
+
+void main() {
+    // The dispatch covers every liquid's drops in hash order (p.total);
+    // it shapes only this liquid's.
+    if (gl_GlobalInvocationID.x >= p.total)
+        return;
+    uint i = sortedIndex[gl_GlobalInvocationID.x];
+    uint first = liquidFirst();
+    if (i < first || i >= first + liquidCount())
+        return;
+    vec3 position = particles[2u * i].xyz;
+    float radius = particles[2u * i].w * p.radiusScale;
+    vec3 velocity = particles[2u * i + 1u].xyz;
+
+    // The neighbourhood: within h. A drop with fewer than two there (one
+    // of a sparse stream or spray) looks twice as far, so drops a few radii
+    // apart in a line still find each other and join into a filament; the
+    // cells round it are mostly empty, so this costs little.
+    float h = p.support;
+    float totalWeight;
+    vec3 sum;
+    mat3 outer;
+    int neighbours;
+    gather(i, position, 1, h, totalWeight, sum, outer, neighbours);
+    bool sparse = neighbours < 2;
+    if (sparse) {
+        h *= 2.0;
+        gather(i, position, 2, h, totalWeight, sum, outer, neighbours);
+    }
+
+    float n = float(neighbours);
+    vec3 mean = totalWeight > 0.0 ? sum / totalWeight : vec3(0.0);
+    // Laplacian smoothing of the centre: full with a neighbourhood, none
+    // for a drop on its own or one of a pair (a pair would collapse into one).
+    vec3 centre = position + p.smoothing * clamp((n - 1.0) / 7.0, 0.0, 1.0) * mean;
+
+    // The covariance, in drop radii squared.
+    float r = max(radius, 1.0e-6);
+    mat3 covariance = totalWeight > 0.0 ? (outer / totalWeight - mat3(mean * mean.x, mean * mean.y, mean * mean.z))
+                                        : mat3(0.0);
+    covariance /= r * r;
+    mat3 axes;
+    vec3 sigma = eigenSymmetric(covariance, axes);
+    sortDescending(sigma, axes);
+    vec3 ratio = vec3(1.0);
+    if (sigma.x > 1.0e-6) {
+        float floorRatio = 1.0 / max(p.maxRatio, 1.0);
+        ratio = max(sigma / sigma.x, vec3(floorRatio));
+    }
+    // A sphere with one neighbour or none (a pair of drops stays two
+    // drops), fully shaped from two (a line of them). Found only by the
+    // wider search, drops are joined only along a line (a thinning
+    // stream), not flattened into discs across a spray.
+    float shaped = smoothstep(1.0, 2.0, n);
+    if (sparse)
+        shaped *= 1.0 - smoothstep(0.3, 0.6, sigma.y / max(sigma.x, 1.0e-6));
+    ratio = mix(vec3(1.0), ratio, shaped);
+    vec3 lengths = r * ratio / pow(ratio.x * ratio.y * ratio.z, 1.0 / 3.0);
+    // The drop's shape as the map from the unit ball: columns axis * length.
+    mat3 shape = mat3(axes[0] * lengths.x, axes[1] * lengths.y, axes[2] * lengths.z);
+
+    // Motion blur of a drop on its own: swept along its velocity.
+    float speed = length(velocity);
+    float sweep = speed * p.shutter * (1.0 - smoothstep(2.0, 8.0, n));
+    if (sweep > 1.0e-7) {
+        vec3 u = velocity / speed;
+        vec3 projected = transpose(shape) * u;
+        float extent = length(projected); // half extent along u
+        float stretched = min(extent + 0.5 * sweep, max(p.maxStretch, 1.0) * r);
+        if (stretched > extent) {
+            float k = stretched / extent;
+            mat3 along = mat3(1.0) + (k - 1.0) * mat3(u * u.x, u * u.y, u * u.z);
+            shape = along * shape;
+            // Back to orthogonal axes: the eigenvectors of shape * shape^T,
+            // whose eigenvalues are the squared semi-axes.
+            mat3 quadric = shape * transpose(shape) / (r * r);
+            vec3 squared = eigenSymmetric(quadric, axes);
+            sortDescending(squared, axes);
+            lengths = r * sqrt(max(squared, vec3(1.0e-8)));
+        }
+    }
+
+    uint o = 4u * i;
+    ellipsoids[o] = vec4(centre, radius);
+    ellipsoids[o + 1u] = vec4(normalize(axes[0]), lengths.x);
+    ellipsoids[o + 2u] = vec4(normalize(axes[1]), lengths.y);
+    ellipsoids[o + 3u] = vec4(normalize(axes[2]), lengths.z);
+}

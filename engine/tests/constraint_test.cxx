@@ -105,7 +105,7 @@ namespace {
               "offset weld failed to resist rotation");
     }
 
-    void testBreakEvent() {
+    void testBreakEvent(float separation = 2.0f) {
         World world;
         Simulation simulation{world, {.gravity = {0, 0, 0}, .fixedTimeStep = 1.0f / 60.0f, .substeps = 4}};
         auto fixed = std::make_unique<Part>();
@@ -116,10 +116,10 @@ namespace {
         auto moving = std::make_unique<Part>();
         auto *body = moving.get();
         moving->setBodyMode(BodyMode::Dynamic);
-        moving->setPosition({2, 0, 0});
+        moving->setPosition({separation, 0, 0});
         auto second = std::make_unique<Attachment>();
         auto *b = second.get();
-        b->setPosition({-2, 0, 0});
+        b->setPosition({-separation, 0, 0});
         moving->addChild(std::move(second));
         world.addChild(std::move(moving));
         auto weld = std::make_unique<WeldConstraint>();
@@ -133,6 +133,8 @@ namespace {
         simulation.step();
         check(breaks == 1 && !joint->enabled(), "broken event was not fired once and disabled");
         check(simulation.diagnostics().brokenConstraints == 1, "broken constraint was not counted");
+        if (separation < 1.0f)
+            check(simulation.diagnostics().contactPoints > 0, "broken weld still suppressed later substeps");
         simulation.step();
         check(breaks == 1, "broken event fired again");
         connection.disconnect();
@@ -1675,6 +1677,7 @@ int main() {
         testWeldAndEndpointLifecycle();
         testWeldGravityAndImpulse();
         testBreakEvent();
+        testBreakEvent(0.8f);
         testCollisionFiltering();
         testPrismaticLimitsAndMotor();
         testHingeLimitsAndMotor();

@@ -45,6 +45,7 @@ namespace york::engine {
             entry.lightChanged.disconnect();
             entry.partShapeChanged.disconnect();
             entry.worldPFrameChanged.disconnect();
+            entry.stainsPending.disconnect();
         }
     }
 
@@ -56,6 +57,32 @@ namespace york::engine {
             if (entry.part != nullptr && entry.part->shape() == shape)
                 entry.part->setResolvedMesh(mesh);
         }
+    }
+
+    void VisualScene::takeStains(const std::span<render::RenderItem> items, std::vector<render::StainImpact> &store) {
+        store.clear();
+        if (stained_.empty())
+            return;
+        std::unordered_map<uint64_t, std::size_t> bySurface;
+        for (std::size_t index = 0; index < items.size(); ++index)
+            if (items[index].stainSurface != 0)
+                bySurface.emplace(items[index].stainSurface, index);
+        struct Taken {
+            std::size_t item, first, count;
+        };
+        std::vector<Taken> taken;
+        std::erase_if(stained_, [&](MeshPartInstance *part) {
+            const auto found = bySurface.find(part->stainSurface());
+            if (found == bySurface.end() || !items[found->second].visible)
+                return false;
+            const std::size_t first = store.size();
+            items[found->second].stainClear = part->takeStains(store);
+            taken.push_back({found->second, first, store.size() - first});
+            return true;
+        });
+        // Spans only once the store has stopped growing.
+        for (const Taken &t : taken)
+            items[t.item].stainImpacts = std::span<const render::StainImpact>{store.data() + t.first, t.count};
     }
 
     void VisualScene::scanExisting() {
@@ -104,6 +131,18 @@ namespace york::engine {
                 });
         }
 
+        entry.meshPart = dynamic_cast<MeshPartInstance *>(&instance);
+        if (entry.meshPart != nullptr) {
+            const auto queue = [this, part = entry.meshPart] {
+                if (std::ranges::find(stained_, part) == stained_.end())
+                    stained_.push_back(part);
+            };
+            entry.stainsPending = entry.meshPart->StainsPending.connect(queue);
+            // Stained before it entered the World.
+            if (!entry.meshPart->pendingStains().empty() || entry.meshPart->stainClearPending())
+                queue();
+        }
+
         if (auto *positional = dynamic_cast<PositionalInstance *>(&instance)) {
             entry.worldPFrameChanged = positional->WorldPFrameChanged.connect(
                 [this, ptr = &instance](PFrame, PFrame) {
@@ -128,6 +167,9 @@ namespace york::engine {
         found->second.vignetteChanged.disconnect();
         found->second.partShapeChanged.disconnect();
         found->second.worldPFrameChanged.disconnect();
+        found->second.stainsPending.disconnect();
+        if (found->second.meshPart != nullptr)
+            std::erase(stained_, found->second.meshPart);
 
         const bool removedRenderable = itemByInstance_.erase(&instance) != 0;
         const bool removedLight = lightByInstance_.erase(&instance) != 0;

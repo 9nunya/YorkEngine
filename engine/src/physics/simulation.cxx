@@ -108,10 +108,6 @@ namespace york::engine::physics {
             Event<PFrame, PFrame>::Connection transform;
             Event<Instance *>::Connection destroying;
             std::optional<PFrame> kinematicTarget;
-            // Tree depth of this body's instance, recomputed once a tick for
-            // the parents-before-children writeback sort (so the comparator
-            // does not walk the parent chain on every comparison).
-            std::size_t depthScratch{};
         };
 
         struct ConstraintEntry {
@@ -157,7 +153,7 @@ namespace york::engine::physics {
                         Entry &entry = entries.at(id->second);
                         entry.body.worldPose = entry.instance->worldPFrame();
                         staticMoved(id->second, entry.body);
-                        invalidateContacts(entry.body);
+                        invalidateContacts(entry.body, id->second);
                     }
                 } else {
                     track(*instance);
@@ -310,7 +306,7 @@ namespace york::engine::physics {
                 found->second.body.worldPose = frame;
                 found->second.kinematicTarget.reset();
                 staticMoved(id, found->second.body);
-                invalidateContacts(found->second.body);
+                invalidateContacts(found->second.body, id);
             });
             entry.destroying = physical->Destroying.connect([this, physical](Instance *) {
                 untrack(*physical);
@@ -318,13 +314,24 @@ namespace york::engine::physics {
             ids.emplace(physical, id);
             instanceIds.emplace(&instance, id);
             entries.emplace(id, std::move(entry));
+            orderDirty = true;
             ++queryVersion;
         }
 
-        void invalidateContacts(RigidBody &body) {
+        void invalidateContacts(RigidBody &body, std::uint64_t bodyId) {
             // A removed or edited support must wake its former contact island.
             body.sleeping = false;
             body.sleepTime = 0.0f;
+            // Whoever posed it meant to: do not pull it back to where it gripped.
+            body.grips.clear();
+            // A posed mesh or accessory with no incident edges cannot
+            // wake another body. Check the same cached endpoints the
+            // graph below uses, without allocating an entire world graph.
+            if (std::ranges::none_of(contactCache, [&](const auto &c) { return c.a == &body || c.b == &body; }) &&
+                std::ranges::none_of(constraintEntries, [&](const auto &pair) {
+                    return pair.second.bodyA == bodyId || pair.second.bodyB == bodyId;
+                }))
+                return;
             // Everything reachable from `body` through contacts and enabled
             // constraints, stepping only onto dynamic bodies. One adjacency
             // build and a breadth-first walk: repeating full passes until
@@ -395,11 +402,12 @@ namespace york::engine::physics {
             const std::uint64_t id = found->second;
             Entry &entry = entries.at(id);
             PhysicalInstance *physical = entry.instance;
-            invalidateContacts(entry.body);
+            invalidateContacts(entry.body, id);
             entry.changed.disconnect();
             entry.transform.disconnect();
             entry.destroying.disconnect();
             entries.erase(id);
+            orderDirty = true;
             movedStatics.erase(id);
             ++queryVersion;
             ids.erase(physical);
@@ -523,22 +531,21 @@ namespace york::engine::physics {
             }
         }
 
-        std::optional<detail::SolverConstraint> makeConstraint(ConstraintEntry &entry) {
+        void snapshotConstraint(std::uint64_t id, ConstraintEntry &entry) {
             Constraint &source = *entry.instance;
             entry.bodyA = attachmentBody(source.attachmentA());
             entry.bodyB = attachmentBody(source.attachmentB());
             if (!source.enabled() || !entry.bodyA || !entry.bodyB || entry.bodyA == entry.bodyB)
-                return std::nullopt;
+                return;
             RigidBody &a = entries.at(entry.bodyA).body;
             RigidBody &b = entries.at(entry.bodyB).body;
-            detail::SolverConstraint joint;
+            // Rows and inertia tensors make a snapshot large. Construct
+            // directly in the reserved tick storage instead of copying it.
+            auto &snapshot = tickSnapshots.emplace_back();
+            snapshot.first = id;
+            auto &joint = snapshot.second;
             joint.a = &a;
             joint.b = &b;
-            // Resolve through the Instance tree to include nested positional parents.
-            joint.localA = compose(source.attachmentA()->physicalOwner()->worldPFrame().inverse(),
-                                   source.attachmentA()->worldPFrame());
-            joint.localB = compose(source.attachmentB()->physicalOwner()->worldPFrame().inverse(),
-                                   source.attachmentB()->worldPFrame());
             joint.kind = source.kind();
             joint.collideConnected = source.collideConnected();
             joint.breakForce = source.breakForce();
@@ -581,7 +588,13 @@ namespace york::engine::physics {
                 joint.stiffness = motor->stiffness();
                 joint.damping = motor->damping();
             }
-            return joint;
+            // No anchor positions are needed for collision filters.
+            if (kind == ConstraintKind::Spring && joint.stiffness == 0 && joint.damping == 0) return;
+            // Resolve through the Instance tree to include nested positional parents.
+            joint.localA = compose(source.attachmentA()->physicalOwner()->worldPFrame().inverse(),
+                                   source.attachmentA()->worldPFrame());
+            joint.localB = compose(source.attachmentB()->physicalOwner()->worldPFrame().inverse(),
+                                   source.attachmentB()->worldPFrame());
         }
 
         void refresh(std::uint64_t id) {
@@ -589,7 +602,7 @@ namespace york::engine::physics {
             if (found == entries.end())
                 return;
             Entry &entry = found->second;
-            invalidateContacts(entry.body);
+            invalidateContacts(entry.body, id);
             RigidBody next = makeRigidBody(entry.instance->physicsDescription(), entry.body.worldPose);
             next.linearVelocity = entry.body.linearVelocity;
             next.angularVelocity = entry.body.angularVelocity;
@@ -669,13 +682,14 @@ namespace york::engine::physics {
             diagnostics.bodies = entries.size();
             // Stable ID order makes the solver independent of unordered-map iteration order.
             std::vector<std::uint64_t> &order = tickOrder;
-            order.clear();
-            order.reserve(entries.size());
-            for (const auto &[id, entry] : entries) {
-                (void)entry;
-                order.push_back(id);
+            if (orderDirty) {
+                order.clear();
+                order.reserve(entries.size());
+                for (const auto &[id, entry] : entries)
+                    order.push_back(id);
+                std::sort(order.begin(), order.end());
+                orderDirty = false;
             }
-            std::sort(order.begin(), order.end());
 
             std::vector<detail::SolverBody> &solverBodies = tickSolverBodies;
             solverBodies.clear();
@@ -714,7 +728,7 @@ namespace york::engine::physics {
             snapshots.clear();
             snapshots.reserve(constraintEntries.size());
             for (auto &[id, entry] : constraintEntries)
-                if (auto joint = makeConstraint(entry)) snapshots.emplace_back(id, *joint);
+                snapshotConstraint(id, entry);
             diagnostics.activeConstraints = snapshots.size();
             std::vector<detail::SolverConstraint *> &constraints = tickConstraints;
             constraints.clear();
@@ -747,10 +761,11 @@ namespace york::engine::physics {
                     }
                 }
             } while (wokeBody);
+            substepCache.beginTick();
             for (unsigned index = 0; index < settings.substeps; ++index) {
                 detail::simulateSubstep(solverBodies, settings.gravity, deltaTime,
                                         settings.solverIterations, contactCache, solverDiagnostics, constraints,
-                                        *workers, settings.useSimd);
+                                        *workers, settings.useSimd, substepCache);
                 // A substep's cached impulse is the net impulse it applied
                 // (warm start plus corrections), so the tick's total is their sum.
                 for (const detail::Contact &contact : contactCache) {
@@ -769,9 +784,13 @@ namespace york::engine::physics {
                         joint.accumulatedLinearImpulse += glm::length(joint.linearImpulse);
                         joint.accumulatedAngularImpulse += glm::length(joint.angularImpulse);
                         if (joint.accumulatedLinearImpulse > joint.breakForce * settings.fixedTimeStep ||
-                            joint.accumulatedAngularImpulse > joint.breakTorque * settings.fixedTimeStep)
+                            joint.accumulatedAngularImpulse > joint.breakTorque * settings.fixedTimeStep) {
                             joint.broken = true;
+                            if (!joint.collideConnected) substepCache.filtersDirty = true;
+                        }
                     }
+                    // Collision-only springs have no anchor or angular error.
+                    if (joint.kind == ConstraintKind::Spring && joint.stiffness == 0.0f && joint.damping == 0.0f) continue;
                     const PFrame a = compose(joint.a->worldPose, joint.localA);
                     const PFrame b = compose(joint.b->worldPose, joint.localB);
                     glm::vec3 translationError = b.position - a.position;
@@ -827,16 +846,14 @@ namespace york::engine::physics {
 
             // Write parents before children so each local pose is calculated against
             // its parent's final world pose, regardless of body creation order.
-            // The depth is walked once per body here and read by the comparator,
-            // rather than re-walked each of the sort's O(n log n) comparisons.
-            for (std::uint64_t id : order) {
-                Entry &entry = entries.at(id);
-                entry.depthScratch = treeDepth(*entry.instance);
-            }
-            std::stable_sort(order.begin(), order.end(), [this](std::uint64_t left, std::uint64_t right) {
-                return entries.at(left).depthScratch < entries.at(right).depthScratch;
-            });
-            for (std::uint64_t id : order) {
+            // Keep ID order intact for the next tick and for contact events.
+            // Sort compact keys so comparisons need no body table lookups.
+            writeback.clear();
+            writeback.reserve(order.size());
+            for (std::uint64_t id : order)
+                writeback.emplace_back(treeDepth(*entries.at(id).instance), id);
+            std::sort(writeback.begin(), writeback.end());
+            for (const auto &[depth, id] : writeback) {
                 const auto found = entries.find(id);
                 if (found == entries.end())
                     continue;
@@ -867,12 +884,12 @@ namespace york::engine::physics {
                 instance->setEnabled(false);
                 if (constraintEntries.contains(id)) instance->Broken.fire();
             }
-            // Event callbacks during transform propagation may have removed bodies.
-            std::erase_if(order, [this](std::uint64_t id) { return !entries.contains(id); });
-            std::sort(order.begin(), order.end());
             // The pass runs its own narrowphase: skip it while nobody listens.
             if (owner.ContactBegin.hasListeners() || owner.ContactPersist.hasListeners() ||
                 owner.ContactEnd.hasListeners()) {
+                // Event callbacks during transform propagation may have removed bodies.
+                if (orderDirty)
+                    std::erase_if(order, [this](std::uint64_t id) { return !entries.contains(id); });
                 // Rebuild filtering from live Instances: writeback and Broken listeners
                 // may have reconfigured, removed, or replaced a constraint.
                 std::set<std::pair<std::uint64_t, std::uint64_t>> suppressed;
@@ -918,7 +935,10 @@ namespace york::engine::physics {
         // Solver setup scratch, reused every tick so the steady-state step (an
         // unchanged set of bodies and constraints) allocates nothing: cleared
         // and refilled, keeping their capacity between ticks.
+        bool orderDirty{true};
         std::vector<std::uint64_t> tickOrder;
+        std::vector<std::pair<std::size_t, std::uint64_t>> writeback;
+        detail::SubstepCache substepCache;
         std::vector<detail::SolverBody> tickSolverBodies;
         std::vector<std::pair<std::uint64_t, detail::SolverConstraint>> tickSnapshots;
         std::vector<detail::SolverConstraint *> tickConstraints;
@@ -1183,7 +1203,7 @@ namespace york::engine::physics {
             throw std::invalid_argument("invalid velocity");
         RigidBody &body = impl_->require(handle);
         if (glm::dot(velocity, velocity) > 0.0f && body.sleeping)
-            impl_->invalidateContacts(body);
+            impl_->invalidateContacts(body, handle.value);
         body.linearVelocity = velocity;
     }
 
@@ -1192,7 +1212,7 @@ namespace york::engine::physics {
             throw std::invalid_argument("invalid angular velocity");
         RigidBody &body = impl_->require(handle);
         if (glm::dot(velocity, velocity) > 0.0f && body.sleeping)
-            impl_->invalidateContacts(body);
+            impl_->invalidateContacts(body, handle.value);
         body.angularVelocity = velocity;
     }
 
@@ -1231,13 +1251,23 @@ namespace york::engine::physics {
         return hits;
     }
 
-    ColliderProbe Simulation::probeRegion(glm::vec3 minimum, glm::vec3 maximum, QueryFilter filter) const {
+    std::vector<glm::vec3> Simulation::movingBodyPositions() const {
+        std::vector<glm::vec3> positions;
+        for (const auto &[id, entry] : impl_->entries)
+            if (entry.body.mode != BodyMode::Static)
+                positions.push_back(entry.body.worldPose.position);
+        return positions;
+    }
+
+    ColliderProbe Simulation::probeRegion(glm::vec3 minimum, glm::vec3 maximum, QueryFilter filter,
+                                           const bool movingOnly) const {
         if (!finite(minimum) || !finite(maximum))
             throw std::invalid_argument("invalid probe region");
         filter.includeSensors = false;
         const detail::Aabb region{glm::min(minimum, maximum), glm::max(minimum, maximum)};
         ColliderProbe probe;
         for (const auto &[id, entry] : impl_->entries) {
+            if (movingOnly && entry.body.mode == BodyMode::Static) continue;
             for (std::size_t index = 0; index < entry.body.colliders.size(); ++index) {
                 const Collider &collider = entry.body.colliders[index];
                 if (!matchesFilter(collider, BodyHandle{id}, filter)) continue;
@@ -1339,7 +1369,7 @@ namespace york::engine::physics {
         if (body.mode != BodyMode::Dynamic)
             return;
         if (glm::dot(force, force) > 0.0f && body.sleeping)
-            impl_->invalidateContacts(body);
+            impl_->invalidateContacts(body, handle.value);
         body.force += force;
         const glm::vec3 center = body.worldPose.transformPoint(body.massProperties.center);
         body.torque += glm::cross(worldPoint - center, force);
@@ -1352,7 +1382,7 @@ namespace york::engine::physics {
         if (body.mode != BodyMode::Dynamic)
             return;
         if (glm::dot(impulse, impulse) > 0.0f && body.sleeping)
-            impl_->invalidateContacts(body);
+            impl_->invalidateContacts(body, handle.value);
         body.linearVelocity += impulse * body.inverseMass;
         const glm::vec3 center = body.worldPose.transformPoint(body.massProperties.center);
         body.angularVelocity += worldInverseInertia(body) * glm::cross(worldPoint - center, impulse);

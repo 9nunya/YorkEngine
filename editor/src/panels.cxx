@@ -62,6 +62,7 @@ namespace york::editor {
             if (className == "Attachment") return Icon::Attachment;
             if (className.ends_with("Constraint")) return Icon::Constraint;
             if (className == "Observer") return Icon::Service;
+            if (className == "Fluid" || className == "FluidMaterial") return Icon::Droplet;
             return Icon::Folder;
         }
 

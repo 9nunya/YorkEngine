@@ -1,0 +1,25 @@
+#version 450
+
+// Spatial hash, step 3 (compute/spatial_hash.hxx): from the bucket-sorted
+// keys, where each bucket's run starts and ends. cellStart is cleared to
+// 0xFFFFFFFF first, so an empty bucket reads as empty.
+layout(local_size_x = 256) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer Keys { uint keys[]; };
+layout(std430, set = 0, binding = 1) writeonly buffer Starts { uint cellStart[]; };
+layout(std430, set = 0, binding = 2) writeonly buffer Ends { uint cellEnd[]; };
+
+layout(push_constant) uniform Push {
+    uint count;
+} p;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= p.count)
+        return;
+    uint key = keys[i];
+    if (i == 0u || keys[i - 1u] != key)
+        cellStart[key] = i;
+    if (i + 1u == p.count || keys[i + 1u] != key)
+        cellEnd[key] = i + 1u;
+}

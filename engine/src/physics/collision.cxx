@@ -383,7 +383,8 @@ namespace york::engine::physics::detail {
         return true;
     }
 
-    void contacts(RigidBody &a, RigidBody &b, std::vector<Contact> &output) {
+    void contacts(RigidBody &a, RigidBody &b, std::vector<Contact> &output,
+                  std::span<const Aabb> boundsA, std::span<const Aabb> boundsB) {
         if (a.mode != BodyMode::Dynamic && b.mode != BodyMode::Dynamic)
             return;
 
@@ -393,7 +394,8 @@ namespace york::engine::physics::detail {
                 const Collider &colliderB = b.colliders[indexB];
                 const bool filtered = !filtersCollide(colliderA.filter, colliderB.filter);
                 if (filtered || colliderA.filter.sensor || colliderB.filter.sensor ||
-                    !overlaps(bounds(colliderA, a.worldPose), bounds(colliderB, b.worldPose)))
+                    !overlaps(boundsA.empty() ? bounds(colliderA, a.worldPose) : boundsA[indexA],
+                              boundsB.empty() ? bounds(colliderB, b.worldPose) : boundsB[indexB]))
                     continue;
 
                 Manifold manifold;

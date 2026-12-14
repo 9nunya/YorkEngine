@@ -1,0 +1,60 @@
+#version 450
+
+// MPM solver, substep step 1 (fluid/mpm_solver.hxx): the first substep's
+// particle to grid (p2g.glsl), into grid A. Later substeps scatter from
+// g2p.comp instead. The block hash is empty at this point of the frame;
+// scattering inserts every block it touches. Thread 0 also completes
+// grid.comp's indirect dispatch (block inserts grow its x).
+layout(local_size_x = 256) in;
+
+#include "mpm/common.glsl"
+
+layout(std430, set = 0, binding = 0) readonly buffer Positions { vec4 positions[]; };
+layout(std430, set = 0, binding = 1) readonly buffer Velocities { vec4 velocities[]; };
+layout(std430, set = 0, binding = 2) readonly buffer Affine { vec4 affine[]; };
+layout(std430, set = 0, binding = 3) readonly buffer Attributes { uvec4 attributes[]; };
+layout(std430, set = 0, binding = 4) readonly buffer Strain { vec4 strain[]; };
+layout(std430, set = 0, binding = 5) readonly buffer Surface { vec4 surface[]; };
+layout(std430, set = 0, binding = 6) buffer HashKeys { uint hashKeys[]; };
+layout(std430, set = 0, binding = 7) buffer Grid { int grid[]; };
+layout(std430, set = 0, binding = 8) buffer Report { uint report[]; };
+layout(std430, set = 0, binding = 9) readonly buffer Params {
+    Header h;
+    Material materials[16];
+    Collider colliders[];
+} P;
+layout(std430, set = 0, binding = 10) writeonly buffer BlockSlots { uint blockSlots[]; };
+
+layout(push_constant) uniform Push {
+    float dt;
+    uint substep;
+    uint last;
+    uint count;
+} p;
+
+#define MPM_HASH_INSERT
+#include "mpm/hash.glsl"
+#include "mpm/p2g.glsl"
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i == 0u) {
+        report[kGridGroups + 1u] = 1u;
+        report[kGridGroups + 2u] = 1u;
+    }
+    bool live = i < report[kCount];
+    vec4 xm = vec4(0.0), vj = vec4(0.0), e0 = vec4(0.0), e1 = vec4(0.0);
+    mat3 C = mat3(0.0);
+    uint material = 0u;
+    vec4 g = vec4(0.0);
+    if (live) {
+        xm = positions[i];
+        vj = velocities[i];
+        C = mat3(affine[3u * i].xyz, affine[3u * i + 1u].xyz, affine[3u * i + 2u].xyz); // columns
+        material = attributes[i].x;
+        e0 = strain[2u * i];
+        e1 = strain[2u * i + 1u];
+        g = surface[i];
+    }
+    scatter(live, xm, vj, C, material, e0, e1, g);
+}

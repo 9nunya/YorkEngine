@@ -15,7 +15,7 @@ namespace york::types {
         build.indices = data.indices;
         // Skinned vertices are deformed per frame from weights simplification
         // does not see; leave them at full detail.
-        if (!data.skin.empty() || data.vertices.empty())
+        if (!data.generateLods || !data.skin.empty() || data.vertices.empty())
             return build;
 
         constexpr uint32_t kMinIndices = 360;  // 120 triangles

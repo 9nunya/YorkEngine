@@ -12,11 +12,31 @@
 #include <glm/glm.hpp>
 
 #include "render/resource_id.hxx"
+#include "fluid/liquid_world.hxx"
 #include "types/light.hxx"
 #include "types/ui_draw.hxx"
 #include "types/vertex.hxx"
 
 namespace york::render {
+    // GPU instance binding for mesh batches, shared by camera and shadow draws.
+    struct MeshInstanceData {
+        glm::mat4 model;
+        glm::vec4 wind; // gust, phase, rock, reserved (wind.glsl)
+    };
+
+    // Something (blood, mud, water) landing on a MeshPart, laid into its
+    // UV-space stain atlas (StainAtlases). `localPoint` is in the item's
+    // model space, the same space as the vertices drawn that frame; `radius`
+    // is in metres. `color` is the deposit's linear albedo, `amount` (0..1)
+    // the coverage it adds at its centre, `wetness` (0..1) how wet it is.
+    struct StainImpact {
+        glm::vec3 localPoint{0.0f};
+        float radius{0.0f};
+        glm::vec3 color{0.0f};
+        float amount{0.0f};
+        float wetness{0.0f};
+    };
+
     // Borrowed, CPU-only description of one image to render. Its spans must
     // remain valid until VisualEngine::renderFrame returns.
     struct RenderItem {
@@ -32,6 +52,16 @@ namespace york::render {
         // this frame (same count and order; the mesh's indices and
         // primitives still apply). Empty for a static mesh.
         std::span<const types::Vertex> deformedVertices;
+        // Its stain atlas (StainAtlases), keyed by a surface id unique to the
+        // part; 0 = none. Sampled at uv0. The atlas is resolution^2 texels
+        // (0 disables it); absorbency (0..1) is how much wetness wicks and
+        // spreads, and how dark a soaked surface turns.
+        uint64_t stainSurface{0};
+        uint32_t stainResolution{0};
+        float stainAbsorbency{0.0f};
+        // This frame only: wipe the atlas first, then lay these impacts.
+        bool stainClear{false};
+        std::span<const StainImpact> stainImpacts;
     };
 
     // Many copies of one mesh in one draw (trees, grass). Opaque and
@@ -64,7 +94,7 @@ namespace york::render {
         static constexpr std::size_t kMaxTouches = 16;
         std::array<glm::vec4, 8> tints{};
         std::array<glm::vec4, kMaxTouches> touch{};     // xyz position, w radius
-        std::array<glm::vec4, kMaxTouches> touchInfo{}; // x pressure, y 1 = blood
+        std::array<glm::vec4, kMaxTouches> touchInfo{}; // script: pressure/blood/0/0; collider: half-axis/radius
         uint32_t touchCount{};
     };
 
@@ -86,6 +116,9 @@ namespace york::render {
         // hero PBR shader, because alpha-masked blades overdraw heavily. A
         // grass batch draws `grassClumps` instead of `transforms`.
         bool grassShader{false};
+        bool canopyWind{false};
+        // Only for solid clumps. Cutout petals and foliage need alpha testing.
+        bool opaqueClumps{false};
         // The whole (rank-sorted) clump list of one grass tile and kind. The
         // renderer uploads it once under `residentKey` and keeps it on the GPU
         // while batches keep naming that key; a rebuilt tile gets a new key.
@@ -112,7 +145,9 @@ namespace york::render {
         bool shadowOnly{false};
     };
 
-    // One particle of a liquid as the fluid renderer reads it.
+    // One particle of a liquid as the fluid renderer reads it: the element
+    // of its particle storage buffer (std430, read by vertex pulling), so a
+    // GPU solver can write the same layout straight into that buffer.
     struct alignas(16) FluidParticle {
         glm::vec4 positionRadius{}; // world position (m), drawn radius (m)
         glm::vec4 velocity{};       // world velocity (m/s), w unused
@@ -130,7 +165,7 @@ namespace york::render {
     static_assert(sizeof(FluidStain) == 64);
 
     // A body of liquid drawn as one continuous surface (screen-space fluid:
-    // the particles are splatted as spheres, their depth smoothed into a
+    // the particles are splatted as ellipsoids, their depth smoothed into a
     // surface and shaded as a liquid). The look is physical, so any liquid
     // is a set of numbers:
     //   absorption   Beer-Lambert extinction per metre per channel: light
@@ -146,30 +181,59 @@ namespace york::render {
     //                .. 1 an opaque one (diffuse albedo).
     //   roughness    of the surface (sharp sky reflections at 0).
     //   reflectance  F0 at normal incidence (~0.02 for water and blood).
-    //   refraction   how far what is behind is bent, per metre of thickness.
+    //   ior          index of refraction (water 1.33, blood ~1.35): what is
+    //                behind is bent by Snell's law at the surface, as far as
+    //                the liquid is thick, so a thin film barely moves it.
     //   smoothing    filter radius in particle radii (more: one smooth sheet).
-    //   stretch      seconds of motion a moving drop is stretched along.
-    //   maxStretch   longest a streak gets, in drawn radii (rain: long).
-    // and for its stains (liquid that has landed and lies on a surface):
+    //   stretch      the shutter (s): a drop on its own is drawn swept along
+    //                its motion for this long (motion blur), so a fast one is
+    //                a line or a capsule and a slow one a round drop.
+    //   maxStretch   longest a drop's semi-axis gets, in drawn radii.
+    // Every drop is drawn as an ellipsoid shaped by its neighbours
+    // (FluidAnisotropy): a stream is a filament, a sheet flat.
+    //   castShadows  its drops darken the sun's nearest shadow cascades.
+    // Its drops are either `particles` (from the CPU), or, with `run` set,
+    // the run of material `run` in the renderer's own GPU liquid
+    // (RenderFrame::liquid, fluid::LiquidWorld): drawn straight from the
+    // solver's buffers, `radius` the drawn radius of one at rest (m),
+    // `radiusScale` its drawn radius over the solver's, and the screen it
+    // covers taken from the liquid's bounds.
+    //   spray        with `run` set, also its spray (the GPU liquid's spray
+    //                tier, drawCommands() entry kSprayDraws + run): every
+    //                droplet an analytic sphere swept along its motion for
+    //                `stretch`, lit like the surface, after it.
+    // and for the liquid that has landed and lies on surfaces (with `run`
+    // set, its pools in the GPU surface layer, material `run`; `stains`: its
+    // wall runs):
+    //   surfaceFilm  m of film a wet surface keeps (its pools' outline).
+    //   surfacePool  m a pool stands at (its spots' size).
     //   driedColor   the residue's colour once dry (linear).
     //   wetting      0..1: how much the surface under it darkens, soaked.
     //   iridescence  0..1: a thin-film rainbow in its reflection (oil).
     struct FluidDraw {
+        static constexpr int32_t kCpu = -1;
         std::span<const FluidParticle> particles;
         std::span<const FluidStain> stains;
+        int32_t run{kCpu};
+        float radius{0.0f};
+        float radiusScale{1.0f};
+        float surfaceFilm{0.0002f};
+        float surfacePool{0.003f};
         glm::vec3 driedColor{0.1f};
         float wetting{0.0f};
         float iridescence{0.0f};
-        float maxStretch{4.0f};
+        float maxStretch{12.0f};
         glm::vec3 absorption{0.45f, 0.06f, 0.03f};
         float opacity{0.0f};
         glm::vec3 albedo{0.5f};
         float roughness{0.05f};
         float scattering{0.0f};
         float reflectance{0.02f};
-        float refraction{1.5f};
+        float ior{1.33f};
         float smoothing{2.5f};
-        float stretch{0.02f};
+        float stretch{1.0f / 120.0f};
+        bool castShadows{false};
+        bool spray{false};
     };
 
     // A full-screen vignette drawn over the finished scene: from `radius`
@@ -295,22 +359,12 @@ namespace york::render {
     };
 
     // Rain on the scene: how soaked surfaces are, how hard it is raining
-    // (puddle ripples), and the standing water the weather has collected
-    // around the camera. The puddle map is kPuddleMapSize^2 RGBA16F texels
-    // (r: water depth in metres, g: height of the surface it lies on, b: wet
-    // patch coverage, a: 1 where the cell has a surface) laid over the ground
-    // from `puddleOrigin` (world x, z of texel 0) at `puddleCellSize` metres
-    // a texel. The buffer is immutable once published; a new version replaces
-    // it, so frames on another thread can keep a reference.
+    // (puddle ripples). Liquid standing on the ground is the GPU liquid's
+    // surface layer (fluid/surface_layer.hxx), not the weather's.
     struct WeatherFrameData {
-        static constexpr uint32_t kPuddleMapSize = 256;
         float wetness{0.0f};
         float rain{0.0f};
         float time{0.0f};
-        std::shared_ptr<const std::vector<uint16_t>> puddles;
-        uint64_t puddleVersion{0};
-        glm::vec2 puddleOrigin{0.0f};
-        float puddleCellSize{0.25f};
     };
 
     struct RenderFrame {
@@ -320,6 +374,10 @@ namespace york::render {
         std::span<const InstanceBatch> instanced;
         // Liquids, each drawn as one surface after the transparent pass.
         std::span<const FluidDraw> fluids;
+        // This frame's commands for the renderer's GPU liquid (what the
+        // FluidDraws with a run draw), applied before the frame can be
+        // skipped; stepped before the shadow pass.
+        const fluid::LiquidFrame *liquid{};
         // Alpha blended items should be supplied back-to-front. Opaque and
         // masked materials are depth tested and can be in any order.
         std::span<const types::Light> lights;

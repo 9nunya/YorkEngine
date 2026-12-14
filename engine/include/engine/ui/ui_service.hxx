@@ -2,6 +2,7 @@
 #define YORK_ENGINE_UI_SERVICE_HXX
 
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <map>
@@ -59,6 +60,9 @@ namespace york::engine {
         // They draw above the game's and are not visible to scripts.
         void addExternalRoot(Instance &root);
         void removeExternalRoot(Instance &root);
+        // Draws only the external roots and leaves the World alone. The boot pump uses it on
+        // the main thread while the script thread is still building the game's UI.
+        void setExternalOnly(const bool only) noexcept { externalOnly_.store(only, std::memory_order_release); }
 
         // Size of the drawing surface in UI pixels and the framebuffer pixels
         // per UI pixel (the display's content scale).
@@ -162,10 +166,18 @@ namespace york::engine {
         double time_{};
 
         std::vector<Screen> screens_;
+        // Every ScreenGui in the World, in tree order, enabled or not. Kept
+        // between frames: walking a big World (thousands of parts) with a
+        // dynamic_cast per node every frame was a fixed per-frame cost.
+        // Rebuilt only after a ScreenGui enters or leaves the World (a move
+        // inside it fires both), which is all that can change this list.
+        std::vector<ScreenGui *> worldScreens_;
+        bool worldScreensStale_{true};
         std::vector<Instance *> externalRoots_;
         Event<Instance *, Instance *>::Connection addedConnection_;
         Event<Instance *, Instance *>::Connection removingConnection_;
-        bool layoutStale_{true};
+        std::atomic<bool> externalOnly_{false};
+        std::atomic<bool> layoutStale_{true};
 
         std::unordered_map<GuiObject *, Event<Instance *>::Connection> watches_;
         std::vector<GuiObject *> hoverChain_;

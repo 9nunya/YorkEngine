@@ -2,6 +2,7 @@
 #define YORK_ENGINE_UI_SHELL_SERVICE_HXX
 
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <deque>
 #include <functional>
@@ -25,6 +26,7 @@ namespace york::engine {
         DebugPanel,    // F9: output, warnings, errors, network. Always available.
         KickNotice,    // "you were kicked / disconnected / could not connect"
         ErrorNotice,   // toast for errors the server reports to this player
+        LoadingScreen, // the default screen while the engine boots; a game that draws its own switches it off
         Count,
     };
 
@@ -46,11 +48,14 @@ namespace york::engine {
 
         // False when the interface is forced on (or unknown): it stays.
         bool setEnabled(ShellUi which, bool enabled);
-        [[nodiscard]] bool isEnabled(ShellUi which) const noexcept { return enabled_[static_cast<std::size_t>(which)]; }
+        [[nodiscard]] bool isEnabled(ShellUi which) const noexcept {
+            return (enabledBits_.load(std::memory_order_acquire) >> static_cast<unsigned>(which)) & 1u;
+        }
         [[nodiscard]] bool isForced(ShellUi which) const;
 
         // Called by the Engine each frame, before the UI updates.
         void update(float deltaSeconds, const UiInputFrame &input, bool toggleDebugPanel);
+        void setScenePixels(unsigned width, unsigned height) { sceneWidth_ = width; sceneHeight_ = height; }
         void toggleDebugPanel();
         [[nodiscard]] bool debugPanelOpen() const noexcept { return panelOpen_; }
 
@@ -58,24 +63,28 @@ namespace york::engine {
         void setQuitHandler(std::function<void()> quit) { quit_ = std::move(quit); }
         void showKick(const std::string &title, const std::string &message);
         void showError(const std::string &message);
+        // The default loading screen. Main thread only; it shows nothing while the game has it off.
+        void setLoading(bool show, float progress, const std::string &stage);
 
     private:
         struct Panel;
         void buildPanel();
         void buildNotice();
+        void buildLoading();
         void refreshPanel(float deltaSeconds, const UiInputFrame &input);
         [[nodiscard]] static std::string formatEntry(const LogEntry &entry);
 
         UiService &ui_;
         DebugLog &log_;
         NetworkService *network_;
-        std::array<bool, static_cast<std::size_t>(ShellUi::Count)> enabled_{};
+        std::atomic<std::uint32_t> enabledBits_{};
         std::unique_ptr<Instance> root_;
         std::function<void()> quit_;
 
         // Debug panel
         ScreenGui *panelGui_{};
         Frame *panel_{};
+        unsigned sceneWidth_{}, sceneHeight_{};
         bool panelOpen_{false};
         int tab_{0};
         std::array<bool, 5> show_{true, true, true, true, true};   // Output, Warning, Error, Network, System
@@ -97,6 +106,12 @@ namespace york::engine {
         TextLabel *toastText_{};
         double toastUntil_{0};
         bool noticeShown_{false};
+
+        // Loading screen
+        ScreenGui *loadingGui_{};
+        Frame *loadingFill_{};
+        TextLabel *loadingStage_{};
+        std::string loadingStageText_;
     };
 }
 

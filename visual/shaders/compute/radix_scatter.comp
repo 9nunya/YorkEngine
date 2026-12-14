@@ -1,0 +1,61 @@
+#version 450
+
+// LSD radix sort, per 8-bit digit (compute/radix_sort.hxx): every key (and
+// its value) to its sorted slot. Stable: within a block, keys are ranked
+// among their digit in index order by a local split sort (one bit at a time,
+// each a workgroup scan), so equal digits keep their order and the result
+// never depends on thread timing.
+layout(local_size_x = 256) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer KeysIn { uint keysIn[]; };
+layout(std430, set = 0, binding = 1) readonly buffer ValuesIn { uint valuesIn[]; };
+layout(std430, set = 0, binding = 2) writeonly buffer KeysOut { uint keysOut[]; };
+layout(std430, set = 0, binding = 3) writeonly buffer ValuesOut { uint valuesOut[]; };
+layout(std430, set = 0, binding = 4) readonly buffer Offsets { uint offsets[]; };
+
+layout(push_constant) uniform Push {
+    uint count;
+    uint shift;
+    uint blocks;
+} p;
+
+#include "compute/workgroup_scan.glsl"
+
+shared uint sDigit[256];
+shared uint sOrigin[256];
+shared uint sStart[256];
+
+void main() {
+    uint id = gl_LocalInvocationID.x;
+    uint first = gl_WorkGroupID.x * 256u;
+    // Past the end: digit 256 sorts after every real key and is dropped.
+    uint digit = first + id < p.count ? (keysIn[first + id] >> p.shift) & 255u : 256u;
+    uint origin = id;
+
+    // Split sort on the 9-bit digit. Thread t always works on the element
+    // now at local position t, so the scan runs in position order.
+    for (uint bit = 0u; bit < 9u; ++bit) {
+        uint isZero = ((digit >> bit) & 1u) == 0u ? 1u : 0u;
+        uint zeros;
+        uint before = workgroupExclusiveScan(isZero, zeros);
+        uint to = isZero != 0u ? before : zeros + (id - before);
+        sDigit[to] = digit;
+        sOrigin[to] = origin;
+        barrier();
+        digit = sDigit[id];
+        origin = sOrigin[id];
+        barrier();
+    }
+
+    // Where each digit's run starts among the block's sorted keys.
+    sStart[id] = 0u;
+    barrier();
+    if (digit < 256u && (id == 0u || sDigit[id - 1u] != digit))
+        sStart[digit] = id;
+    barrier();
+    if (digit >= 256u)
+        return;
+    uint to = offsets[digit * p.blocks + gl_WorkGroupID.x] + (id - sStart[digit]);
+    keysOut[to] = keysIn[first + origin];
+    valuesOut[to] = valuesIn[first + origin];
+}

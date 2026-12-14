@@ -1,0 +1,233 @@
+#version 450
+
+// MPM solver, spray step 4 (spray.glsl): one frame of each drop, from the
+// sorted set B back into A, and the drawn drops.
+//   merge     a mutual pair (spray_pair.comp) becomes one drop: volumes add
+//             (whole units), momentum and centre of mass are kept, so the
+//             merged drop flies on exactly where the pair's centre of mass
+//             would (gravity moves both alike; drag is not counted). The
+//             lower index keeps it, the other is dead.
+//   flight    gravity and air drag: Newton's quadratic drag of a sphere
+//             (C_d 0.47) plus Stokes' linear drag, integrated implicitly,
+//             so a 3 mm drop falls at ~8 m/s at most, a 1 mm one at ~4 and
+//             mist drifts.
+//   solids    a sphere-traced sweep: each step goes no further than the
+//             nearest wall or collider (contact.glsl) is away, so a fast
+//             drop cannot pass through anything thicker than kMinStep.
+//             A drop that touches one is deposited there (an impact of kind
+//             kImpactSprayDeposit with its volume: the caller's surface
+//             layer takes it) and leaves the solver; with the impact list
+//             full it is held at the surface for a later frame instead.
+//   the bulk  a drop that comes to lie inside the bulk liquid (the last
+//             substep's grid, colour field over kAbsorbColour) is absorbed:
+//             an impact of kind kImpactSprayAbsorbed with its volume units,
+//             which MpmSolver::retire gathers into whole bulk particles.
+layout(local_size_x = 256) in;
+
+#include "mpm/common.glsl"
+#include "mpm/spray.glsl"
+
+layout(std430, set = 0, binding = 0) readonly buffer SortedPositions { uvec4 sortedPositions[]; };
+layout(std430, set = 0, binding = 1) readonly buffer SortedVelocities { uvec4 sortedVelocities[]; };
+layout(std430, set = 0, binding = 2) readonly buffer Partners { uint partners[]; };
+layout(std430, set = 0, binding = 3) writeonly buffer Positions { uvec4 positions[]; };
+layout(std430, set = 0, binding = 4) writeonly buffer Velocities { uvec4 velocities[]; };
+layout(std430, set = 0, binding = 5) writeonly buffer Render { vec4 render[]; }; // FluidParticle pairs
+layout(std430, set = 0, binding = 6) buffer Report { uint report[]; };
+layout(std430, set = 0, binding = 7) readonly buffer Params {
+    Header h;
+    Material materials[16];
+    Collider colliders[];
+} P;
+layout(std430, set = 0, binding = 8) readonly buffer HashKeys { uint hashKeys[]; };
+layout(std430, set = 0, binding = 9) readonly buffer Nodes { vec4 nodes[]; }; // the last substep's grid
+
+layout(push_constant) uniform Push {
+    uint count;
+} p;
+
+#include "mpm/hash.glsl"
+#include "mpm/contact.glsl"
+
+const float kDragCoefficient = 0.47; // a sphere
+const float kAirDensity = 1.2;       // kg/m^3
+const float kAirViscosity = 1.8e-5;  // Pa*s
+// A step never goes further than this beyond the nearest surface's distance
+// (so the sweep cannot crawl), nor are there more than kMaxSteps.
+const float kMinStep = 1.5e-3;
+const int kMaxSteps = 24;
+const float kAbsorbColour = 0.5;
+
+// The bulk's colour field at x (0 outside the liquid, 1 inside), from the
+// grid the last substep's G2P read.
+float bulkColour(vec3 x, float density) {
+    float h = P.h.origin.w;
+    vec3 local = (x - P.h.origin.xyz) / h;
+    if (any(lessThan(local, vec3(2.0))) || any(greaterThan(local, vec3(4093.0))))
+        return 0.0;
+    ivec3 base;
+    vec3 fx;
+    particleStencil(x, base, fx);
+    uint ids[8];
+    stencilBlocks(base, ids);
+    bool found = false;
+    for (uint k = 0u; k < 8u; ++k)
+        found = found || ids[k] != kEmpty;
+    if (!found)
+        return 0.0;
+    vec3 w[3];
+    bsplineWeights(fx, w);
+    float scale = 1.0 / (density * h * h * h);
+    float colour = 0.0;
+    for (int z = 0; z < 3; ++z)
+        for (int y = 0; y < 3; ++y)
+            for (int xi = 0; xi < 3; ++xi) {
+                uint node = stencilNode(base, base + ivec3(xi, y, z), ids);
+                if (node != kEmpty)
+                    colour += w[xi].x * w[y].y * w[z].z * min(nodes[node].w * scale, 1.0);
+            }
+    return colour;
+}
+
+// Appends an impact record; false when the list is full.
+bool record(vec3 position, float speed, vec3 normal, float volume, uint material, uint collider, uint particle,
+            uint kind) {
+    uint slot = atomicAdd(report[kImpactCount], 1u);
+    if (slot >= P.h.sizes.x)
+        return false;
+    uint at = kHeaderWords + P.h.sizes.w * 8u + slot * kImpactWords;
+    report[at + 0u] = floatBitsToUint(position.x);
+    report[at + 1u] = floatBitsToUint(position.y);
+    report[at + 2u] = floatBitsToUint(position.z);
+    report[at + 3u] = floatBitsToUint(speed);
+    report[at + 4u] = floatBitsToUint(normal.x);
+    report[at + 5u] = floatBitsToUint(normal.y);
+    report[at + 6u] = floatBitsToUint(normal.z);
+    report[at + 7u] = floatBitsToUint(volume);
+    report[at + 8u] = material;
+    report[at + 9u] = collider;
+    report[at + 10u] = particle;
+    report[at + 11u] = kind;
+    return true;
+}
+
+// Struck a surface: deposited there, or (list full) held against it.
+bool strike(uint j, inout Drop d, Contact c, float r) {
+    vec3 onSurface = d.x - c.distance * c.normal;
+    float approach = max(-dot(d.v - c.velocity, c.normal), 0.0);
+    if (record(onSurface, approach, c.normal, sprayVolume(d.units), d.meta & kMaterialMask, c.id, j,
+               kImpactSprayDeposit)) {
+        atomicAdd(report[kSprayDeposited], 1u);
+        return true;
+    }
+    d.x -= (c.distance - r) * c.normal;
+    d.v = boundaryVelocity(d.v, c.velocity, c.normal, c.friction, c.stick);
+    return false;
+}
+
+// Absorbed into the bulk at its position; false when the list is full.
+bool absorbInto(Drop d, uint material) {
+    if (!record(d.x, length(d.v), d.v, sprayVolume(d.units), material, kEmpty, d.units, kImpactSprayAbsorbed))
+        return false;
+    atomicAdd(report[kSprayAbsorbed], 1u);
+    return true;
+}
+
+// Moves the drop through the frame; true when it left the solver
+// (deposited or absorbed).
+bool fly(uint j, inout Drop d) {
+    uint material = d.meta & kMaterialMask;
+    float density = max(P.materials[material].a.x, 1.0);
+    float r = sprayRadius(d.units);
+    float quadratic = 3.0 * kDragCoefficient * kAirDensity / (8.0 * density * r);
+    float linear = 9.0 * kAirViscosity / (2.0 * density * r * r);
+    vec3 g = P.h.gravity.xyz;
+    float remaining = P.h.gravity.w;
+    // Already in the bulk (held there last frame: the impact list was full).
+    if (bulkColour(d.x, density) > kAbsorbColour)
+        return absorbInto(d, material);
+    for (int n = 0; n < kMaxSteps && remaining > 0.0; ++n) {
+        float travel = length(d.v) * remaining + 0.5 * length(g) * remaining * remaining;
+        Contact c = nearestSurface(d.x, travel + r);
+        float gap = c.distance - r;
+        if (gap <= 0.0) {
+            if (strike(j, d, c, r))
+                return true;
+            gap = 0.0;
+        }
+        float tau = remaining;
+        if (travel > gap && n + 1 < kMaxSteps)
+            tau = min(remaining, remaining * max(gap, kMinStep) / travel);
+        d.v = (d.v + g * tau) / (1.0 + tau * (quadratic * length(d.v) + linear));
+        d.x += d.v * tau;
+        remaining -= tau;
+        if (bulkColour(d.x, density) > kAbsorbColour) {
+            if (absorbInto(d, material))
+                return true;
+            // The impact list is full: it waits where it is, in the bulk,
+            // for the next frame (flying on, it would strike the floor
+            // under a pool and be deposited instead).
+            return false;
+        }
+    }
+    Contact c = nearestSurface(d.x, r);
+    if (c.distance < r && strike(j, d, c, r))
+        return true;
+    return false;
+}
+
+shared uint sBounds[6];
+
+void main() {
+    uint j = gl_GlobalInvocationID.x;
+    uint live = report[kSprayNext];
+    bool alive = false;
+    Drop d = Drop(vec3(0.0), 0u, vec3(0.0), 0u);
+    if (j < p.count && j < live) {
+        d = unpackDrop(sortedPositions[j], sortedVelocities[j]);
+        uint partner = partners[j];
+        bool dead = false;
+        if (partner != kEmpty && partners[partner] == j) {
+            if (j > partner) {
+                dead = true;
+            } else {
+                Drop o = unpackDrop(sortedPositions[partner], sortedVelocities[partner]);
+                float a = float(d.units);
+                float b = float(o.units);
+                float sum = a + b;
+                d.x = (a * d.x + b * o.x) / sum;
+                d.v = (a * d.v + b * o.v) / sum;
+                d.units += o.units;
+                atomicAdd(report[kSprayMerged], 1u);
+            }
+        }
+        if (!dead)
+            dead = fly(j, d);
+        alive = !dead;
+        positions[j] = alive ? packPosition(d.x, d.units) : uvec4(0u);
+        velocities[j] = alive ? packVelocity(d.v, d.meta) : uvec4(0u);
+        render[2u * j] = alive ? vec4(d.x, sprayRadius(d.units)) : vec4(0.0);
+        render[2u * j + 1u] = alive ? vec4(d.v, 0.0) : vec4(0.0);
+        if (alive)
+            atomicMax(report[kSprayMaxSpeed], floatBitsToUint(length(d.v)));
+    } else if (j < p.count) {
+        // Past the live drops: nothing to draw.
+        render[2u * j] = vec4(0.0);
+        render[2u * j + 1u] = vec4(0.0);
+    }
+    // The frame's bounds take in the spray (kBounds, as g2p.comp).
+    uint lane = gl_LocalInvocationIndex;
+    if (lane < 6u)
+        sBounds[lane] = 0u;
+    barrier();
+    if (alive) {
+        for (uint axis = 0u; axis < 3u; ++axis) {
+            uint key = orderedBits(d.x[axis]);
+            atomicMax(sBounds[axis], ~key);
+            atomicMax(sBounds[3u + axis], key);
+        }
+    }
+    barrier();
+    if (lane < 6u && sBounds[lane] != 0u)
+        atomicMax(report[kBounds + lane], sBounds[lane]);
+}

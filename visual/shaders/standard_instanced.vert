@@ -11,6 +11,8 @@ layout(location = 5) in mat4 inModel;
 layout(location = 9) in vec4 inColor;
 
 #include "frame_uniforms.glsl"
+#define INSTANCE_WIND
+layout(location = 10) in vec4 inWind;
 #include "wind.glsl"
 
 layout(push_constant) uniform ObjectTransform {

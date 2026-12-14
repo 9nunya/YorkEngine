@@ -27,6 +27,8 @@ namespace york::engine {
     class GraphicsService;
     class NetworkService;
     class ShellService;
+    class LoadingService;
+    class AssetService;
     class FileSystemService;
     class UiService;
     namespace physics { class Simulation; }
@@ -113,6 +115,10 @@ namespace york::engine {
         void setNetwork(NetworkService &service);
         // Publishes game.ShellService (switch the engine's own interfaces on and off).
         void setShell(ShellService &service);
+        // Publishes game.Loading (what the engine is loading, and when it is done).
+        void setLoading(LoadingService &service);
+        // Publishes game.Assets (load, group, watch and unload assets; memory and budgets).
+        void setAssets(AssetService &service);
         // Publishes game.InputService. The service must outlive the VM. Must
         // run before the first execute(), which seals the globals.
         void setInput(InputService &input);

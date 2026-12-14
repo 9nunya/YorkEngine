@@ -1,0 +1,6 @@
+#version 450
+
+// StainAtlases update with an RGBA8 wetness image, for devices without
+// R8 storage images (stain/update.glsl).
+#define STAIN_WET_FORMAT rgba8
+#include "stain/update.glsl"

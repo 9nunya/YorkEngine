@@ -1,6 +1,8 @@
 #ifndef YORK_SWAPCHAIN_HXX
 #define YORK_SWAPCHAIN_HXX
 
+#include <array>
+
 #include "device.hxx"
 
 namespace york::render {
@@ -34,6 +36,10 @@ namespace york::render {
         [[nodiscard]] inline uint32_t getImageCount() const
             { return static_cast<uint32_t>(swapchainImages_.size()); }
         void initialize(vk::Format colorFormat);
+        // Presents one frame of a flat colour so the window shows it instead of
+        // an undrawn surface while the rest of the renderer is still building.
+        // Cosmetic: any failure is swallowed. Blocks until the frame is queued.
+        void presentClear(const std::array<float, 4> &linearColor);
 
     private:
         void create();

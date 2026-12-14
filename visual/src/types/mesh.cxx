@@ -29,7 +29,7 @@ namespace york::types {
 
     Mesh::Mesh(const MeshData &data, render::Device &device,
                const uint32_t materialIndexOffset)
-        : Mesh{buildMeshLods(data), data, device, materialIndexOffset} {}
+        : Mesh{data.lodBuild ? MeshLodBuild{*data.lodBuild} : buildMeshLods(data), data, device, materialIndexOffset} {}
 
     Mesh::Mesh(MeshLodBuild build, const MeshData &data, render::Device &device,
                const uint32_t materialIndexOffset)

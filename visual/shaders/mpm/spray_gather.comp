@@ -1,0 +1,60 @@
+#version 450
+
+// MPM solver, spray step 2 (spray.glsl): the live drops in sorted order
+// copied into the sorted set B (compaction), and the range of each sort key
+// (material, hashed cell) in it for the merge search: start at cells[key],
+// end at cells[65536 + key] (both kEmpty where no drop has the key; the
+// table is filled with kEmpty before). Thread 0 publishes each material's
+// run: its first drop and the indirect draw for it.
+layout(local_size_x = 256) in;
+
+#include "mpm/common.glsl"
+#include "mpm/spray.glsl"
+
+layout(std430, set = 0, binding = 0) readonly buffer Positions { uvec4 positions[]; };
+layout(std430, set = 0, binding = 1) readonly buffer Velocities { uvec4 velocities[]; };
+layout(std430, set = 0, binding = 2) readonly buffer Uploads { uvec4 uploads[]; };
+layout(std430, set = 0, binding = 3) readonly buffer Order { uint order[]; };
+layout(std430, set = 0, binding = 4) readonly buffer Keys { uint keys[]; };
+layout(std430, set = 0, binding = 5) writeonly buffer SortedPositions { uvec4 sortedPositions[]; };
+layout(std430, set = 0, binding = 6) writeonly buffer SortedVelocities { uvec4 sortedVelocities[]; };
+layout(std430, set = 0, binding = 7) writeonly buffer Cells { uint cells[]; };
+layout(std430, set = 0, binding = 8) buffer Report { uint report[]; };
+layout(std430, set = 0, binding = 9) readonly buffer Params {
+    Header h;
+    Material materials[16];
+    Collider colliders[];
+} P;
+layout(std430, set = 0, binding = 10) writeonly buffer Draws { uvec4 draws[]; };
+
+layout(push_constant) uniform Push {
+    uint count;
+} p;
+
+void main() {
+    uint j = gl_GlobalInvocationID.x;
+    uint live = report[kSprayNext];
+    if (j == 0u) {
+        uint first = 0u;
+        for (uint m = 0u; m < kMaxMaterials; ++m) {
+            uint n = report[kSprayCounts + m];
+            report[kSprayFirst + m] = first;
+            // VkDrawIndirectCommand: 6 vertices (a quad) per drop.
+            draws[16u + m] = uvec4(6u, n, 0u, first);
+            first += n;
+        }
+        draws[31] = uvec4(0u);
+    }
+    if (j >= p.count || j >= live)
+        return;
+    uint i = order[j];
+    uint before = report[kSprayCount];
+    bool upload = i >= before && i < before + P.h.sprayCounts.x;
+    sortedPositions[j] = upload ? uploads[2u * (i - before)] : positions[i];
+    sortedVelocities[j] = upload ? uploads[2u * (i - before) + 1u] : velocities[i];
+    uint key = keys[j];
+    if (j == 0u || keys[j - 1u] != key)
+        cells[key] = j;
+    if (j + 1u == live || keys[j + 1u] != key)
+        cells[65536u + key] = j + 1u;
+}

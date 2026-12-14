@@ -47,6 +47,21 @@ include(EmbedFile)
 york_embed_file(YorkEngineLayer "${CMAKE_CURRENT_SOURCE_DIR}/testing/york_test.luau"
                 york::engine::testing::detail kYorkTestModule)
 
+# Built-in plants are embedded so standalone players use the same assets.
+york_embed_file(YorkEngineLayer "${CMAKE_CURRENT_SOURCE_DIR}/assets/vegetation/meadow-grass.glb"
+                york::engine::vegetation kMeadowGrass)
+york_embed_file(YorkEngineLayer "${CMAKE_CURRENT_SOURCE_DIR}/assets/vegetation/bermuda-grass.glb"
+                york::engine::vegetation kBermudaGrass)
+york_embed_file(YorkEngineLayer "${CMAKE_CURRENT_SOURCE_DIR}/assets/vegetation/celandine.glb"
+                york::engine::vegetation kCelandine)
+
+york_embed_file(YorkEngineLayer "${CMAKE_CURRENT_SOURCE_DIR}/assets/vegetation/birch.glb"
+                york::engine::vegetation kBirch)
+york_embed_file(YorkEngineLayer "${CMAKE_CURRENT_SOURCE_DIR}/assets/vegetation/small-tree.glb"
+                york::engine::vegetation kSmallTree)
+york_embed_file(YorkEngineLayer "${CMAKE_CURRENT_SOURCE_DIR}/assets/vegetation/tree-colliders.json"
+                york::engine::vegetation kTreeColliders)
+
 # `york-test <project.yorkproj> ...`: the Luau test runner on its own (the
 # `york test` command runs the same code). Built in player-only trees too.
 add_executable(york-test tools/york_test_main.cxx)
@@ -98,6 +113,7 @@ if(BUILD_TESTING)
   add_executable(FluidTest tests/fluid_test.cxx)
   target_link_libraries(FluidTest PRIVATE YorkEngineLayer)
   add_test(NAME FluidTest COMMAND FluidTest)
+  set_tests_properties(FluidTest PROPERTIES SKIP_RETURN_CODE 77)
   add_executable(LuauRuntimeTest tests/luau_runtime_test.cxx)
   target_link_libraries(LuauRuntimeTest PRIVATE YorkEngineLayer)
   add_test(NAME LuauRuntimeTest COMMAND LuauRuntimeTest)

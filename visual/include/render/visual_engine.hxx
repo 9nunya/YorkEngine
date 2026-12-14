@@ -54,6 +54,10 @@ namespace york::render {
         // that serialises loadSceneData against renderFrame.
         void swapMaterialResources(MaterialId a, MaterialId b) { assets_.swapMaterialResources(a, b); }
         void renderFrame(const RenderFrame &frame);
+        // The GPU liquid (Renderer::stepLiquid and takeLiquidResults).
+        void stepLiquid(const fluid::LiquidFrame &frame);
+        [[nodiscard]] std::vector<fluid::LiquidResult> takeLiquidResults() { return renderer_.takeLiquidResults(); }
+        [[nodiscard]] std::vector<std::pair<std::string, double>> liquidTimings() { return renderer_.liquidTimings(); }
 
         // Render-to-texture for hosts that composite the scene themselves (the
         // editor viewport panel). nullopt, the default, draws straight into the
@@ -64,6 +68,8 @@ namespace york::render {
         // Renderer::setRenderScale). 1.0 = native; lower trades sharpness for a
         // large fill-bound GPU saving. YORK_RENDER_SCALE overrides it.
         void setRenderScale(float scale);
+        [[nodiscard]] float renderScale() const { return renderer_.renderScale(); }
+        [[nodiscard]] vk::Extent2D sceneExtent() const { return renderer_.sceneExtent(); }
         // Shadow atlas edge, before initialize() (0 = default 4096).
         void setShadowMapSize(uint32_t size);
         // Records the host's UI into the window pass in offscreen mode.

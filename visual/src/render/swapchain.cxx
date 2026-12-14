@@ -20,6 +20,79 @@ namespace york::render {
         destroy();
     }
 
+    void Swapchain::presentClear(const std::array<float, 4> &linearColor) {
+        if (!device_.isInitialized() || imageViews_.empty())
+            return;
+        try {
+            const vk::raii::Device &device = device_.getDevice();
+            vk::raii::CommandPool pool{device, vk::CommandPoolCreateInfo{
+                .flags = vk::CommandPoolCreateFlagBits::eTransient,
+                .queueFamilyIndex = device_.findGraphicsQueueFamilyIndex()}};
+            vk::raii::CommandBuffers buffers{device, vk::CommandBufferAllocateInfo{
+                .commandPool = *pool, .level = vk::CommandBufferLevel::ePrimary, .commandBufferCount = 1}};
+            vk::raii::CommandBuffer &commandBuffer = buffers.front();
+            vk::raii::Semaphore acquired{device, vk::SemaphoreCreateInfo{}};
+            vk::raii::Semaphore rendered{device, vk::SemaphoreCreateInfo{}};
+
+            const auto next = swapchain_.acquireNextImage(UINT64_MAX, *acquired);
+            if (next.result != vk::Result::eSuccess && next.result != vk::Result::eSuboptimalKHR)
+                return;
+            const uint32_t index = next.value;
+            const vk::Image image = swapchainImages_[index];
+            const vk::ImageSubresourceRange range{vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1};
+
+            commandBuffer.begin(vk::CommandBufferBeginInfo{.flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit});
+            commandBuffer.pipelineBarrier(
+                vk::PipelineStageFlagBits::eTopOfPipe, vk::PipelineStageFlagBits::eColorAttachmentOutput, {}, {}, {},
+                vk::ImageMemoryBarrier{.srcAccessMask = {}, .dstAccessMask = vk::AccessFlagBits::eColorAttachmentWrite,
+                                       .oldLayout = vk::ImageLayout::eUndefined,
+                                       .newLayout = vk::ImageLayout::eColorAttachmentOptimal,
+                                       .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                                       .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                                       .image = image, .subresourceRange = range});
+            vk::RenderingAttachmentInfo attachment;
+            attachment.imageView = *imageViews_[index];
+            attachment.imageLayout = vk::ImageLayout::eColorAttachmentOptimal;
+            attachment.loadOp = vk::AttachmentLoadOp::eClear;
+            attachment.storeOp = vk::AttachmentStoreOp::eStore;
+            attachment.clearValue = vk::ClearValue{.color = {.float32 = linearColor}};
+            vk::RenderingInfo rendering;
+            rendering.renderArea = vk::Rect2D{{0, 0}, extent_};
+            rendering.layerCount = 1;
+            rendering.colorAttachmentCount = 1;
+            rendering.pColorAttachments = &attachment;
+            commandBuffer.beginRendering(rendering);
+            commandBuffer.endRendering();
+            commandBuffer.pipelineBarrier(
+                vk::PipelineStageFlagBits::eColorAttachmentOutput, vk::PipelineStageFlagBits::eBottomOfPipe, {}, {}, {},
+                vk::ImageMemoryBarrier{.srcAccessMask = vk::AccessFlagBits::eColorAttachmentWrite, .dstAccessMask = {},
+                                       .oldLayout = vk::ImageLayout::eColorAttachmentOptimal,
+                                       .newLayout = vk::ImageLayout::ePresentSrcKHR,
+                                       .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                                       .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                                       .image = image, .subresourceRange = range});
+            commandBuffer.end();
+
+            constexpr vk::PipelineStageFlags waitStage = vk::PipelineStageFlagBits::eColorAttachmentOutput;
+            const vk::CommandBuffer recorded = *commandBuffer;
+            const vk::Semaphore waitSemaphore = *acquired;
+            const vk::Semaphore signalSemaphore = *rendered;
+            vk::raii::Queue queue = device_.getQueue();
+            queue.submit(vk::SubmitInfo{.waitSemaphoreCount = 1, .pWaitSemaphores = &waitSemaphore,
+                                        .pWaitDstStageMask = &waitStage, .commandBufferCount = 1,
+                                        .pCommandBuffers = &recorded, .signalSemaphoreCount = 1,
+                                        .pSignalSemaphores = &signalSemaphore});
+            const vk::SwapchainKHR swapchain = *swapchain_;
+            (void)queue.presentKHR(vk::PresentInfoKHR{.waitSemaphoreCount = 1, .pWaitSemaphores = &signalSemaphore,
+                                                      .swapchainCount = 1, .pSwapchains = &swapchain,
+                                                      .pImageIndices = &index});
+            // The semaphores and pool are one-shot: let the work finish before they go.
+            queue.waitIdle();
+        } catch (const std::exception &) {
+            // Purely cosmetic; the real renderer will present its own frames.
+        }
+    }
+
     void Swapchain::recreate() {
         if (!device_.isInitialized())
             return;

@@ -46,17 +46,14 @@ float fogDensity(float y) {
     return ubo.fog.x * exp(-ubo.fog.y * max(y - ubo.fog.z, 0.0));
 }
 
-float shadowAt(vec3 world) {
-    if (ubo.counts.y == 0u)
-        return 1.0;
-    vec4 clip = ubo.lightViewProj * vec4(world, 1.0);
+float shadowAt(vec4 clip) {
     vec3 ndc = clip.xyz / clip.w;
     if (ndc.z < 0.0 || ndc.z > 1.0 || any(greaterThan(abs(ndc.xy), vec2(1.0))))
         return 1.0;
     // Kept half a texel inside quadrant 3 so filtering never reads its neighbours.
     vec2 inset = vec2(1.0) / vec2(textureSize(shadowMap, 0));
     vec2 uv = shadowAtlasUv(3, clamp(vec2(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5), inset, vec2(1.0) - inset));
-    return ndc.z - 0.001 <= texture(shadowMap, uv).r ? 1.0 : 0.0;
+    return ndc.z - 0.001 <= textureLod(shadowMap, uv, 0.0).r ? 1.0 : 0.0;
 }
 
 // Optical depth of the height fog from a to b (exact for exponential fog).
@@ -121,18 +118,27 @@ void main() {
     const int steps = 16;
     float stepSize = marchDistance / float(steps);
     float jitter = interleavedGradientNoise(gl_FragCoord.xy, volumetric.params.z);
-    vec3 scattered = vec3(0.0);
+    // Projection is linear in homogeneous coordinates. Transform the ray
+    // once instead of projecting 16 world positions per fog pixel. Only
+    // sunlight varies along the ray, so integrate its scalar visibility.
+    vec3 rayStep = dir * stepSize;
+    vec4 lightOrigin = ubo.lightViewProj * vec4(camera, 1.0);
+    vec4 lightStep = ubo.lightViewProj * vec4(rayStep, 0.0);
+    bool shadows = ubo.counts.y != 0u && shafts > 0.0;
+    float sunWeight = 0.0;
     float transmittance = 1.0;
     for (int i = 0; i < steps; ++i) {
-        vec3 p = camera + dir * (stepSize * (float(i) + jitter));
-        float density = fogDensity(p.y);
+        float t = float(i) + jitter;
+        float density = fogDensity(camera.y + rayStep.y * t);
         if (density <= 1.0e-7)
             continue;
-        vec3 inscatter = albedo * (lightRadiance * shadowAt(p) * phase * shafts + ambient / (4.0 * kFogPi));
         float stepTransmittance = exp(-density * stepSize);
-        scattered += transmittance * inscatter * (1.0 - stepTransmittance);
+        if (shadows)
+            sunWeight += transmittance * (1.0 - stepTransmittance) * shadowAt(lightOrigin + lightStep * t);
         transmittance *= stepTransmittance;
     }
+    vec3 scattered = albedo * (lightRadiance * (sunWeight * phase * shafts)
+                                + ambient * ((1.0 - transmittance) / (4.0 * kFogPi)));
 
     // Beyond the marched range: the rest of the fog to the surface (or to a
     // far horizon), unshadowed, in closed form.

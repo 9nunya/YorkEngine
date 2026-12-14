@@ -8,17 +8,31 @@
 #include <future>
 #include <string>
 #include <tuple>
+#include <unordered_set>
 #include <utility>
 
 #include <glm/gtc/constants.hpp>
 #include <glm/gtc/matrix_transform.hpp>
 
+#include "assets/gltf_importer.hxx"
 #include "engine/core/instance.hxx"
 #include "engine/core/world/world.hxx"
+#include "engine/physics/simulation.hxx"
 #include "engine/render/landscape_instances.hxx"
 #include "engine/render/pbr_material_store.hxx"
+#include "engine/render/part_instance.hxx"
+#include "engine/render/vegetation_assets.hxx"
 
 namespace york::engine {
+    namespace vegetation {
+        extern const unsigned char kMeadowGrass[];
+        extern const std::size_t kMeadowGrassSize;
+        extern const unsigned char kBermudaGrass[];
+        extern const std::size_t kBermudaGrassSize;
+        extern const unsigned char kCelandine[];
+        extern const std::size_t kCelandineSize;
+    }
+
     namespace {
         constexpr int kChunksPerSide = 8;
 
@@ -114,27 +128,42 @@ namespace york::engine {
         }
 
         // A blade: a tapered, curved strip from the root (y=0) to the tip
-        // (y=1), double sided. uv.y runs root to tip.
+        // (y=1), double sided. uv.y runs root to tip; uv1 = (this blade's
+        // own random 0..1, root-to-tip) so the wind and the shading can give
+        // every blade its own phase, stiffness and colour.
         void appendBlade(types::MeshData &mesh, const glm::vec2 base, const float yaw, const float lean,
-                         const float height, const float width, const int segments = 3) {
+                         const float height, const float width, const int segments, const float id) {
             const glm::vec3 across{std::cos(yaw), 0.0f, std::sin(yaw)};
             const glm::vec3 facing{-across.z, 0.0f, across.x};
             // Blades lean outward from the clump's centre, more toward the tip.
             const glm::vec2 outward2 = glm::length(base) > 1e-4f ? glm::normalize(base) : glm::vec2{facing.x, facing.z};
             const glm::vec3 outward{outward2.x, 0.0f, outward2.y};
+            const glm::vec3 lean3 = facing * 0.6f + outward * 0.8f;
             const auto first = static_cast<uint32_t>(mesh.vertices.size());
             for (int i = 0; i <= segments; ++i) {
                 const float t = static_cast<float>(i) / static_cast<float>(segments);
                 const float bend = lean * t * t;
-                const glm::vec3 centre = glm::vec3{base.x, 0.0f, base.y} + (facing * 0.6f + outward * 0.8f) * bend +
+                const glm::vec3 centre = glm::vec3{base.x, 0.0f, base.y} + lean3 * bend +
                                          glm::vec3{0.0f, t * height * (1.0f - 0.25f * lean * t), 0.0f};
-                const float halfWidth = width * 0.5f * (1.0f - t * 0.9f);
-                // Lit mostly like the ground: blades read as a soft carpet
-                // rather than flickering cards.
-                const glm::vec3 normal = glm::normalize(facing * 0.3f + glm::vec3{0.0f, 1.0f, 0.0f});
+                // A grass leaf: full width most of the way, then a quick
+                // point at the tip.
+                const float halfWidth = width * 0.5f * (1.0f - 0.85f * t * t * t) * (t > 0.999f ? 0.15f : 1.0f);
+                // The blade's own facing (across x along-blade), bent with it,
+                // softened toward up so the sward still reads as one surface,
+                // and folded along the midrib: each edge's normal turns out to
+                // its side, so a blade catches light like a shallow V, not a card.
+                const glm::vec3 along = lean3 * (2.0f * lean * t) +
+                                        glm::vec3{0.0f, height * (1.0f - 0.5f * lean * t), 0.0f};
+                glm::vec3 face = glm::cross(along, across);
+                if (glm::dot(face, facing) < 0.0f) face = -face;
+                face = glm::normalize(glm::normalize(face) * 0.75f + glm::vec3{0.0f, 0.45f, 0.0f});
+                const glm::vec3 leftNormal = glm::normalize(face - across * 0.38f);
+                const glm::vec3 rightNormal = glm::normalize(face + across * 0.38f);
                 const glm::vec4 tangent{across, 1.0f};
-                mesh.vertices.emplace_back(centre - across * halfWidth, normal, glm::vec2{0.0f, t}, tangent);
-                mesh.vertices.emplace_back(centre + across * halfWidth, normal, glm::vec2{1.0f, t}, tangent);
+                mesh.vertices.emplace_back(centre - across * halfWidth, leftNormal, glm::vec2{0.0f, t}, tangent);
+                mesh.vertices.back().uv1 = {id, t};
+                mesh.vertices.emplace_back(centre + across * halfWidth, rightNormal, glm::vec2{1.0f, t}, tangent);
+                mesh.vertices.back().uv1 = {id, t};
             }
             for (int i = 0; i < segments; ++i) {
                 const uint32_t a = first + static_cast<uint32_t>(i) * 2;
@@ -160,52 +189,36 @@ namespace york::engine {
                 const float a = unit(hash(s + 1U)) * glm::two_pi<float>();
                 const float yaw = unit(hash(s + 2U)) * glm::two_pi<float>();
                 const float h = shape.minHeight + (1.0f - shape.minHeight) * unit(hash(s + 3U));
-                const float lean = shape.lean * (0.4f + 0.9f * unit(hash(s + 4U)));
-                const float width = shape.width * (0.7f + 0.6f * unit(hash(s + 5U)));
-                appendBlade(mesh, {r * std::cos(a), r * std::sin(a)}, yaw, lean, h, width, shape.segments);
+                // Mostly upright, a few arching right over: squaring the
+                // random keeps the droopers rare.
+                const float bendiness = unit(hash(s + 4U));
+                const float lean = shape.lean * (0.3f + 1.5f * bendiness * bendiness);
+                const float width = shape.width * (0.65f + 0.7f * unit(hash(s + 5U)));
+                appendBlade(mesh, {r * std::cos(a), r * std::sin(a)}, yaw, lean, h, width, shape.segments,
+                            unit(hash(s + 6U)));
             }
             mesh.primitives = {{.firstIndex = 0, .indexCount = static_cast<uint32_t>(mesh.indices.size()), .materialIndex = 0}};
             return mesh;
         }
 
-        // Flower heads: a few small crossed petal cards at the top of stems
-        // laid out like makeClump(stems) so stem and head instances match.
-        [[nodiscard]] types::MeshData makeFlowerHeads(const int stems, const float radius, const uint32_t seed) {
-            types::MeshData mesh;
-            for (int i = 0; i < stems; ++i) {
-                const uint32_t s = seed + static_cast<uint32_t>(i) * 8U;
-                const float r = std::sqrt(unit(hash(s))) * radius;
-                const float a = unit(hash(s + 1U)) * glm::two_pi<float>();
-                const float h = 0.75f + 0.25f * unit(hash(s + 3U));
-                const glm::vec3 top{r * std::cos(a), h, r * std::sin(a)};
-                const float size = 0.09f + 0.05f * unit(hash(s + 6U));
-                for (int card = 0; card < 3; ++card) {
-                    const float yaw = static_cast<float>(card) * glm::pi<float>() / 3.0f + unit(hash(s + 7U));
-                    const glm::vec3 u{std::cos(yaw) * size, 0.0f, std::sin(yaw) * size};
-                    const glm::vec3 v{0.0f, size * 0.8f, 0.0f};
-                    const glm::vec3 normal{0.0f, 1.0f, 0.0f};
-                    const glm::vec4 tangent{glm::normalize(u), 1.0f};
-                    const auto first = static_cast<uint32_t>(mesh.vertices.size());
-                    mesh.vertices.emplace_back(top - u - v * 0.3f, normal, glm::vec2{0.0f, 0.0f}, tangent);
-                    mesh.vertices.emplace_back(top + u - v * 0.3f, normal, glm::vec2{1.0f, 0.0f}, tangent);
-                    mesh.vertices.emplace_back(top + u + v, normal, glm::vec2{1.0f, 1.0f}, tangent);
-                    mesh.vertices.emplace_back(top - u + v, normal, glm::vec2{0.0f, 1.0f}, tangent);
-                    mesh.indices.insert(mesh.indices.end(), {first, first + 1, first + 2, first, first + 2, first + 3});
-                }
-                // A flat rosette facing up.
-                const glm::vec3 u{size, 0.0f, 0.0f}, w{0.0f, 0.0f, size};
-                const auto first = static_cast<uint32_t>(mesh.vertices.size());
-                const glm::vec4 tangent{1.0f, 0.0f, 0.0f, 1.0f};
-                const glm::vec3 up{0.0f, 1.0f, 0.0f};
-                const glm::vec3 c = top + glm::vec3{0.0f, size * 0.25f, 0.0f};
-                mesh.vertices.emplace_back(c - u - w, up, glm::vec2{0.0f, 0.0f}, tangent);
-                mesh.vertices.emplace_back(c + u - w, up, glm::vec2{1.0f, 0.0f}, tangent);
-                mesh.vertices.emplace_back(c + u + w, up, glm::vec2{1.0f, 1.0f}, tangent);
-                mesh.vertices.emplace_back(c - u + w, up, glm::vec2{0.0f, 1.0f}, tangent);
-                mesh.indices.insert(mesh.indices.end(), {first, first + 1, first + 2, first, first + 2, first + 3});
+        // Imported plants have no per-blade id: give every connected part of
+        // the mesh (a blade, a leaf, a petal) one random in uv1.x, and its
+        // root-to-tip height in uv1.y (positions are already 0..1 tall).
+        void tagBlades(types::MeshData &mesh, const uint32_t seed) {
+            std::vector<uint32_t> parent(mesh.vertices.size());
+            for (uint32_t i = 0; i < parent.size(); ++i) parent[i] = i;
+            const auto find = [&](uint32_t x) {
+                while (parent[x] != x) x = parent[x] = parent[parent[x]];
+                return x;
+            };
+            for (std::size_t i = 0; i + 2 < mesh.indices.size(); i += 3) {
+                const uint32_t a = find(mesh.indices[i]);
+                parent[find(mesh.indices[i + 1])] = a;
+                parent[find(mesh.indices[i + 2])] = a;
             }
-            mesh.primitives = {{.firstIndex = 0, .indexCount = static_cast<uint32_t>(mesh.indices.size()), .materialIndex = 1}};
-            return mesh;
+            for (uint32_t i = 0; i < parent.size(); ++i)
+                mesh.vertices[i].uv1 = {unit(hash(find(i) * 0x9e3779b9U ^ seed)),
+                                        std::clamp(mesh.vertices[i].position.y, 0.0f, 1.0f)};
         }
 
         [[nodiscard]] uint64_t tileKey(const glm::ivec2 key) {
@@ -213,7 +226,7 @@ namespace york::engine {
         }
     }
 
-    Landscape::Landscape(World &world) : world_{world} {
+    Landscape::Landscape(World &world, const physics::Simulation *simulation) : world_{world}, simulation_{simulation} {
         // DescendantAdded fires once per (parent, descendant) pair of an
         // added subtree, so each event tracks just its own Instance.
         added_ = world_.DescendantAdded.connect([this](Instance *, Instance *descendant) {
@@ -239,6 +252,132 @@ namespace york::engine {
 
     void Landscape::forgetModels() { treeModels_.clear(); }
 
+    bool Landscape::owns(const Instance &instance) const noexcept {
+        return &instance == treePhysicsRoot_;
+    }
+
+    void Landscape::updateTreePhysics(const float dt) {
+        if (!simulation_ || (forests_.empty() && treeBodies_.empty())) return;
+        treePhysicsCountdown_ -= dt;
+        if (treePhysicsCountdown_ > 0.0f) return;
+        treePhysicsCountdown_ = 0.2f;
+
+        constexpr float nearDistance = 22.0f;
+        constexpr float farDistance = 30.0f;
+        constexpr float reachableHeight = 3.2f;
+        constexpr std::size_t maxNewBodies = 16;
+        if (treePhysicsRoot_) {
+            const auto children = treePhysicsRoot_->children();
+            const std::unordered_set<Instance *> parts{children.begin(), children.end()};
+            for (auto &[forest, bodies] : treeBodies_)
+                std::erase_if(bodies.live, [&](const auto &entry) { return !parts.contains(entry.second); });
+        }
+        const auto removeBodies = [](TreeBodies &bodies) {
+            for (const auto &[index, part] : bodies.live) part->destroy();
+            bodies.live.clear();
+        };
+        for (auto it = treeBodies_.begin(); it != treeBodies_.end();) {
+            if (std::ranges::find(forests_, it->first) == forests_.end()) {
+                removeBodies(it->second);
+                it = treeBodies_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+
+        // A combat rig contributes many colliders, but only one centre per
+        // small patch of ground is needed to stream nearby trunks.
+        const auto moving = simulation_->movingBodyPositions();
+        std::map<uint64_t, glm::vec3> centres;
+        for (const glm::vec3 p : moving) {
+            const glm::ivec2 cell{glm::floor(glm::vec2{p.x, p.z} / 4.0f)};
+            centres.try_emplace(tileKey(cell), p);
+        }
+        struct Candidate {
+            float distance2;
+            const ForestInstance::Tree *tree;
+            const TreeCollisionModel *model;
+            TreeBodies *bodies;
+            std::size_t index;
+        };
+        std::vector<Candidate> candidates;
+        for (const ForestInstance *forest : forests_) {
+            const auto models = treeCollisionModels(forest->treeAsset());
+            const TerrainInstance *terrain = terrainOf(*forest);
+            auto existing = treeBodies_.find(forest);
+            if (!terrain || models.empty()) {
+                if (existing != treeBodies_.end()) {
+                    removeBodies(existing->second);
+                    treeBodies_.erase(existing);
+                }
+                continue;
+            }
+            auto &bodies = treeBodies_[forest];
+            if (bodies.terrain != terrain || bodies.terrainVersion != terrain->version() ||
+                bodies.forestVersion != forest->version()) {
+                removeBodies(bodies);
+                bodies.terrain = terrain;
+                bodies.terrainVersion = terrain->version();
+                bodies.forestVersion = forest->version();
+            }
+            const auto dist2 = [&](const glm::vec3 p) {
+                float closest = farDistance * farDistance + 1.0f;
+                for (const auto &[key, centre] : centres) {
+                    if (centre.y < p.y - 3.0f || centre.y > p.y + 10.0f) continue;
+                    const glm::vec2 delta{centre.x - p.x, centre.z - p.z};
+                    closest = std::min(closest, glm::dot(delta, delta));
+                }
+                return closest;
+            };
+            const auto &trees = forest->trees();
+            std::erase_if(bodies.live, [&](const auto &entry) {
+                if (entry.first < trees.size() && dist2(trees[entry.first].position) <= farDistance * farDistance)
+                    return false;
+                entry.second->destroy();
+                return true;
+            });
+            if (centres.empty()) continue;
+            for (std::size_t index = 0; index < trees.size(); ++index) {
+                const auto &tree = trees[index];
+                const auto &model = models[tree.variant % models.size()];
+                if (model.capsules.empty() || bodies.live.contains(index)) continue;
+                const float distance = dist2(tree.position);
+                if (distance <= nearDistance * nearDistance)
+                    candidates.push_back({distance, &tree, &model, &bodies, index});
+            }
+        }
+        const std::size_t count = std::min(maxNewBodies, candidates.size());
+        std::ranges::partial_sort(candidates, candidates.begin() + count, {}, &Candidate::distance2);
+        for (const Candidate &candidate : std::span{candidates}.first(count)) {
+            const auto &tree = *candidate.tree;
+            const auto &model = *candidate.model;
+            std::vector<physics::Collider> colliders;
+            for (const TreeCapsule &segment : model.capsules) {
+                const float radius = segment.radius * tree.scale;
+                const glm::vec3 a = (segment.a - model.centre) * tree.scale;
+                const glm::vec3 b = (segment.b - model.centre) * tree.scale;
+                if (radius < 0.035f || std::min(a.y, b.y) - radius > reachableHeight) continue;
+                const glm::vec3 along = b - a;
+                const float length = glm::length(along);
+                if (length < 1.0e-3f) continue;
+                colliders.push_back({.geometry = physics::Shapes::Capsule{radius, std::max(0.01f, length - 2.0f * radius)},
+                                     .localPose = {(a + b) * 0.5f, glm::rotation(glm::vec3{0, 1, 0}, along / length)}});
+            }
+            if (colliders.empty()) continue;
+            if (!treePhysicsRoot_) {
+                auto root = std::make_unique<Instance>(std::vector<ClassAttribute>{}, InstanceType::Nothing, "Tree Physics");
+                treePhysicsRoot_ = root.get();
+                world_.addChild(std::move(root));
+            }
+            auto wood = std::make_unique<Part>(Part::Shape::Box, glm::vec3{1.0f}, "Wood");
+            wood->setVisible(false);
+            wood->setColliders(std::move(colliders));
+            wood->setLocalPFrame({tree.position, glm::angleAxis(tree.yaw, glm::vec3{0, 1, 0})});
+            Instance &part = treePhysicsRoot_->addChild(std::move(wood));
+            candidate.bodies->live.emplace(candidate.index, &part);
+        }
+    }
+
     void Landscape::setFoliageLodScale(float scale) {
         if (const char *env = std::getenv("YORK_FOLIAGE_SCALE")) {
             try { scale = std::stof(env); } catch (...) {}
@@ -263,6 +402,11 @@ namespace york::engine {
     }
 
     void Landscape::untrack(Instance &instance) {
+        if (&instance == treePhysicsRoot_) {
+            treePhysicsRoot_ = nullptr;
+            treeBodies_.clear();
+            return;
+        }
         // Membership was found by address: static casts stay valid even if
         // this runs while the Instance is being torn down.
         if (std::ranges::find(terrains_, &instance) != terrains_.end()) {
@@ -484,10 +628,12 @@ namespace york::engine {
                     byVariant[""].push_back({i, 0});
 
         TreeModel model;
+        const auto collisionModels = treeCollisionModels(assetId);
         for (const auto &[variantName, parts] : byVariant) {
             TreeVariant variant;
             bool any = false;
             bool measured = false;
+            glm::vec3 firstGround{0.0f};
             for (int lod = 0; lod < 4; ++lod) {
                 // The LOD's world extents, so it is centred on its trunk and
                 // stands on the ground whatever its offset in the file.
@@ -509,15 +655,30 @@ namespace york::engine {
                 }
                 if (!present)
                     continue;
-                const glm::mat4 ground = glm::translate(glm::mat4{1.0f}, {-(low.x + high.x) * 0.5f, -low.y, -(low.z + high.z) * 0.5f});
+                glm::vec3 anchor{(low.x + high.x) * 0.5f, low.y, (low.z + high.z) * 0.5f};
+                if (!measured) {
+                    firstGround = anchor;
+                    if (model.variants.size() < collisionModels.size()) {
+                        firstGround = collisionModels[model.variants.size()].centre;
+                        firstGround.y = low.y;
+                    }
+                }
+                if (!collisionModels.empty()) anchor = firstGround;
+                const glm::mat4 ground = glm::translate(glm::mat4{1.0f}, -anchor);
+                const glm::vec3 centre = anchor + glm::vec3{0.0f, variant.height * 0.5f, 0.0f};
+                if (measured)
+                    variant.boundsRadius = std::max(variant.boundsRadius, glm::length(glm::max(glm::abs(low - centre), glm::abs(high - centre))));
                 for (const Part &part : parts)
                     if (part.lod == lod) {
                         const types::SceneObjectData &object = data->objects[part.object];
                         variant.lods[static_cast<std::size_t>(lod)].push_back(
-                            {.mesh = data->meshes[object.meshIndex], .base = ground * object.worldTransform});
+                            {.mesh = data->meshes[object.meshIndex], .base = ground * object.worldTransform,
+                             .rigidWood = !collisionModels.empty() && object.name.ends_with("_wood")});
                     }
                 if (!measured) {
                     variant.height = std::max(high.y - low.y, 0.1f);
+                    const glm::vec3 modelCentre = anchor + glm::vec3{0.0f, variant.height * 0.5f, 0.0f};
+                    variant.boundsRadius = glm::length(glm::max(glm::abs(low - modelCentre), glm::abs(high - modelCentre)));
                     measured = true;
                 }
                 any = true;
@@ -555,27 +716,8 @@ namespace york::engine {
             }
         }
         bundle.images.push_back(std::move(gradient));
-        // A petal disc with a darker, warmer centre; cut out by alpha.
-        constexpr int petal = 32;
-        types::ImageData petals{.name = "FlowerPetals", .mimeType = "image/raw", .width = petal, .height = petal};
-        petals.rgbaPixels.resize(petal * petal * 4);
-        for (int y = 0; y < petal; ++y)
-            for (int x = 0; x < petal; ++x) {
-                const glm::vec2 p = (glm::vec2{static_cast<float>(x), static_cast<float>(y)} + 0.5f) / static_cast<float>(petal) * 2.0f - 1.0f;
-                const float r = glm::length(p);
-                const float angle = std::atan2(p.y, p.x);
-                const float edge = 0.78f + 0.2f * std::cos(angle * 5.0f);
-                const glm::vec3 c = r < 0.28f ? glm::vec3{0.95f, 0.75f, 0.2f} : glm::vec3{1.0f};
-                uint8_t *out = &petals.rgbaPixels[(static_cast<std::size_t>(y) * petal + x) * 4];
-                out[0] = byte(c.r);
-                out[1] = byte(c.g);
-                out[2] = byte(c.b);
-                out[3] = r < edge ? 255 : 0;
-            }
-        bundle.images.push_back(std::move(petals));
         bundle.samplers.push_back({.wrapS = types::TextureWrap::ClampToEdge, .wrapT = types::TextureWrap::ClampToEdge});
         bundle.textures.push_back({.imageIndex = 0, .samplerIndex = 0});
-        bundle.textures.push_back({.imageIndex = 1, .samplerIndex = 0});
         types::SceneMaterialData blades;
         blades.name = "Grass";
         blades.baseColorTextureIndex = 0;
@@ -586,98 +728,129 @@ namespace york::engine {
         // millions of blades) but transmitting like foliage.
         blades.foliage = true;
         bundle.materials.push_back(blades);
-        types::SceneMaterialData flowers = blades;
-        flowers.name = "Flowers";
-        flowers.baseColorTextureIndex = 1;
-        flowers.alphaMode = types::MaterialAlphaMode::Mask;
-        flowers.alphaCutoff = 0.5f;
-        flowers.roughnessFactor = 0.6f;
-        bundle.materials.push_back(flowers);
-
-        constexpr uint32_t flowerSeed = 303U;
-        constexpr int flowerStems = 5;
-        // Wide blades: fewer thin cards reading as a soft carpet that actually
-        // covers the ground, rather than a sparse fringe you see between. Wider
-        // blades also mean less of the alpha-masked overdraw that costs the
-        // grass pass, so coverage and speed pull the same way.
-        bundle.meshes.push_back(makeClump({.blades = 30, .radius = 0.2f, .width = 0.05f, .minHeight = 0.45f,
-                                           .lean = 0.35f, .segments = 3}, 101U));
-        bundle.meshes.push_back(makeClump({.blades = 14, .radius = 0.14f, .width = 0.075f, .minHeight = 0.6f,
-                                           .lean = 0.45f, .segments = 4}, 202U));
-        bundle.meshes.push_back(makeClump({.blades = flowerStems, .radius = 0.12f, .width = 0.01f, .minHeight = 0.75f,
-                                           .lean = 0.0f, .segments = 2}, flowerSeed));
-        bundle.meshes.push_back(makeClump({.blades = 12, .radius = 0.3f, .width = 0.13f, .minHeight = 0.5f,
+        // Many narrow blades rather than a few wide ones: a clump spans
+        // about 0.6 m in a Density 14 meadow, so a width of 0.024 is a blade
+        // about 1.5 cm across. Long blades get an extra strip for the arch.
+        bundle.meshes.push_back(makeClump({.blades = 44, .radius = 0.26f, .width = 0.024f, .minHeight = 0.35f,
+                                           .lean = 0.5f, .segments = 3}, 101U));
+        bundle.meshes.push_back(makeClump({.blades = 20, .radius = 0.2f, .width = 0.03f, .minHeight = 0.45f,
+                                           .lean = 0.62f, .segments = 4}, 202U));
+        // Mid and far clumps: fewer, wider blades. Out there a 1.5 cm blade
+        // is under a pixel and shimmers; a wider one holds steady.
+        bundle.meshes.push_back(makeClump({.blades = 14, .radius = 0.32f, .width = 0.13f, .minHeight = 0.5f,
                                            .lean = 0.4f, .segments = 2}, 404U));
-        bundle.meshes.push_back(makeFlowerHeads(flowerStems, 0.12f, flowerSeed));
-        // Mid detail: half the blades, two segments, wider, the same height
-        // convention -- 56 triangles where the fine clump has 180.
-        bundle.meshes.push_back(makeClump({.blades = 14, .radius = 0.2f, .width = 0.08f, .minHeight = 0.5f,
-                                           .lean = 0.35f, .segments = 2}, 505U));
+        bundle.meshes.push_back(makeClump({.blades = 20, .radius = 0.26f, .width = 0.065f, .minHeight = 0.4f,
+                                           .lean = 0.45f, .segments = 2}, 505U));
+        // The ground mat: short blades fanned out and lying nearly flat
+        // (scaled a few centimetres tall but a hand's length across), so
+        // between the standing blades there is more grass, not soil.
+        bundle.meshes.push_back(makeClump({.blades = 36, .radius = 0.36f, .width = 0.05f, .minHeight = 0.4f,
+                                           .lean = 0.45f, .segments = 2}, 606U));
+        for (auto &mesh : bundle.meshes) mesh.generateLods = false;
         const render::SceneAssetHandles handles = upload_(bundle);
-        if (handles.meshes.size() < 6)
+        if (handles.meshes.size() < 5)
             return;
-        for (uint32_t kind = 0; kind < kGrassKinds; ++kind)
-            grassMeshes_[kind] = handles.meshes[kind];
-        flowerHeads_ = handles.meshes[4];
-        grassMid_ = handles.meshes[5];
+        grassMeshes_[Fine] = handles.meshes[0];
+        grassMeshes_[Tall] = handles.meshes[1];
+        grassMeshes_[Far] = handles.meshes[2];
+        grassMid_ = handles.meshes[3];
+        grassMeshes_[Mat] = handles.meshes[4];
+
+        const auto loadPlant = [&](const unsigned char *bytes, const std::size_t size, const std::string_view name,
+                                   const std::initializer_list<GrassKind> kinds) {
+            auto plant = assets::GltfImporter{}.loadGlb(std::as_bytes(std::span{bytes, size}), name);
+            for (auto &mesh : plant.meshes) {
+                mesh.generateLods = false;
+                float ground = mesh.vertices.front().position.y;
+                float top = ground;
+                for (const auto &vertex : mesh.vertices) {
+                    ground = std::min(ground, vertex.position.y);
+                    top = std::max(top, vertex.position.y);
+                }
+                const float inverseHeight = 1.0f / std::max(0.01f, top - ground);
+                const float widthScale = std::min(inverseHeight, 5.0f);
+                for (auto &vertex : mesh.vertices) {
+                    vertex.position.x *= widthScale;
+                    vertex.position.z *= widthScale;
+                    vertex.position.y = (vertex.position.y - ground) * inverseHeight;
+                }
+                tagBlades(mesh, static_cast<uint32_t>(size));
+            }
+            const auto uploaded = upload_(plant);
+            std::size_t index = 0;
+            for (const GrassKind kind : kinds)
+                if (index < uploaded.meshes.size()) grassMeshes_[kind] = uploaded.meshes[index++];
+        };
+        using namespace vegetation;
+        loadPlant(kMeadowGrass, kMeadowGrassSize, "Meadow grass", {Short});
+        loadPlant(kBermudaGrass, kBermudaGrassSize, "Bermuda grass", {Dry, ShortAlt});
+        loadPlant(kCelandine, kCelandineSize, "Celandine", {Flower, FlowerAlt});
     }
 
     // One tile of a world-anchored jittered grid: clumps never move as the
     // camera does, so tiles can be cached. Patches of short fine grass,
     // taller tussocks, tint and wildflowers come from low-frequency noise.
     void Landscape::stainTile(GrassTile &tile, const glm::ivec2 key, const GrassInstance &grass) {
-        const bool reset = tile.stainEpoch != grass.stainEpoch();
-        if (!reset && tile.stainSerial == grass.stainSerial())
+        const auto &stains = grass.stains();
+        if (tile.stainEpoch == grass.stainEpoch() && tile.stainSerial == grass.stainSerial())
             return;
-        const uint32_t after = reset ? 0U : tile.stainSerial;
-        tile.stainSerial = grass.stainSerial();
-        tile.stainEpoch = grass.stainEpoch();
+        bool nearChanged = false, farChanged = false;
+        // List ranks never change after building. The low four bits select
+        // a near list, or kStainFar the far list.
+        const auto paint = [&](uint32_t id, uint32_t total) {
+            const uint32_t kind = id & 15U;
+            auto &clump = (kind == kStainFar ? tile.far : tile.near[kind])[id >> 4U];
+            const uint32_t tint = (clump.tint & 0xFFU) | (std::min(255U, total) << 8U);
+            if (clump.tint != tint) {
+                clump.tint = tint;
+                (kind == kStainFar ? farChanged : nearChanged) = true;
+            }
+        };
+        // A clear or FIFO eviction removes a prefix of the serials. A
+        // newly built list needs the full history, including stains that
+        // already reached the other lists of this tile.
+        const bool rebuild = tile.stainEpoch == ~0U;
+        auto expired = tile.deposits.begin();
+        while (expired != tile.deposits.end() &&
+               (rebuild || stains.empty() || expired->serial < stains.front().serial)) {
+            auto it = tile.totals.find(expired->clump);
+            it->second -= expired->amount;
+            paint(expired->clump, it->second);
+            if (it->second == 0) tile.totals.erase(it);
+            ++expired;
+        }
+        tile.deposits.erase(tile.deposits.begin(), expired);
         const glm::vec2 low = glm::vec2{key} * kGrassTile;
         const glm::vec2 high = low + kGrassTile;
-        // Blood rides in the tint's upper byte (render::GrassClump::tint).
-        const auto bloodOf = [](const render::GrassClump &c) { return (c.tint >> 8U) & 0xFFU; };
-        const auto stain = [&](std::vector<render::GrassClump> &list) {
-            bool changed = false;
-            if (reset)
-                for (render::GrassClump &c : list)
-                    if (bloodOf(c) != 0U) {
-                        c.tint &= 0xFFU;
-                        changed = true;
-                    }
-            for (const GrassInstance::Stain &s : grass.stains()) {
-                if (s.serial <= after)
-                    continue;
-                // Only stains that reach into this tile.
-                const glm::vec2 centre{s.position.x, s.position.z};
-                const glm::vec2 nearest = glm::clamp(centre, low, high);
-                if (glm::distance(nearest, centre) >= s.radius)
-                    continue;
-                for (render::GrassClump &c : list) {
-                    const float distance = glm::distance(glm::vec2{c.positionYaw.x, c.positionYaw.z}, centre);
-                    if (distance >= s.radius || std::abs(c.positionYaw.y - s.position.y) > 0.6f)
-                        continue;
-                    // Soaked at the middle, a fleck at the rim.
+        const auto first = rebuild ? stains.begin()
+            : std::ranges::upper_bound(stains, tile.stainSerial, {}, &GrassInstance::Stain::serial);
+        for (auto it = first; it != stains.end(); ++it) {
+            const auto &s = *it;
+            const glm::vec2 centre{s.position.x, s.position.z};
+            if (glm::distance(glm::clamp(centre, low, high), centre) >= s.radius)
+                continue;
+            for (uint32_t kind = 0; kind <= Far; ++kind) {
+                const uint32_t slot = kind == Far ? kStainFar : kind;
+                const auto &list = kind == Far ? tile.far : tile.near[kind];
+                for (uint32_t i = 0; i < list.size(); ++i) {
+                    const auto &p = list[i].positionYaw;
+                    if (std::abs(p.x - centre.x) >= s.radius || std::abs(p.z - centre.y) >= s.radius ||
+                        std::abs(p.y - s.position.y) > 0.6f) continue;
+                    const float distance = glm::distance(glm::vec2{p.x, p.z}, centre);
+                    if (distance >= s.radius) continue;
                     const float edge = 1.0f - distance / s.radius;
-                    const uint32_t had = bloodOf(c);
                     const auto add = static_cast<uint32_t>(std::lround(255.0f * s.amount * edge * (0.5f + 0.5f * edge)));
-                    const uint32_t now = std::min(255U, had + add);
-                    if (now != had) {
-                        c.tint = (c.tint & 0xFFU) | (now << 8U);
-                        changed = true;
-                    }
+                    if (add == 0) continue;
+                    const uint32_t id = i * 16 + slot;
+                    tile.deposits.push_back({s.serial, id, add});
+                    paint(id, tile.totals[id] += add);
                 }
             }
-            return changed;
-        };
-        if (tile.nearBuilt) {
-            bool changed = false;
-            for (auto &list : tile.near)
-                changed = stain(list) || changed;
-            if (changed)
-                tile.nearKey = ++nextGrassKey_;
         }
-        if (tile.farBuilt && stain(tile.far))
-            tile.farKey = ++nextGrassKey_;
+        tile.stainSerial = grass.stainSerial();
+        tile.stainEpoch = grass.stainEpoch();
+        if (nearChanged) tile.nearKey = ++nextGrassKey_;
+        if (farChanged) tile.farKey = ++nextGrassKey_;
     }
 
     void Landscape::buildGrassTile(const GrassInstance &grass, const TerrainInstance &terrain, const glm::ivec2 key,
@@ -741,17 +914,43 @@ namespace york::engine {
                     tile.far.push_back(clump);
                     continue;
                 }
-                tile.near[tussock ? Tall : Fine].push_back(clump);
+                render::GrassClump blade = clump;
+                // Tall blades in patches (tussocks) and a few strays standing
+                // over the sward anywhere.
+                const bool stray = !tussock && unit(hash(h + 25U)) < 0.06f;
+                if (stray)
+                    blade.height *= 1.7f + 1.1f * unit(hash(h + 26U));
+                GrassKind kind = tussock || stray ? Tall : Fine;
+                const float detail = unit(hash(h + 20U));
+                if (!tussock && !stray && detail < 0.3f) {
+                    kind = detail < 0.06f && lush < 0.55f ? Dry : detail < 0.13f ? ShortAlt : Short;
+                    blade.height *= kind == Dry ? 0.23f : 0.48f;
+                    blade.positionYaw.y = y - 0.004f;
+                    blade.spread = std::max(cell, blade.height);
+                    if (kind == Dry) blade.tint = 3;
+                }
+                tile.near[kind].push_back(blade);
+                high = std::max(high, y + blade.height);
+                // The ground mat under every clump, a little darker (in the
+                // shade of the blades over it).
+                tile.near[Mat].push_back({.positionYaw = {p.x, y - 0.01f, p.y, unit(hash(h + 21U)) * glm::two_pi<float>()},
+                                          .spread = cell * 2.8f * (0.85f + 0.3f * unit(hash(h + 22U))),
+                                          .height = std::min(0.12f, grass.bladeHeight() * (0.18f + 0.14f * unit(hash(h + 23U)))),
+                                          .rank = unit(hash(h + 24U)),
+                                          .tint = tint == 0U ? 0U : tint - 1U});
                 // Wildflowers in drifts.
+                if (grass.flowers() <= 0.0f) continue;
                 const float drift = valueNoise(p.x / 7.0f, p.y / 7.0f, seed + 15U);
-                if (grass.flowers() > 0.0f && drift > 0.6f &&
-                    unit(hash(h + 6U)) < grass.flowers() * smooth(0.6f, 0.85f, drift)) {
-                    const auto colour = static_cast<uint32_t>(valueNoise(p.x / 13.0f, p.y / 13.0f, seed + 16U) * 2.99f);
-                    const float flowerHeight = grass.bladeHeight() * (1.0f + 0.6f * unit(hash(h + 7U)));
-                    // Flower colours follow the four grass tints in the table.
-                    tile.near[Flower].push_back({.positionYaw = {p.x, y - 0.02f, p.y, yaw * 1.7f},
-                                                 .spread = flowerHeight, .height = flowerHeight,
-                                                 .rank = unit(hash(h + 11U)), .tint = kGrassTints + colour});
+                // Give flowers a sparse baseline and denser drifts. Their
+                // budget is independent of grass density above two clumps/m².
+                const float chance = grass.flowers() * (0.15f + 0.85f * smooth(0.42f, 0.8f, drift)) *
+                                     std::min(1.0f, 2.0f / density);
+                if (unit(hash(h + 6U)) < chance) {
+                    const float flowerHeight = std::min(0.5f, grass.bladeHeight() * (1.3f + 0.8f * unit(hash(h + 7U))));
+                    const GrassKind flower = unit(hash(h + 16U)) < 0.5f ? Flower : FlowerAlt;
+                    tile.near[flower].push_back({.positionYaw = {p.x, y - 0.008f, p.y, yaw},
+                                                .spread = flowerHeight, .height = flowerHeight,
+                                                .rank = unit(hash(h + 11U)), .tint = 7U});
                     high = std::max(high, y + flowerHeight);
                 }
             }
@@ -777,6 +976,13 @@ namespace york::engine {
             return;
         ++frame_;
         const Frustum frustum{viewProjection};
+        // The projection's vertical focal scale (cot of half the field of
+        // view): row 1 of P*V is p11 times a unit row of the view rotation.
+        const float focal = std::max(glm::length(glm::vec3{viewProjection[0][1], viewProjection[1][1], viewProjection[2][1]}),
+                                     1.0e-3f);
+        // A Forest's authored LOD distances hold for its average tree at a
+        // 70 degree field of view.
+        constexpr float kReferenceFocal = 1.4281480f; // 1 / tan(35 deg)
 
         for (TerrainInstance *terrain : terrains_) {
             TerrainGpu &gpu = terrainGpu_[terrain];
@@ -803,6 +1009,8 @@ namespace york::engine {
             bool castsShadows;
             uint32_t shadowCascades{0xFu};
             bool grassShader{false};
+            bool canopyWind{false};
+            bool shadowOnly{false};
         };
         std::vector<Pending> pending;
         std::size_t used = 0;
@@ -829,15 +1037,17 @@ namespace york::engine {
             const std::size_t variants = model->variants.size();
             // Per variant and LOD: the instances' root transforms.
             std::vector<std::array<std::vector<glm::mat4>, 4>> roots(variants);
-            // Bands move by the foliage scale to the 0.7: pulled in all the
-            // way, LOD2's solid canopy blobs show up a few metres away.
-            const float bandScale = std::pow(foliageLodScale_, 0.7f);
-            const float limits[3] = {forest->lod1Distance() * bandScale,
-                                     forest->lod2Distance() * bandScale,
-                                     // Billboards by the full scale (never inside LOD2's
-                                     // start): the far field is most of the trees.
-                                     std::max(forest->billboardDistance() * foliageLodScale_,
-                                              forest->lod2Distance() * bandScale)};
+            // Earlier mesh LOD transitions on scaled presets keep the
+            // expensive middle bands from growing with the number of trees
+            // (the LOD1/LOD2 meshes are tens of thousands of triangles: at
+            // 0.7 instead of 0.23 the trees cost 21M triangles and 15 ms at
+            // 1440p). Apparent size below still keeps a tree that fills the
+            // view detailed.
+            const float bandScale = foliageLodScale_ * glm::mix(0.65f, 1.0f, foliageLodScale_);
+            const float outer = forest->lod2Distance() * bandScale;
+            const float width = std::max(0.0f, forest->billboardDistance() - forest->lod2Distance());
+            const float limits[3] = {forest->lod1Distance() * bandScale, outer,
+                                     outer + width * bandScale * bandScale};
             // The far field (thousands of LOD2 trees and billboards) is most of
             // the tree cost once the bands are pulled in, so the foliage scale
             // shortens the draw distance too -- but by its square root, and
@@ -846,6 +1056,10 @@ namespace york::engine {
             const float drawDistance = forest->drawDistance() * drawScale;
             const float draw2 = drawDistance * drawDistance;
             const TerrainInstance *forestTerrain = terrainOf(*forest);
+            float meanRadius = 0.0f;
+            for (const TreeVariant &variant : model->variants)
+                meanRadius += variant.boundsRadius;
+            meanRadius *= 0.5f * (forest->minScale() + forest->maxScale()) / static_cast<float>(variants);
             const std::vector<ForestInstance::Tree> &trees =
                 forestTerrain != nullptr && settling(forestTerrain) ? forest->placedTrees() : forest->trees();
             for (const ForestInstance::Tree &tree : trees) {
@@ -855,12 +1069,24 @@ namespace york::engine {
                     continue;
                 const TreeVariant &variant = model->variants[tree.variant % variants];
                 const float height = variant.height * tree.scale;
-                if (!frustum.sees(tree.position + glm::vec3{0.0f, height * 0.5f, 0.0f}, height * 0.6f))
+                if (!frustum.sees(tree.position + glm::vec3{0.0f, height * 0.5f, 0.0f}, variant.boundsRadius * tree.scale))
                     continue;
-                const float distance = std::sqrt(distance2);
+                // LOD by how big the tree looks, not by distance alone: the
+                // distance as it would be for the forest's average tree at
+                // the reference field of view. A big tree, or a zoomed-in
+                // view, keeps its detail further out; a sapling drops sooner.
+                const float apparent = variant.boundsRadius * tree.scale / std::max(meanRadius, 1.0e-3f) *
+                                       (focal / kReferenceFocal);
+                const float distance = std::sqrt(distance2) / std::max(apparent, 1.0e-3f);
                 int band = 0;
-                while (band < 3 && distance >= limits[band])
-                    ++band;
+                // Preserve the authored high-detail canopy at inspection distance,
+                // even when the quality setting pulls the outer bands inward.
+                const float closeDistance = std::min(forest->lod1Distance(), std::clamp(height * 0.8f, 3.0f, 10.0f));
+                const float elevation = std::clamp(-offset.y, 0.0f, height) + offset.y;
+                const float close2 = offset.x * offset.x + offset.z * offset.z + elevation * elevation;
+                if (close2 >= closeDistance * closeDistance)
+                    while (band < 3 && distance >= limits[band])
+                        ++band;
                 // The most detailed LOD the file has at or past this band,
                 // else the nearest coarser one.
                 int lod = band;
@@ -882,27 +1108,42 @@ namespace york::engine {
                     const std::vector<glm::mat4> &list = roots[v][static_cast<std::size_t>(lod)];
                     if (list.empty())
                         continue;
-                    for (const TreePart &part : model->variants[v].lods[static_cast<std::size_t>(lod)]) {
+                    const auto &variantLods = model->variants[v].lods;
+                    const bool proxyShadow = lod < 2 && foliageLodScale_ < 0.999f && !variantLods[2].empty();
+                    const uint32_t shadowCascades = foliageLodScale_ >= 0.999f ? 0xFu : lod == 0 ? 0x3u : 0xEu;
+                    for (const TreePart &part : variantLods[static_cast<std::size_t>(lod)]) {
                         const std::size_t index = bucket();
                         std::vector<glm::mat4> &transforms = buckets_[index];
                         transforms.reserve(list.size());
                         for (const glm::mat4 &root : list)
                             transforms.push_back(root * part.base);
-                        // Billboards have no branches to shake.
-                        pending.push_back({.bucket = index, .mesh = part.mesh, .windSway = forest->windSway(),
+                        // Wood and billboards stay still. The renderer applies
+                        // wind only to foliage primitives, even in mixed meshes.
+                        pending.push_back({.bucket = index, .mesh = part.mesh,
+                                           .windSway = lod < 3 && !part.rigidWood ? forest->windSway() * 0.35f : 0.0f,
                                            .plantHeight = plantHeight,
-                                           .flutter = lod < 3 ? forest->leafFlutter() : 0.0f,
+                                           .flutter = lod < 2 && !part.rigidWood ? forest->leafFlutter() : 0.0f,
                                            .swayFrequency = 2.2f / std::sqrt(std::max(plantHeight, 1.0f)),
-                                           .castsShadows = lod < 2,
-                                           // Scaled foliage: the near (full-detail) trees only
-                                           // into the two near cascades (10 / 30 m) where their
-                                           // shadows land, LOD1 only into the outer three.
-                                           .shadowCascades = foliageLodScale_ >= 0.999f ? 0xFu
-                                                             : lod == 0 ? 0x3u : 0xEu,
+                                           .castsShadows = lod < 2 && !proxyShadow,
+                                           .shadowCascades = shadowCascades,
                                            // Far trees take the lean foliage shader once the
                                            // foliage scale is turned down (stock look otherwise).
-                                           .grassShader = lod >= 2 && foliageLodScale_ < 0.999f});
+                                           .grassShader = lod >= 1 && foliageLodScale_ < 0.999f,
+                                           .canopyWind = true});
                     }
+                    // Keep the close canopy in the color pass. Its authored
+                    // LOD2 silhouette is enough for the filtered shadow map.
+                    if (proxyShadow)
+                        for (const TreePart &part : variantLods[2]) {
+                            const std::size_t index = bucket();
+                            auto &transforms = buckets_[index];
+                            transforms.reserve(list.size());
+                            for (const glm::mat4 &root : list)
+                                transforms.push_back(root * part.base);
+                            pending.push_back({.bucket = index, .mesh = part.mesh, .windSway = 0.0f,
+                                               .plantHeight = plantHeight, .castsShadows = true,
+                                               .shadowCascades = shadowCascades, .shadowOnly = true});
+                        }
                 }
             }
         }
@@ -915,6 +1156,7 @@ namespace york::engine {
         std::vector<render::InstanceBatch> grassBatches;
         std::vector<GrassInstance::Interaction> touches;
         bool grassTinted = false;
+        float spent = 0.0f;
         for (GrassInstance *grass : grasses_) {
             const TerrainInstance *terrain = terrainOf(*grass);
             if (terrain == nullptr)
@@ -941,9 +1183,9 @@ namespace york::engine {
             // `generated` clumps per square metre: everything inside the full
             // radius, then a density falling as 1/d^2 (see kGrassLodBudget).
             const float density = std::max(grass->density(), 1.0e-3f);
-            // The foliage scale shrinks the grass budget too (full-density
-            // radius by its square root), the same knob as the tree bands.
-            const float fullRadius2 = kGrassLodBudget * foliageLodScale_ / density;
+            // Not scaled by the foliage quality: thinned near grass is bare
+            // ground at once (the scale shortens the trees' bands instead).
+            const float fullRadius2 = kGrassLodBudget / density;
             const float farScale = density / std::max(std::min(density * 0.25f, kFarGrassDensity), 1.0e-3f);
             const auto keepAt = [&](const float scale, const float distance2) {
                 return std::clamp(scale * fullRadius2 / std::max(distance2, 1.0e-4f), kGrassMinKeep, 1.0f);
@@ -954,9 +1196,10 @@ namespace york::engine {
                 return static_cast<uint32_t>(end - list.begin());
             };
 
-            // Runs by draw: fine, tall (near detail), fine, tall (mid
-            // detail), flower stems, flower heads, far.
-            enum Run : std::size_t { FineNear, TallNear, FineMid, TallMid, Stems, Heads, FarRun, kRuns };
+            enum Run : std::size_t {
+                FineNear, TallNear, ShortNear, ShortAltNear, DryNear, FlowerNear, FlowerAltNear, MatNear,
+                FineMid, TallMid, FarRun, kRuns
+            };
             struct Draw {
                 const std::vector<render::GrassClump> *list;
                 uint64_t key;
@@ -971,83 +1214,89 @@ namespace york::engine {
             // tiles must not build them all in one frame, so builds share a
             // per-frame budget, nearest first; a near tile still waiting is
             // drawn from its far list if that exists.
-            struct Wanted {
-                float distance;
+            struct TileVisit {
+                float distance2;
                 glm::ivec2 key;
                 bool near;
             };
-            std::vector<Wanted> wanted;
+            const auto radius2 = [](const float r) { return r * r; };
+            const float outer2 = radius2(radius + tileHalfDiagonal);
+            const float near2 = radius2(nearRadius + tileHalfDiagonal);
+            std::vector<TileVisit> visibleTiles;
             for (int tz = centre.y - reach; tz <= centre.y + reach; ++tz)
                 for (int tx = centre.x - reach; tx <= centre.x + reach; ++tx) {
-                    const float distance = glm::length((glm::vec2{tx, tz} + 0.5f) * kGrassTile - eye);
-                    if (distance - tileHalfDiagonal > radius)
+                    const glm::vec2 delta = (glm::vec2{tx, tz} + 0.5f) * kGrassTile - eye;
+                    const float distance2 = glm::dot(delta, delta);
+                    if (distance2 > outer2)
                         continue;
-                    const bool near = distance - tileHalfDiagonal < nearRadius;
-                    const GrassTile &tile = state.tiles[tileKey({tx, tz})];
-                    if (near ? !tile.nearBuilt : !tile.farBuilt)
-                        wanted.push_back({distance, {tx, tz}, near});
+                    visibleTiles.push_back({distance2, {tx, tz}, distance2 < near2});
                 }
-            if (!terrainSettling) {
-                std::ranges::sort(wanted, {}, &Wanted::distance);
-                float spent = 0.0f;
-                for (const Wanted &build : wanted) {
-                    const float cost = (build.near ? density : std::min(density * 0.25f, kFarGrassDensity)) *
-                                       kGrassTile * kGrassTile;
-                    if (spent > 0.0f && spent + cost > kGrassBuildBudget)
-                        break;
-                    spent += cost;
-                    buildGrassTile(*grass, *terrain, build.key, state.tiles[tileKey(build.key)], build.near);
+            // Keep each mesh/material run intact while feeding nearby opaque
+            // tiles first, so early depth can reject covered blade fragments.
+            std::ranges::sort(visibleTiles, {}, &TileVisit::distance2);
+            for (const TileVisit &build : visibleTiles) {
+                if (terrainSettling || spent >= kGrassBuildBudget) break;
+                const auto tile = state.tiles.find(tileKey(build.key));
+                if (tile != state.tiles.end() && (build.near ? tile->second.nearBuilt : tile->second.farBuilt))
+                    continue;
+                const float cost = (build.near ? density : std::min(density * 0.25f, kFarGrassDensity)) *
+                                   kGrassTile * kGrassTile;
+                if (spent > 0.0f && spent + cost > kGrassBuildBudget)
+                    break;
+                spent += cost;
+                buildGrassTile(*grass, *terrain, build.key, state.tiles[tileKey(build.key)], build.near);
+            }
+            for (const TileVisit &visit : visibleTiles) {
+                const auto found = state.tiles.find(tileKey(visit.key));
+                if (found == state.tiles.end()) continue;
+                const glm::vec2 middle = (glm::vec2{visit.key} + 0.5f) * kGrassTile;
+                GrassTile &tile = found->second;
+                // Near and built, or else its far list stands in (if any).
+                const bool near = visit.near && tile.nearBuilt;
+                if (!near && !tile.farBuilt)
+                    continue;
+                if (tile.low > tile.high)
+                    continue;
+                const glm::vec3 sphere{middle.x, (tile.low + tile.high) * 0.5f, middle.y};
+                const float sphereRadius = tileHalfDiagonal + (tile.high - tile.low) * 0.5f + 1.0f;
+                if (!frustum.sees(sphere, sphereRadius))
+                    continue;
+                stainTile(tile, visit.key, *grass);
+                // The tile's nearest point decides how much of it can be
+                // kept; clumps further in are thinned per clump on the GPU.
+                const glm::vec2 lowCorner = glm::vec2{visit.key} * kGrassTile;
+                const glm::vec2 closest = glm::clamp(eye, lowCorner, lowCorner + kGrassTile) - eye;
+                const float rise = std::clamp(camera.y, tile.low, tile.high) - camera.y;
+                const float nearest2 = glm::dot(closest, closest) + rise * rise;
+                // Wind sway and LOD widening reach past the tile's clumps.
+                const glm::vec4 bounds{sphere, sphereRadius + 2.0f};
+                // Keys per list: a tile's lists share its build, not a key.
+                const auto keyOf = [](const uint64_t built, const uint32_t kind) { return built * kGrassKinds + kind; };
+                if (near) {
+                    const float keep = keepAt(1.0f, nearest2);
+                    const bool mid = nearest2 >= kGrassMidDistance * kGrassMidDistance;
+                    const bool shade = nearest2 < kGrassShadowDistance * kGrassShadowDistance;
+                    for (const GrassKind kind : {Fine, Tall}) {
+                        const auto &list = tile.near[kind];
+                        if (const uint32_t count = prefix(list, keep); count > 0)
+                            runs[static_cast<std::size_t>(mid ? FineMid : FineNear) + kind].push_back(
+                                {&list, keyOf(tile.nearKey, kind), count, bounds, shade});
+                    }
+                    if (const uint32_t count = prefix(tile.near[Mat], keep); count > 0 && grassMeshes_[Mat] && nearest2 < kGrassMatDistance * kGrassMatDistance)
+                        runs[MatNear].push_back({&tile.near[Mat], keyOf(tile.nearKey, Mat), count, bounds, false});
+                    if (nearest2 < kGrassShortDistance * kGrassShortDistance) {
+                        for (const GrassKind kind : {Short, ShortAlt, Dry, Flower, FlowerAlt}) {
+                            const auto &list = tile.near[kind];
+                            if (!grassMeshes_[kind]) continue;
+                            if (const uint32_t count = prefix(list, keep); count > 0)
+                                runs[static_cast<std::size_t>(kind)].push_back(
+                                    {&list, keyOf(tile.nearKey, kind), count, bounds, false});
+                        }
+                    }
+                } else if (const uint32_t count = prefix(tile.far, keepAt(farScale, nearest2)); count > 0) {
+                    runs[FarRun].push_back({&tile.far, keyOf(tile.farKey, Far), count, bounds, false});
                 }
             }
-            for (int tz = centre.y - reach; tz <= centre.y + reach; ++tz)
-                for (int tx = centre.x - reach; tx <= centre.x + reach; ++tx) {
-                    const glm::vec2 middle = (glm::vec2{tx, tz} + 0.5f) * kGrassTile;
-                    const float distance = glm::length(middle - eye);
-                    if (distance - tileHalfDiagonal > radius)
-                        continue;
-                    GrassTile &tile = state.tiles[tileKey({tx, tz})];
-                    stainTile(tile, {tx, tz}, *grass);
-                    // Near and built, or else its far list stands in (if any).
-                    const bool near = distance - tileHalfDiagonal < nearRadius && tile.nearBuilt;
-                    if (!near && !tile.farBuilt)
-                        continue;
-                    if (tile.low > tile.high)
-                        continue;
-                    const glm::vec3 sphere{middle.x, (tile.low + tile.high) * 0.5f, middle.y};
-                    const float sphereRadius = tileHalfDiagonal + (tile.high - tile.low) * 0.5f + 1.0f;
-                    if (!frustum.sees(sphere, sphereRadius))
-                        continue;
-                    // The tile's nearest point decides how much of it can be
-                    // kept; clumps further in are thinned per clump on the GPU.
-                    const glm::vec2 lowCorner = glm::vec2{tx, tz} * kGrassTile;
-                    const glm::vec2 closest = glm::clamp(eye, lowCorner, lowCorner + kGrassTile) - eye;
-                    const float rise = std::clamp(camera.y, tile.low, tile.high) - camera.y;
-                    const float nearest2 = glm::dot(closest, closest) + rise * rise;
-                    // Wind sway and LOD widening reach past the tile's clumps.
-                    const glm::vec4 bounds{sphere, sphereRadius + 2.0f};
-                    // Keys per list: a tile's lists share its build, not a key.
-                    const auto keyOf = [](const uint64_t built, const uint32_t kind) { return built * 4U + kind; };
-                    if (near) {
-                        if (tile.near[Fine].empty() && tile.near[Tall].empty() && tile.near[Flower].empty())
-                            continue;
-                        const float keep = keepAt(1.0f, nearest2);
-                        const bool mid = nearest2 >= kGrassMidDistance * kGrassMidDistance;
-                        const bool shade = nearest2 < kGrassShadowDistance * kGrassShadowDistance;
-                        for (const GrassKind kind : {Fine, Tall}) {
-                            const auto &list = tile.near[kind];
-                            if (const uint32_t count = prefix(list, keep); count > 0)
-                                runs[static_cast<std::size_t>(mid ? FineMid : FineNear) + kind].push_back(
-                                    {&list, keyOf(tile.nearKey, kind), count, bounds, shade});
-                        }
-                        const auto &flowers = tile.near[Flower];
-                        if (const uint32_t count = prefix(flowers, keep); count > 0) {
-                            runs[Stems].push_back({&flowers, keyOf(tile.nearKey, Flower), count, bounds, false});
-                            runs[Heads].push_back({&flowers, keyOf(tile.nearKey, Flower), count, bounds, false});
-                        }
-                    } else if (const uint32_t count = prefix(tile.far, keepAt(farScale, nearest2)); count > 0) {
-                        runs[FarRun].push_back({&tile.far, keyOf(tile.farKey, Far), count, bounds, false});
-                    }
-                }
             // Forget tiles well out of range.
             std::erase_if(state.tiles, [&](const auto &entry) {
                 const glm::ivec2 key{static_cast<int32_t>(entry.first >> 32), static_cast<int32_t>(entry.first & 0xffffffffU)};
@@ -1063,9 +1312,7 @@ namespace york::engine {
                     glm::vec4{base, 1.0f},
                     glm::vec4{base * glm::vec3{1.12f, 1.1f, 0.8f}, 1.0f},
                     glm::vec4{glm::mix(base, glm::vec3{0.62f, 0.5f, 0.2f} * 1.6f, 0.55f), 1.0f},
-                    // Flower heads: white, yellow, violet, red.
-                    glm::vec4{0.7f, 0.7f, 0.65f, 1.0f}, glm::vec4{0.8f, 0.55f, 0.06f, 1.0f},
-                    glm::vec4{0.4f, 0.2f, 0.65f, 1.0f}, glm::vec4{0.7f, 0.16f, 0.14f, 1.0f},
+                    glm::vec4{1.0f}, glm::vec4{1.0f}, glm::vec4{1.0f}, glm::vec4{1.0f},
                 };
             }
             touches.insert(touches.end(), grass->interactions().begin(), grass->interactions().end());
@@ -1088,6 +1335,7 @@ namespace york::engine {
                     batch.castsShadows = draw.shade;
                     batch.shadowCascades = 0x1u;
                     batch.grassShader = true;
+                    batch.opaqueClumps = true;
                     batch.grassClumps = *draw.list;
                     batch.residentKey = draw.key;
                     batch.grassCount = draw.count;
@@ -1102,20 +1350,69 @@ namespace york::engine {
             emit(TallNear, *grassMeshes_[Tall], height * 2.0f, sway * 0.5f, nearLod);
             emit(FineMid, *grassMid_, height, sway * 0.4f, nearLod);
             emit(TallMid, *grassMid_, height * 2.0f, sway * 0.5f, nearLod);
-            // Stems green (tint 1), heads in each clump's flower colour.
-            emit(Stems, *grassMeshes_[Flower], height * 1.3f, sway * 0.6f, nearLod + glm::vec4{0.0f, 0.0f, 0.0f, 1.0f});
-            emit(Heads, *flowerHeads_, height * 1.3f, sway * 0.6f, nearLod);
+            for (const GrassKind kind : {Short, ShortAlt, Dry, Flower, FlowerAlt}) {
+                if (grassMeshes_[kind]) {
+                    const float swayScale = kind == Dry ? 0.0f : 0.45f;
+                    emit(static_cast<Run>(kind), *grassMeshes_[kind], height, sway * swayScale,
+                         nearLod + glm::vec4{0.0f, 0.0f, 0.0f, 1.0f});
+                }
+            }
+            if (grassMeshes_[Mat])
+                emit(MatNear, *grassMeshes_[Mat], std::min(0.12f, height * 0.3f), sway * 0.2f, nearLod);
             emit(FarRun, *grassMeshes_[Far], height, 0.0f, farLod);
         }
-        // The presses nearest the camera, as many as the uniforms hold.
-        std::ranges::sort(touches, {}, [&](const GrassInstance::Interaction &touch) {
-            const glm::vec3 offset = touch.position - camera;
-            return glm::dot(offset, offset);
-        });
-        grassFrame_.touchCount = static_cast<uint32_t>(std::min(touches.size(), render::GrassFrameData::kMaxTouches));
+        // Feed actual dynamic collider poses into the resident vegetation.
+        // Sleeping bodies still press against the blades underneath them.
+        struct GrassContact {
+            glm::vec4 positionReach;
+            glm::vec4 parameters;
+            float distance2;
+        };
+        std::vector<GrassContact> contacts;
+        const auto addContact = [&](const glm::vec4 positionReach, const glm::vec4 parameters) {
+            const glm::vec3 offset = glm::vec3{positionReach} - camera;
+            contacts.push_back({positionReach, parameters, glm::dot(offset, offset)});
+        };
+        for (const auto &touch : touches)
+            addContact({touch.position, touch.radius}, {touch.pressure, touch.blood ? 1.0f : 0.0f, 0.0f, 0.0f});
+        if (simulation_ && !grassBatches.empty()) {
+            constexpr glm::vec3 reach{16.0f, 12.0f, 16.0f};
+            const auto probe = simulation_->probeRegion(camera - reach, camera + reach, {}, true);
+            for (const auto &entry : probe.entries()) {
+                const PFrame pose = compose(entry.pose, entry.collider.localPose);
+                glm::vec3 middle = pose.position;
+                glm::vec3 axis{0.0f};
+                float radius;
+                if (const auto *capsule = std::get_if<physics::Shapes::Capsule>(&entry.collider.geometry)) {
+                    axis = pose.rotation * glm::vec3{0.0f, capsule->height * 0.5f, 0.0f};
+                    radius = capsule->radius;
+                } else if (const auto *sphere = std::get_if<physics::Shapes::Sphere>(&entry.collider.geometry)) {
+                    radius = sphere->radius;
+                } else {
+                    middle = (entry.minimum + entry.maximum) * 0.5f;
+                    const glm::vec3 half = (entry.maximum - entry.minimum) * 0.5f;
+                    radius = std::min({half.x, half.y, half.z});
+                    const int longest = half.x >= half.y && half.x >= half.z ? 0 : half.y >= half.z ? 1 : 2;
+                    axis[longest] = half[longest] - radius;
+                }
+                if (radius < 0.025f) continue;
+                const bool reachesGrass = std::ranges::any_of(grasses_, [&](GrassInstance *grass) {
+                    const TerrainInstance *terrain = terrainOf(*grass);
+                    if (!terrain || std::abs(middle.x) > terrain->size() * 0.5f ||
+                        std::abs(middle.z) > terrain->size() * 0.5f)
+                        return false;
+                    return entry.minimum.y <= terrain->heightAt(middle.x, middle.z) + 3.0f * grass->bladeHeight();
+                });
+                if (reachesGrass)
+                    addContact({middle, glm::length(axis) + radius + 0.1f}, {axis, radius});
+            }
+        }
+        grassFrame_.touchCount = static_cast<uint32_t>(std::min(contacts.size(), render::GrassFrameData::kMaxTouches));
+        std::partial_sort(contacts.begin(), contacts.begin() + grassFrame_.touchCount, contacts.end(),
+                          [](const GrassContact &a, const GrassContact &b) { return a.distance2 < b.distance2; });
         for (uint32_t i = 0; i < grassFrame_.touchCount; ++i) {
-            grassFrame_.touch[i] = glm::vec4{touches[i].position, std::max(touches[i].radius, 1.0e-3f)};
-            grassFrame_.touchInfo[i] = glm::vec4{touches[i].pressure, touches[i].blood ? 1.0f : 0.0f, 0.0f, 0.0f};
+            grassFrame_.touch[i] = contacts[i].positionReach;
+            grassFrame_.touchInfo[i] = contacts[i].parameters;
         }
 
         for (const Pending &entry : pending)
@@ -1130,6 +1427,8 @@ namespace york::engine {
                 .castsShadows = entry.castsShadows,
                 .shadowCascades = entry.shadowCascades,
                 .grassShader = entry.grassShader,
+                .canopyWind = entry.canopyWind,
+                .shadowOnly = entry.shadowOnly,
             });
         batches.insert(batches.end(), grassBatches.begin(), grassBatches.end());
     }

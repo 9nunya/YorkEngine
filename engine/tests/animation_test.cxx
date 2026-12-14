@@ -31,6 +31,7 @@
 #include "engine/render/camera_instance.hxx"
 #include "engine/render/mesh_part_instance.hxx"
 #include "engine/render/part_instance.hxx"
+#include "engine/render/visual_scene.hxx"
 #include "engine/scripting/luau_runtime.hxx"
 
 namespace {
@@ -452,14 +453,34 @@ namespace {
         check(near(posed.deformedVertices[2].position, source->vertices[2].position, 1.0e-4f),
               "a shoulder vertex ignores the elbow");
 
-        const glm::vec3 point = mesh.skinVertexWorldPFrame(0).position;
-        mesh.paintSkin(point, 0.5f, {0.4f, 0.2f, 0.3f}, 1.0f);
-        check(mesh.visualTransform().deformedVertices[0].color.r < 0.9f, "skin paint changes the surface vertex");
+        // A stain lands in model space, snapped onto the nearest deformed
+        // vertex and 2 mm outside it along its (posed) normal.
+        check(mesh.stainSurface() == 0 && mesh.visualTransform().stainSurface == 0, "no stain surface before a stain");
+        const glm::vec3 posedVertex = mesh.visualTransform().deformedVertices[0].position;
+        const glm::vec3 posedNormal = glm::normalize(mesh.visualTransform().deformedVertices[0].normal);
+        const glm::vec3 point = mesh.skinVertexWorldPFrame(0).position + glm::vec3{0.01f, 0.0f, 0.0f};
+        mesh.stain(point, 0.05f, {0.4f, 0.02f, 0.03f}, 0.8f, 0.9f);
+        check(mesh.stainSurface() != 0 && mesh.pendingStains().size() == 1, "a stain is queued");
+        const render::StainImpact &impact = mesh.pendingStains()[0];
+        check(near(impact.localPoint, posedVertex + posedNormal * 0.002f, 1.0e-4f),
+              "the stain is snapped onto the skin: " + str(impact.localPoint));
+        check(impact.radius == 0.05f && impact.amount == 0.8f && impact.wetness == 0.9f, "stain parameters kept");
+        const render::RenderItem stained = mesh.visualTransform();
+        check(stained.stainSurface == mesh.stainSurface() && stained.stainResolution == 512 &&
+              std::abs(stained.stainAbsorbency - 0.15f) < 1e-6f && stained.stainImpacts.empty(),
+              "the cached item carries the surface and defaults, never the impacts");
+        std::vector<render::StainImpact> taken;
+        check(!mesh.takeStains(taken) && taken.size() == 1 && mesh.pendingStains().empty(), "stains are taken once");
+        mesh.clearStains();
+        check(mesh.stainClearPending() && mesh.takeStains(taken) && !mesh.stainClearPending(), "a clear is taken once");
+        bool threw = false;
+        try { mesh.stain(point, 0.05f, {1.5f, 0.0f, 0.0f}); } catch (const std::invalid_argument &) { threw = true; }
+        check(threw, "a stain colour outside 0..1 is rejected");
+        mesh.setStainResolution(0);
+        mesh.stain(point, 0.05f, {0.4f, 0.02f, 0.03f});
+        check(mesh.pendingStains().empty(), "StainResolution 0 turns stains off");
         mesh.resetPose();
         mesh.updateSkinning();
-        check(mesh.visualTransform().deformedVertices[0].color.r < 0.9f, "skin paint follows the pose");
-        mesh.clearSkinPaint();
-        check(near(glm::vec3{mesh.visualTransform().deformedVertices[0].color}, glm::vec3{1.0f}), "skin paint clears");
 
         // A garment 2 cm outside vertex 0 (along its +Z normal) hides it, and
         // only it; showing the garment's skin again restores it.
@@ -477,8 +498,6 @@ namespace {
               std::to_string(hidden));
         check(colors[0].color.a < 0.0f && colors[1].color.a > 0.0f && colors[2].color.a > 0.0f,
               "hidden skin carries the negative-alpha flag, the rest does not");
-        mesh.paintSkin(mesh.skinVertexWorldPFrame(0).position, 0.5f, {0.5f, 0.5f, 0.5f}, 1.0f);
-        check(mesh.visualTransform().deformedVertices[0].color.a < 0.0f, "painting hidden skin keeps it hidden");
         MeshPartInstance far{render::MeshId{3}, "Far"};
         auto distant = std::make_shared<SkinnedMeshSource>(*cloth);
         // The same triangle 20 cm out, and one behind the skin.
@@ -491,6 +510,73 @@ namespace {
         mesh.showHidden(&garment);
         check(mesh.visualTransform().deformedVertices[0].color.a > 0.0f && mesh.hiddenVertexCount() == 0,
               "taking the garment off shows its skin again");
+    }
+
+    // Stains reach the frame through VisualScene::takeStains: attached to
+    // the item for one frame, in the part's model space (Size included),
+    // queued while the part is not drawn, and settable from Luau.
+    void testStains() {
+        World world;
+        VisualScene scene{world};
+        auto owned = std::make_unique<MeshPartInstance>(render::MeshId{7}, "Plate");
+        MeshPartInstance &plate = *owned;
+        plate.setSize({2.0f, 4.0f, 2.0f});
+        plate.setPosition({10.0f, 0.0f, 0.0f});
+        world.addChild(std::move(owned));
+        check(plate.stainResolution() == 256 && std::abs(plate.stainAbsorbency() - 0.15f) < 1e-6f,
+              "a static part defaults to a 256 texel atlas and low absorbency");
+
+        plate.stain({10.5f, 1.0f, 0.0f}, 0.1f, {0.3f, 0.01f, 0.02f}, 0.5f, 1.0f);
+        std::vector<render::RenderItem> items{scene.renderItems().begin(), scene.renderItems().end()};
+        std::vector<render::StainImpact> store;
+        scene.takeStains(items, store);
+        check(items.size() == 1 && items[0].stainSurface == plate.stainSurface() && items[0].stainImpacts.size() == 1,
+              "the frame's item carries the queued impact");
+        check(near(items[0].stainImpacts[0].localPoint, glm::vec3{0.25f, 0.25f, 0.0f}, 1.0e-5f),
+              "the impact is in model space, before Size: " + str(items[0].stainImpacts[0].localPoint));
+        check(near(glm::vec3{items[0].worldTransform * glm::vec4{items[0].stainImpacts[0].localPoint, 1.0f}},
+                   glm::vec3{10.5f, 1.0f, 0.0f}, 1.0e-5f), "the item's transform takes it back to the World");
+        std::vector<render::RenderItem> next{scene.renderItems().begin(), scene.renderItems().end()};
+        scene.takeStains(next, store);
+        check(next[0].stainImpacts.empty() && !next[0].stainClear, "an impact reaches one frame only");
+
+        plate.setVisible(false);
+        plate.stain({10.0f, 0.0f, 0.0f}, 0.1f, {0.3f, 0.01f, 0.02f});
+        std::vector<render::RenderItem> hidden{scene.renderItems().begin(), scene.renderItems().end()};
+        scene.takeStains(hidden, store);
+        check(hidden[0].stainImpacts.empty() && plate.pendingStains().size() == 1, "a hidden part keeps its stains queued");
+        plate.setVisible(true);
+        plate.clearStains();
+        std::vector<render::RenderItem> cleared{scene.renderItems().begin(), scene.renderItems().end()};
+        scene.takeStains(cleared, store);
+        check(cleared[0].stainClear && cleared[0].stainImpacts.empty(), "a clear reaches the frame and drops the queue");
+
+        plate.setStainAbsorbency(0.9f);
+        check(scene.renderItems()[0].stainAbsorbency == 0.9f, "StainAbsorbency reaches the cached item");
+        const auto *property = reflection::Registry::instance().property(plate, "StainResolution");
+        check(property != nullptr && !property->readOnly() && property->authored && !property->authored(plate),
+              "StainResolution is a property, left out of scenes until set");
+
+        LuauRuntime runtime{world, std::chrono::milliseconds{500}};
+        const std::string script = runtime.execute(R"(
+            local plate = game.World:FindFirstChild("Plate")
+            assert(plate.StainResolution == 256)
+            plate.StainResolution = 128
+            assert(plate.StainResolution == 128)
+            assert(not pcall(function() plate.StainResolution = 3 end))
+            plate:Stain(Vector3.new(10, 0, 0), 0.05, Color3.new(1, 0, 0))
+            plate:Stain(Vector3.new(10, 0, 0), 0.05, Color3.new(0.5, 0.5, 0.5), 0.25, 0)
+            assert(not pcall(function() plate:Stain(Vector3.new(10, 0, 0), -1, Color3.new(1, 0, 0)) end))
+            assert(not pcall(function() plate:Stain(Vector3.new(10, 0, 0), 0.05, Color3.new(1, 0, 0), 2) end))
+            plate:ClearStains()
+            plate:Stain(Vector3.new(10, 0, 0), 0.05, Color3.new(0.5, 0.5, 0.5), 0.25, 0)
+        )", "stain.luau");
+        check(script.empty(), "Luau stains: " + script);
+        check(plate.stainResolution() == 128 && plate.stainClearPending() && plate.pendingStains().size() == 1,
+              "Luau queues a clear and the stain after it");
+        const render::StainImpact &grey = plate.pendingStains()[0];
+        check(std::abs(grey.color.r - std::pow(0.5f, 2.2f)) < 1e-4f && grey.amount == 0.25f && grey.wetness == 0.0f,
+              "a Luau Color3 is laid down as linear albedo");
     }
 
     void testHandCurl() {
@@ -1369,6 +1455,7 @@ int main(int argc, char **argv) {
         testCamera();
         testSinkChanges();
         testBindPose();
+        testStains();
         testHandCurl();
         testCloth();
         const types::VisualAssetBundle bundle = assets::GltfImporter{}.load(YORK_ANIMATION_TEST_DATA "/simple_skin.gltf");

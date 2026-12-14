@@ -1,0 +1,68 @@
+#version 450
+
+// MPM solver, frame step 3 (fluid/mpm_solver.hxx): the live particles, in
+// sorted order, copied into the other particle set (compaction and reorder
+// in one pass), aged by the frame and kept on this frame's grid (its origin
+// follows StepParams::domainMin, and emitted particles may start anywhere).
+// Thread 0 publishes the new count and each material's run: its first
+// particle and an indirect draw for it.
+layout(local_size_x = 256) in;
+
+#include "mpm/common.glsl"
+
+layout(std430, set = 0, binding = 0) readonly buffer PositionsIn { vec4 positionsIn[]; };
+layout(std430, set = 0, binding = 1) readonly buffer VelocitiesIn { vec4 velocitiesIn[]; };
+layout(std430, set = 0, binding = 2) readonly buffer AffineIn { vec4 affineIn[]; };
+layout(std430, set = 0, binding = 3) readonly buffer AttributesIn { uvec4 attributesIn[]; };
+layout(std430, set = 0, binding = 4) readonly buffer StrainIn { vec4 strainIn[]; };
+layout(std430, set = 0, binding = 5) readonly buffer SurfaceIn { vec4 surfaceIn[]; };
+layout(std430, set = 0, binding = 6) writeonly buffer PositionsOut { vec4 positionsOut[]; };
+layout(std430, set = 0, binding = 7) writeonly buffer VelocitiesOut { vec4 velocitiesOut[]; };
+layout(std430, set = 0, binding = 8) writeonly buffer AffineOut { vec4 affineOut[]; };
+layout(std430, set = 0, binding = 9) writeonly buffer AttributesOut { uvec4 attributesOut[]; };
+layout(std430, set = 0, binding = 10) writeonly buffer StrainOut { vec4 strainOut[]; };
+layout(std430, set = 0, binding = 11) writeonly buffer SurfaceOut { vec4 surfaceOut[]; };
+layout(std430, set = 0, binding = 12) readonly buffer Order { uint order[]; };
+layout(std430, set = 0, binding = 13) buffer Report { uint report[]; };
+layout(std430, set = 0, binding = 14) readonly buffer Params {
+    Header h;
+    Material materials[16];
+    Collider colliders[];
+} P;
+layout(std430, set = 0, binding = 15) writeonly buffer Draws { uvec4 draws[]; };
+
+layout(push_constant) uniform Push {
+    uint count;
+} p;
+
+void main() {
+    uint j = gl_GlobalInvocationID.x;
+    uint live = report[kNextCount];
+    if (j == 0u) {
+        report[kCount] = live;
+        uint first = 0u;
+        for (uint m = 0u; m < kMaxMaterials; ++m) {
+            uint n = report[kMaterialCounts + m];
+            report[kMaterialFirst + m] = first;
+            // VkDrawIndirectCommand: 6 vertices (a quad) per particle.
+            draws[m] = uvec4(6u, n, 0u, first);
+            first += n;
+        }
+    }
+    if (j >= p.count || j >= live)
+        return;
+    uint i = order[j];
+    vec4 x = positionsIn[i];
+    float h = P.h.origin.w;
+    positionsOut[j] = vec4(clamp(x.xyz, P.h.origin.xyz + 2.0 * h, P.h.origin.xyz + 4093.0 * h), x.w);
+    velocitiesOut[j] = velocitiesIn[i];
+    affineOut[3u * j] = affineIn[3u * i];
+    affineOut[3u * j + 1u] = affineIn[3u * i + 1u];
+    affineOut[3u * j + 2u] = affineIn[3u * i + 2u];
+    uvec4 a = attributesIn[i];
+    a.z = floatBitsToUint(uintBitsToFloat(a.z) + P.h.gravity.w);
+    attributesOut[j] = a;
+    strainOut[2u * j] = strainIn[2u * i];
+    strainOut[2u * j + 1u] = strainIn[2u * i + 1u];
+    surfaceOut[j] = surfaceIn[i];
+}

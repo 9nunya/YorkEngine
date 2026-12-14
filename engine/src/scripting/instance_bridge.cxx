@@ -6,6 +6,7 @@
 #include "engine/scripting/detail/run_service_bridge.hxx"
 #include "engine/scripting/detail/ui_bridge.hxx"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <memory>
@@ -446,18 +447,17 @@ namespace york::engine {
             return *fluid;
         }
 
-        // fluid:Emit(position, velocity, count, spread?, velocitySpread?) -> added
+        // fluid:Emit(origin, velocity, volume, spread?) -> particles added.
+        // volume in m^3; spread is the cone half-angle in radians.
         static int fluidEmit(lua_State *state) {
             FluidInstance &fluid = requireFluid(state);
-            const glm::vec3 position = checkVector(state, 2);
+            const glm::vec3 origin = checkVector(state, 2);
             const glm::vec3 velocity = checkVector(state, 3);
-            const double count = checkFinite(state, 4);
+            const float volume = checkFinite(state, 4);
             const float spread = lua_isnoneornil(state, 5) ? 0.0f : checkFinite(state, 5);
-            const float velocitySpread = lua_isnoneornil(state, 6) ? 0.0f : checkFinite(state, 6);
-            if (count < 0 || count > 100000) luaL_error(state, "Emit count out of range");
-            std::size_t added = 0;
+            int added = 0;
             try {
-                added = fluid.emit(position, velocity, static_cast<int>(count), spread, velocitySpread);
+                added = fluid.emit(origin, velocity, volume, spread);
             } catch (const std::invalid_argument &error) {
                 luaL_error(state, "%s", error.what());
             }
@@ -465,13 +465,62 @@ namespace york::engine {
             return 1;
         }
 
-        // fluid:EmitBox(minimum, maximum, velocity?) -> added
+        // fluid:EmitStream(origin, velocity, radius, flowRate, duration): a
+        // coherent jet (radius m, flowRate m^3/s, duration s).
+        static int fluidEmitStream(lua_State *state) {
+            FluidInstance &fluid = requireFluid(state);
+            const glm::vec3 origin = checkVector(state, 2);
+            const glm::vec3 velocity = checkVector(state, 3);
+            const float radius = checkFinite(state, 4);
+            const float flowRate = checkFinite(state, 5);
+            const float duration = checkFinite(state, 6);
+            try {
+                fluid.emitStream(origin, velocity, radius, flowRate, duration);
+            } catch (const std::invalid_argument &error) {
+                luaL_error(state, "%s", error.what());
+            }
+            return 0;
+        }
+
+        // fluid:EmitSpray(origin, velocity, volume, spread?, minDiameter?,
+        // maxDiameter?) -> droplets added. volume m^3; spread radians;
+        // diameters m (0.3-3 mm by default).
+        static int fluidEmitSpray(lua_State *state) {
+            FluidInstance &fluid = requireFluid(state);
+            const glm::vec3 origin = checkVector(state, 2);
+            const glm::vec3 velocity = checkVector(state, 3);
+            const float volume = checkFinite(state, 4);
+            const float spread = lua_isnoneornil(state, 5) ? 0.0f : checkFinite(state, 5);
+            const float minDiameter = lua_isnoneornil(state, 6) ? 0.0003f : checkFinite(state, 6);
+            const float maxDiameter = lua_isnoneornil(state, 7) ? std::max(0.003f, minDiameter) : checkFinite(state, 7);
+            int added = 0;
+            try {
+                added = fluid.emitSpray(origin, velocity, volume, spread, minDiameter, maxDiameter);
+            } catch (const std::invalid_argument &error) {
+                luaL_error(state, "%s", error.what());
+            }
+            lua_pushnumber(state, static_cast<double>(added));
+            return 1;
+        }
+
+        static int fluidGetSprayCount(lua_State *state) {
+            lua_pushnumber(state, static_cast<double>(requireFluid(state).sprayCount()));
+            return 1;
+        }
+
+        // fluid:EmitBox(frame, size, velocity?) -> particles added.
         static int fluidEmitBox(lua_State *state) {
             FluidInstance &fluid = requireFluid(state);
-            const glm::vec3 minimum = checkVector(state, 2);
-            const glm::vec3 maximum = checkVector(state, 3);
+            const PFrame frame = scripting::detail::checkPFrame(state, 2);
+            const glm::vec3 size = checkVector(state, 3);
             const glm::vec3 velocity = lua_isnoneornil(state, 4) ? glm::vec3{0.0f} : checkVector(state, 4);
-            lua_pushnumber(state, static_cast<double>(fluid.emitBox(minimum, maximum, velocity)));
+            int added = 0;
+            try {
+                added = fluid.emitBox(frame, size, velocity);
+            } catch (const std::invalid_argument &error) {
+                luaL_error(state, "%s", error.what());
+            }
+            lua_pushnumber(state, static_cast<double>(added));
             return 1;
         }
 
@@ -485,103 +534,6 @@ namespace york::engine {
             return 1;
         }
 
-        // fluid:TakeImpacts() -> { { Position, Normal, Velocity, Speed, Part? } },
-        // oldest first. Part is the body it landed on while that still exists.
-        static int fluidTakeImpacts(lua_State *state) {
-            Impl &bridge = from(state);
-            const std::vector<fluid::Impact> impacts = requireFluid(state).takeImpacts();
-            lua_createtable(state, static_cast<int>(impacts.size()), 0);
-            int index = 1;
-            for (const fluid::Impact &impact : impacts) {
-                lua_createtable(state, 0, 5);
-                if (impact.body != 0 && bridge.simulation) {
-                    if (PhysicalInstance *part = bridge.simulation->instance(physics::BodyHandle{impact.body});
-                        part != nullptr && !part->isDestroyed()) {
-                        bridge.push(state, part);
-                        lua_setfield(state, -2, "Part");
-                    }
-                }
-                pushVector(state, impact.position);
-                lua_setfield(state, -2, "Position");
-                pushVector(state, impact.normal);
-                lua_setfield(state, -2, "Normal");
-                pushVector(state, impact.velocity);
-                lua_setfield(state, -2, "Velocity");
-                lua_pushnumber(state, impact.speed);
-                lua_setfield(state, -2, "Speed");
-                lua_rawseti(state, -2, index++);
-            }
-            return 1;
-        }
-
-        // fluid:EmitArea(minimum, maximum, velocity, count, velocitySpread?) -> added
-        static int fluidEmitArea(lua_State *state) {
-            FluidInstance &fluid = requireFluid(state);
-            const glm::vec3 minimum = checkVector(state, 2);
-            const glm::vec3 maximum = checkVector(state, 3);
-            const glm::vec3 velocity = checkVector(state, 4);
-            const double count = checkFinite(state, 5);
-            const float velocitySpread = lua_isnoneornil(state, 6) ? 0.0f : checkFinite(state, 6);
-            if (count < 0 || count > 100000) luaL_error(state, "EmitArea count out of range");
-            std::size_t added = 0;
-            try {
-                added = fluid.emitArea(minimum, maximum, velocity, static_cast<int>(count), velocitySpread);
-            } catch (const std::invalid_argument &error) {
-                luaL_error(state, "%s", error.what());
-            }
-            lua_pushnumber(state, static_cast<double>(added));
-            return 1;
-        }
-
-        // fluid:Stain(position, normal, volume?, velocity?): liquid laid on a
-        // surface by hand (volume m^3; default one particle's worth).
-        static int fluidStain(lua_State *state) {
-            FluidInstance &fluid = requireFluid(state);
-            const glm::vec3 position = checkVector(state, 2);
-            const glm::vec3 normal = checkVector(state, 3);
-            const float volume = lua_isnoneornil(state, 4) ? 0.0f : checkFinite(state, 4);
-            const glm::vec3 velocity = lua_isnoneornil(state, 5) ? glm::vec3{0.0f} : checkVector(state, 5);
-            try {
-                fluid.stain(position, normal, volume, velocity);
-            } catch (const std::invalid_argument &error) {
-                luaL_error(state, "%s", error.what());
-            }
-            return 0;
-        }
-
-        static int fluidClearStains(lua_State *state) {
-            requireFluid(state).clearStains();
-            return 0;
-        }
-
-        static int fluidGetStainCount(lua_State *state) {
-            lua_pushnumber(state, static_cast<double>(requireFluid(state).stains().size()));
-            return 1;
-        }
-
-        // fluid:ApplyPreset(name) -> bool: "Blood", "Water", "Oil", "Mud", "Rain".
-        static int fluidApplyPreset(lua_State *state) {
-            FluidInstance &fluid = requireFluid(state);
-            const char *name = luaL_checkstring(state, 2);
-            lua_pushboolean(state, fluid.applyPreset(name) ? 1 : 0);
-            return 1;
-        }
-
-        // fluid:GetParticles(max?) -> { Vector3 }: where the liquid is (a
-        // consumer's own sampling, e.g. what is pooled on a face).
-        static int fluidGetParticles(lua_State *state) {
-            const FluidInstance &fluid = requireFluid(state);
-            const auto positions = fluid.solver().positions();
-            std::size_t limit = positions.size();
-            if (!lua_isnoneornil(state, 2)) limit = std::min(limit, static_cast<std::size_t>(std::max(0.0f, std::floor(checkFinite(state, 2)))));
-            lua_createtable(state, static_cast<int>(limit), 0);
-            for (std::size_t i = 0; i < limit; ++i) {
-                pushVector(state, positions[i]);
-                lua_rawseti(state, -2, static_cast<int>(i + 1));
-            }
-            return 1;
-        }
-
         bool indexModel(lua_State *state, Instance &instance, const std::string_view key) {
             if (dynamic_cast<TerrainInstance *>(&instance) != nullptr) {
                 if (key == "GetHeight") { pushMethod(state, terrainGetHeight, "GetHeight"); return true; }
@@ -592,16 +544,18 @@ namespace york::engine {
                 if (key == "ClearPlacedTrees") { pushMethod(state, forestClearPlacedTrees, "ClearPlacedTrees"); return true; }
             } else if (dynamic_cast<FluidInstance *>(&instance) != nullptr) {
                 if (key == "Emit") { pushMethod(state, fluidEmit, "Emit"); return true; }
+                if (key == "EmitStream") { pushMethod(state, fluidEmitStream, "EmitStream"); return true; }
                 if (key == "EmitBox") { pushMethod(state, fluidEmitBox, "EmitBox"); return true; }
+                if (key == "EmitSpray") { pushMethod(state, fluidEmitSpray, "EmitSpray"); return true; }
+                if (key == "GetSprayCount") { pushMethod(state, fluidGetSprayCount, "GetSprayCount"); return true; }
                 if (key == "Clear") { pushMethod(state, fluidClear, "Clear"); return true; }
                 if (key == "GetParticleCount") { pushMethod(state, fluidGetParticleCount, "GetParticleCount"); return true; }
-                if (key == "TakeImpacts") { pushMethod(state, fluidTakeImpacts, "TakeImpacts"); return true; }
-                if (key == "GetParticles") { pushMethod(state, fluidGetParticles, "GetParticles"); return true; }
-                if (key == "EmitArea") { pushMethod(state, fluidEmitArea, "EmitArea"); return true; }
-                if (key == "Stain") { pushMethod(state, fluidStain, "Stain"); return true; }
-                if (key == "ClearStains") { pushMethod(state, fluidClearStains, "ClearStains"); return true; }
-                if (key == "GetStainCount") { pushMethod(state, fluidGetStainCount, "GetStainCount"); return true; }
-                if (key == "ApplyPreset") { pushMethod(state, fluidApplyPreset, "ApplyPreset"); return true; }
+                if (key == "Impacted") {
+                    if (signals == nullptr) luaL_error(state, "Instance has no Impacted signal");
+                    signals->pushImpacted(state, static_cast<FluidInstance &>(instance),
+                                          [this](lua_State *target, Instance *hit) { push(target, hit); });
+                    return true;
+                }
             } else if (dynamic_cast<GrassInstance *>(&instance) != nullptr) {
                 if (key == "Interact") { pushMethod(state, grassInteract, "Interact"); return true; }
                 if (key == "ClearInteractions") { pushMethod(state, grassClearInteractions, "ClearInteractions"); return true; }

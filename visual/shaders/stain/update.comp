@@ -1,0 +1,5 @@
+#version 450
+
+// StainAtlases update with an R8 wetness image (stain/update.glsl).
+#define STAIN_WET_FORMAT r8
+#include "stain/update.glsl"

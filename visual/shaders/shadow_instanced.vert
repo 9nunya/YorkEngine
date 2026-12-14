@@ -6,6 +6,8 @@ layout(location = 4) in vec2 inUv1;
 layout(location = 5) in mat4 inModel;
 
 #include "frame_uniforms.glsl"
+#define INSTANCE_WIND
+layout(location = 10) in vec4 inWind;
 #include "wind.glsl"
 
 layout(push_constant) uniform ShadowTransform {

@@ -1,0 +1,98 @@
+#version 450
+
+// MPM solver, substep step 2 (fluid/mpm_solver.hxx): every node of the
+// blocks listed so far this frame (hash.glsl blockSlots; an indirect
+// dispatch, 4 blocks per group) from fixed-point momentum and mass to a
+// velocity, gravity, then the boundaries: the container's walls and each
+// collider (sphere, box, capsule, plane; static or moving). A node inside a
+// collider takes the collider's motion along the normal (no approach),
+// Coulomb friction along the surface and the collider's stickiness. What a
+// collider did to a node's momentum is added, negated, to the collider's
+// reaction impulse in fixed point.
+//
+// Two grids alternate by substep: `current` received this substep's P2G
+// and is rewritten in place as float bits (velocity m/s, mass kg) for G2P;
+// `next`, which the previous G2P read, is zeroed for the P2G that G2P runs
+// next. A grid block is all zeros whenever it is not listed (the frame's
+// clear pass, p.last == kClearPass, zeroes both grids of the previous
+// frame's blocks), so new blocks need no clearing.
+layout(local_size_x = 256) in;
+
+#include "mpm/common.glsl"
+
+layout(std430, set = 0, binding = 0) buffer Current { ivec4 current[]; };
+layout(std430, set = 0, binding = 1) writeonly buffer Next { ivec4 next[]; };
+layout(std430, set = 0, binding = 2) readonly buffer BlockSlots { uint blockSlots[]; };
+layout(std430, set = 0, binding = 3) readonly buffer HashKeys { uint hashKeys[]; };
+layout(std430, set = 0, binding = 4) buffer Report { uint report[]; };
+layout(std430, set = 0, binding = 5) readonly buffer Params {
+    Header h;
+    Material materials[16];
+    Collider colliders[];
+} P;
+
+layout(push_constant) uniform Push {
+    float dt;
+    uint substep;
+    uint last;
+    uint count;
+} p;
+
+#include "mpm/impulse.glsl"
+
+const uint kClearPass = 2u;
+
+void main() {
+    uint listed = gl_GlobalInvocationID.x >> 6;
+    if (listed >= report[kBlockCount])
+        return;
+    uint slot = blockSlots[listed];
+    uint local = gl_GlobalInvocationID.x & 63u;
+    uint node = slot * 64u + local;
+    if (p.last == kClearPass) {
+        current[node] = ivec4(0);
+        next[node] = ivec4(0);
+        return;
+    }
+    next[node] = ivec4(0);
+    ivec4 fixedNode = current[node];
+    if (fixedNode.w <= 0) {
+        // Empty, or a mass that wrapped past int32 (see common.glsl).
+        if (fixedNode.w < 0)
+            atomicOr(report[kOverflow], 1u);
+        if (fixedNode != ivec4(0))
+            current[node] = ivec4(0);
+        return;
+    }
+    float h = P.h.origin.w;
+    ivec3 cell = blockOfKey(hashKeys[slot]) * 4 + ivec3(int(local & 3u), int((local >> 2) & 3u), int(local >> 4));
+    vec3 x = P.h.origin.xyz + vec3(cell) * h;
+
+    float massUnits = float(fixedNode.w) / kMassScale;
+    float mass = massUnits * P.h.scales.y;
+    vec3 v = vec3(fixedNode.xyz) / kMomentumScale / massUnits;
+    v += p.dt * P.h.gravity.xyz;
+
+    uint walls = P.h.counts.y;
+    for (uint wall = 0u; wall < 6u; ++wall) {
+        if ((walls & (1u << wall)) == 0u)
+            continue;
+        vec3 n;
+        if (wallDistance(P.h, wall, x, n) <= 0.0)
+            v = boundaryVelocity(v, vec3(0.0), n, P.h.boxMin.w, P.h.boxMax.w);
+    }
+    for (uint c = 0u; c < P.h.counts.x; ++c) {
+        if (!colliderInRange(P.colliders[c].position, x, 0.0))
+            continue;
+        Collider collider = P.colliders[c];
+        vec3 n;
+        if (colliderDistance(collider, x, n) > 0.0)
+            continue;
+        vec3 before = v;
+        v = boundaryVelocity(v, colliderVelocityAt(collider, x), n, collider.extents.w, collider.velocity.w);
+        vec3 reaction = -mass * (v - before);
+        if (dot(reaction, reaction) > 0.0)
+            addImpulse(c, reaction, cross(x - collider.position.xyz, reaction));
+    }
+    current[node] = floatBitsToInt(vec4(v, mass));
+}
