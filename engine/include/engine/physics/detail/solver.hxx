@@ -32,6 +32,10 @@ namespace york::engine::physics::detail {
         std::vector<Aabb> boxes;
         std::vector<std::span<const Aabb>> byBody;
         std::vector<RigidBody *> pointers;
+        // Body index and offset into boxes for the only bounds that can change
+        // between the tick's substeps.
+        std::vector<std::pair<std::size_t, std::size_t>> movingBounds;
+        StaticBroadphase staticBroadphase;
         std::vector<std::uint64_t> suppressed;
         bool filtersDirty{true};
 

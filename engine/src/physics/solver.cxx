@@ -226,30 +226,40 @@ namespace york::engine::physics::detail {
                                           const SuppressedPairs &suppressed, Workers &workers,
                                           bool useSimd, const CacheIndex &cache, SubstepCache &scratch) {
             auto &pointers = scratch.pointers;
-            pointers.clear();
-            pointers.reserve(bodies.size());
             const bool firstStep = scratch.byBody.empty();
             if (firstStep) {
+                pointers.clear();
+                pointers.reserve(bodies.size());
+                scratch.movingBounds.clear();
                 std::size_t count = 0;
                 for (const auto &entry : bodies) count += entry.body->colliders.size();
                 scratch.boxes.resize(count);
                 scratch.byBody.resize(bodies.size());
-            }
-            // One bound per collider feeds both the sweep and all the
-            // narrowphase pairs, including the compound terrain body.
-            std::size_t offset = 0;
-            for (const SolverBody &entry : bodies) {
-                const auto &body = *entry.body;
-                auto slice = std::span{scratch.boxes}.subspan(offset, body.colliders.size());
-                if (firstStep || body.mode != BodyMode::Static) {
+                std::size_t offset = 0;
+                for (const auto &entry : bodies) {
+                    const auto &body = *entry.body;
+                    const auto index = pointers.size();
+                    auto slice = std::span{scratch.boxes}.subspan(offset, body.colliders.size());
                     for (std::size_t i = 0; i < slice.size(); ++i)
                         slice[i] = bounds(body.colliders[i], body.worldPose);
-                    scratch.byBody[pointers.size()] = slice;
+                    scratch.byBody[index] = slice;
+                    if (body.mode != BodyMode::Static && !slice.empty())
+                        scratch.movingBounds.emplace_back(index, offset);
+                    offset += slice.size();
+                    pointers.push_back(entry.body);
                 }
-                offset += slice.size();
-                pointers.push_back(entry.body);
+                scratch.staticBroadphase.refresh(pointers, scratch.byBody);
+            } else {
+                for (auto [index, offset] : scratch.movingBounds) {
+                    const auto &body = *pointers[index];
+                    auto slice = std::span{scratch.boxes}.subspan(offset, body.colliders.size());
+                    for (std::size_t i = 0; i < slice.size(); ++i)
+                        slice[i] = bounds(body.colliders[i], body.worldPose);
+                }
             }
-            const auto candidates = candidatePairs(pointers, useSimd, false, scratch.byBody);
+            const auto candidates = scratch.staticBroadphase.active()
+                ? scratch.staticBroadphase.pairs(scratch.byBody)
+                : candidatePairs(pointers, useSimd, false, scratch.byBody);
             diagnostics.candidatePairs += candidates.size();
             const auto processPair = [&](std::size_t index, std::vector<Contact> &output) {
                 const auto [first, second] = candidates[index];

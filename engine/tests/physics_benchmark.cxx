@@ -236,6 +236,68 @@ namespace {
                   << " hash=" << std::hex << hash << std::dec << '\n';
     }
 
+    void runStaticWorld(unsigned workers, int ticks) {
+        World world;
+        VisualScene visual{world};
+        constexpr float dt = 1.0f / 120.0f;
+        physics::Simulation simulation{world, {.fixedTimeStep = dt, .substeps = 4u,
+            .solverIterations = 8u, .workerCount = workers, .useSimd = true}};
+        Part *edited = nullptr;
+        for (int z = 0; z < 100; ++z) {
+            for (int x = 0; x < 100; ++x) {
+                auto tile = std::make_unique<Part>(Part::Shape::Box, glm::vec3{2.75f, 0.5f, 2.75f});
+                tile->setPosition({x * 3.0f, -0.25f, z * 3.0f});
+                if (x == 0 && z == 0) edited = tile.get();
+                world.addChild(std::move(tile));
+            }
+        }
+        std::vector<physics::BodyHandle> moving;
+        for (int i = 0; i < 100; ++i) {
+            auto brick = std::make_unique<Part>(Part::Shape::Box, glm::vec3{1.0f, 1.0f, 1.0f});
+            brick->setBodyMode(physics::BodyMode::Dynamic);
+            brick->setPosition({(i % 10) * 30.0f, 1.5f + (i % 13) * 0.02f, (i / 10) * 30.0f});
+            const auto part = brick.get();
+            world.addChild(std::move(brick));
+            moving.push_back(simulation.bodyFor(*part).value());
+        }
+        for (int i = 0; i < 20; ++i)
+            simulation.step();
+        std::vector<double> times;
+        times.reserve(ticks);
+        double collision = 0, mean = 0;
+        std::size_t pairs = 0, contacts = 0;
+        std::uint64_t hash = 14695981039346656037ull;
+        for (int i = 0; i < ticks; ++i) {
+            if (i == ticks / 3) edited->setPosition({9.0f, -0.25f, 0.0f});
+            if (i == ticks * 2 / 3) edited->setPosition({0.0f, -0.25f, 0.0f});
+            const auto begin = std::chrono::steady_clock::now();
+            simulation.step();
+            const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - begin).count();
+            times.push_back(ms);
+            mean += ms;
+            const auto &diag = simulation.diagnostics();
+            collision += diag.collisionMilliseconds;
+            pairs += diag.candidatePairs;
+            contacts += diag.contactPoints;
+            // Hash all dynamic trajectories, not just their last positions.
+            for (const auto handle : moving) {
+                const auto *body = simulation.body(handle);
+                const auto &p = body->worldPose.position;
+                const auto &q = body->worldPose.rotation;
+                const auto &v = body->linearVelocity;
+                const auto &omega = body->angularVelocity;
+                const float state[]{p.x,p.y,p.z,q.x,q.y,q.z,q.w,v.x,v.y,v.z,omega.x,omega.y,omega.z};
+                const auto *bytes = reinterpret_cast<const unsigned char *>(state);
+                for (std::size_t j = 0; j < sizeof state; ++j) hash = (hash ^ bytes[j]) * 1099511628211ull;
+            }
+        }
+        std::sort(times.begin(), times.end());
+        std::cout << "static-world statics=10000 moving=100 workers=" << workers << " ticks=" << ticks
+                  << " mean=" << mean / ticks << " p95=" << times[static_cast<std::size_t>(ticks * 0.95) - 1]
+                  << " collision=" << collision / ticks << " pairs=" << pairs
+                  << " contacts=" << contacts << " hash=" << std::hex << hash << std::dec << '\n';
+    }
+
     Measurement run(bool stacked, unsigned workers, bool simd, bool at300Hz, bool settled) {
         World world;
         VisualScene visual{world};
@@ -300,6 +362,13 @@ namespace {
 
 int main(int argc, char **argv) {
     std::cout << std::fixed << std::setprecision(3);
+    if (argc > 1 && std::string_view{argv[1]} == "static-world") {
+        const unsigned workers = argc > 2 ? static_cast<unsigned>(std::stoul(argv[2])) : 4u;
+        const int ticks = argc > 3 ? std::stoi(argv[3]) : 240;
+        if (ticks < 20) return 2;
+        runStaticWorld(workers, ticks);
+        return 0;
+    }
     if (argc > 1 && std::string_view{argv[1]} == "figures") {
         // PhysicsBenchmark figures [count=4] [workers=1] [ticks=900]
         const int count = argc > 2 ? std::stoi(argv[2]) : 4;
