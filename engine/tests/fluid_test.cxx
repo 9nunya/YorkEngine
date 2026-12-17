@@ -245,6 +245,77 @@ namespace {
 
     // ---- On the GPU ------------------------------------------------------------
 
+    void testDelayedLiquidReaction() {
+        World world;
+        Simulation simulation{world};
+        FluidSystem fluids{world, simulation};
+        fluids.setRenderer([](const gpu::LiquidFrame &) { return std::vector<gpu::LiquidResult>{}; });
+        FluidInstance *water = addFluid(world, "Water");
+        const auto makeHit = [&]() {
+            check(water->emitBox(PFrame{.position = {-0.06f, 0.0f, 0.0f}},
+                                 {0.03f, 0.03f, 0.03f}, {1.0f, 0.0f, 0.0f}) > 0, "test water emitted");
+            const auto frame = fluids.takeFrame();
+            check(frame && frame->colliders.size() == 1, "one collider in queued frame");
+            gpu::LiquidResult hit;
+            hit.sequence = frame->sequence;
+            hit.report.colliderImpulses.push_back({{0.1f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}});
+            return hit;
+        };
+        Part *old = addBox(world, {0.0f, 0.0f, 0.0f}, {0.2f, 0.2f, 0.2f}, BodyMode::Dynamic);
+        const auto stale = makeHit();
+        old->destroy();
+        Part *replacement = addBox(world, {0.0f, 0.0f, 0.0f}, {0.2f, 0.2f, 0.2f}, BodyMode::Dynamic);
+        const auto handle = simulation.bodyFor(*replacement).value();
+        const float expected = simulation.body(handle)->inverseMass * 0.1f;
+        auto invalid = makeHit();
+        invalid.report.colliderImpulses.front().invalid = true;
+        const auto valid = makeHit();
+        fluids.deliver({stale, invalid, valid, valid});
+        fluids.update(0.0f);
+        check(std::abs(simulation.body(handle)->linearVelocity.x - expected) < 1e-5f,
+              "stale, invalid or duplicate readback changed the replacement body's momentum");
+        std::cout << "delayed readback: removed owner, invalid sum and duplicate ignored" << std::endl;
+    }
+
+    void testLiquidReactionMovesBody(BodyMode mode) {
+        World world;
+        Simulation simulation{world};
+        auto settings = simulation.settings();
+        settings.gravity = glm::vec3{0.0f};
+        simulation.setSettings(settings);
+        FluidSystem fluids{world, simulation};
+        Part *target = addBox(world, {0.0f, 0.0f, 0.0f}, {0.12f, 0.3f, 0.3f}, mode);
+        target->setMass(1.0f);
+        const BodyHandle handle = simulation.bodyFor(*target).value();
+        FluidInstance *water = addFluid(world, "Water");
+        check(water->emitBox(PFrame{.position = {-0.19f, 0.0f, 0.08f}},
+                             {0.06f, 0.06f, 0.06f}, {2.0f, 0.0f, 0.0f}) > 0, "test water emitted");
+        float maxReaction = 0.0f, maxAngular = 0.0f;
+        for (int frame = 0; frame < 18; ++frame) {
+            run(simulation, fluids, 1.0f / 60.0f);
+            if (const auto &report = fluids.lastReport())
+                for (const auto &reaction : report->colliderImpulses) {
+                    maxReaction = std::max(maxReaction, reaction.linear.x);
+                    maxAngular = std::max(maxAngular, reaction.angular.y);
+                }
+        }
+        const RigidBody *body = simulation.body(handle);
+        check(fluids.gpuAvailable() && body != nullptr && maxReaction > 0.001f && maxAngular > 0.00001f,
+              "off-centre liquid strike generated no GPU linear and angular reaction");
+        std::cout << "two-way coupling mode=" << static_cast<int>(mode)
+                  << " GPU Nx*s=" << maxReaction << " GPU Ny*m*s=" << maxAngular
+                  << " body vx=" << body->linearVelocity.x << " wy=" << body->angularVelocity.y
+                  << " x=" << body->worldPose.position.x << std::endl;
+        if (mode == BodyMode::Dynamic)
+            check(body->linearVelocity.x > 0.01f && body->worldPose.position.x > 0.001f &&
+                      body->angularVelocity.y > 0.01f,
+                  "GPU reaction did not translate and rotate the dynamic body");
+        else
+            check(body->linearVelocity == glm::vec3{0.0f} && body->angularVelocity == glm::vec3{0.0f} &&
+                      body->worldPose.position == glm::vec3{0.0f},
+                  "a fixed or kinematic collider moved from a fluid reaction");
+    }
+
     // Liquid poured onto a floor appears on the GPU, lands, fires Impacted
     // with the floor as `hit`, and settles into a pool in the surface layer.
     void testPourOntoFloor() {
@@ -973,7 +1044,20 @@ namespace walls {
     }
 }
 
-int main() {
+int main(int argc, char **argv) {
+    if (argc == 2 && std::string_view{argv[1]} == "--coupling-only") {
+        try {
+            testDelayedLiquidReaction();
+            testLiquidReactionMovesBody(BodyMode::Dynamic);
+            testLiquidReactionMovesBody(BodyMode::Static);
+            testLiquidReactionMovesBody(BodyMode::Kinematic);
+        } catch (const std::exception &error) {
+            std::cerr << "fluid coupling test failed: " << error.what() << std::endl;
+            return 1;
+        }
+        return 0;
+    }
+
     try {
         testPresets();
         testEmits();

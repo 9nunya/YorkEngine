@@ -216,7 +216,8 @@ namespace york::fluid {
     // The reaction on a collider over one frame (all its substeps).
     struct ColliderImpulse {
         glm::vec3 linear{0.0f};  // N*s
-        glm::vec3 angular{0.0f}; // N*m*s about the collider's position
+        glm::vec3 angular{0.0f}; // N*m*s about the collider centre
+        bool invalid{false};    // clipped or overflowed fixed-point accumulation
     };
 
     struct MaterialRange {

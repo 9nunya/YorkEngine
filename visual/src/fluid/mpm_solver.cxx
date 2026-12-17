@@ -724,6 +724,7 @@ namespace york::fluid {
             report.colliderImpulses.push_back(ColliderImpulse{
                 glm::vec3{static_cast<float>(v[0]), static_cast<float>(v[1]), static_cast<float>(v[2])} / kImpulseScale,
                 glm::vec3{static_cast<float>(v[4]), static_cast<float>(v[5]), static_cast<float>(v[6])} / kImpulseScale,
+                v[3] != 0,
             });
         }
         const uint32_t kept = std::min(impacts, settings_.maxImpacts);

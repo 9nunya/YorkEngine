@@ -1282,11 +1282,15 @@ namespace york::engine::physics {
                     .linearVelocity = entry.body.linearVelocity,
                     .angularVelocity = entry.body.angularVelocity,
                     .moving = entry.body.mode != BodyMode::Static,
+                    .dynamic = entry.body.mode == BodyMode::Dynamic,
+                    .centerOfMass = entry.body.worldPose.transformPoint(entry.body.massProperties.center),
                 });
             }
         }
-        // Map order is by handle already, so the list (and every result
-        // from it) is deterministic.
+        // Entries came from a hash table. Keep a stable handle order for
+        // equal penetration depths and equal-distance GPU collider slots,
+        // preserving the authored order of colliders on each body.
+        std::ranges::stable_sort(probe.entries_, {}, &ColliderProbe::Entry::body);
         return probe;
     }
 
@@ -1373,6 +1377,23 @@ namespace york::engine::physics {
         body.force += force;
         const glm::vec3 center = body.worldPose.transformPoint(body.massProperties.center);
         body.torque += glm::cross(worldPoint - center, force);
+    }
+
+    void Simulation::applyReactionImpulse(BodyHandle handle, glm::vec3 linear, glm::vec3 angular) {
+        const auto found = impl_->entries.find(handle.value);
+        if (found == impl_->entries.end() || !finite(linear) || !finite(angular))
+            return;
+        RigidBody &body = found->second.body;
+        if (body.mode != BodyMode::Dynamic || (linear == glm::vec3{0.0f} && angular == glm::vec3{0.0f}))
+            return;
+        const glm::vec3 nextLinear = body.linearVelocity + body.inverseMass * linear;
+        const glm::vec3 nextAngular = body.angularVelocity + worldInverseInertia(body) * angular;
+        if (!finite(nextLinear) || !finite(nextAngular))
+            return;
+        if (body.sleeping)
+            impl_->invalidateContacts(body, handle.value);
+        body.linearVelocity = nextLinear;
+        body.angularVelocity = nextAngular;
     }
 
     void Simulation::applyImpulse(BodyHandle handle, glm::vec3 impulse, glm::vec3 worldPoint) {
