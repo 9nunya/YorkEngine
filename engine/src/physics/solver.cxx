@@ -63,17 +63,30 @@ namespace york::engine::physics::detail {
             }
         }
 
-        std::vector<PreparedContact> prepareContacts(const std::vector<Contact> &contactsFound) {
+        const SolverMassFrame &massFrame(const RigidBody &body, SubstepCache &scratch) {
+            auto &frame = scratch.massFrames[body.solverIndex];
+            auto &ready = scratch.massFrameReady[body.solverIndex];
+            if (!ready) {
+                frame = {worldInverseInertia(body), worldCenterOfMass(body)};
+                ready = 1;
+            }
+            return frame;
+        }
+
+        std::vector<PreparedContact> prepareContacts(const std::vector<Contact> &contactsFound,
+                                                      SubstepCache &scratch) {
             std::vector<PreparedContact> prepared;
             prepared.reserve(contactsFound.size());
             for (const Contact &contact : contactsFound) {
                 PreparedContact item{};
-                item.offsetA = contact.point - worldCenterOfMass(*contact.a);
-                item.offsetB = contact.point - worldCenterOfMass(*contact.b);
+                const auto &a = massFrame(*contact.a, scratch);
+                const auto &b = massFrame(*contact.b, scratch);
+                item.offsetA = contact.point - a.center;
+                item.offsetB = contact.point - b.center;
                 const glm::mat3 crossA = crossMatrix(item.offsetA);
                 const glm::mat3 crossB = crossMatrix(item.offsetB);
-                item.angularImpulseA = worldInverseInertia(*contact.a) * crossA;
-                item.angularImpulseB = worldInverseInertia(*contact.b) * crossB;
+                item.angularImpulseA = a.inertia * crossA;
+                item.angularImpulseB = b.inertia * crossB;
                 // K maps an impulse to the resulting relative point velocity.
                 item.effectiveMass = glm::mat3{contact.a->inverseMass + contact.b->inverseMass} -
                                      crossA * item.angularImpulseA - crossB * item.angularImpulseB;
@@ -312,14 +325,15 @@ namespace york::engine::physics::detail {
             }
         }
 
-        std::vector<float> restitutionTargets(const std::vector<Contact> &contactsFound) {
+        std::vector<float> restitutionTargets(const std::vector<Contact> &contactsFound,
+                                              const std::vector<PreparedContact> &prepared) {
             std::vector<float> targets;
             targets.reserve(contactsFound.size());
-            for (const Contact &contact : contactsFound) {
-                const glm::vec3 offsetA = contact.point - worldCenterOfMass(*contact.a);
-                const glm::vec3 offsetB = contact.point - worldCenterOfMass(*contact.b);
-                const glm::vec3 relative = velocityAtOffset(*contact.b, offsetB) -
-                                           velocityAtOffset(*contact.a, offsetA);
+            for (std::size_t index = 0; index < contactsFound.size(); ++index) {
+                const Contact &contact = contactsFound[index];
+                const auto &offsets = prepared[index];
+                const glm::vec3 relative = velocityAtOffset(*contact.b, offsets.offsetB) -
+                                           velocityAtOffset(*contact.a, offsets.offsetA);
                 const float normalVelocity = glm::dot(relative, contact.normal);
                 targets.push_back(normalVelocity < -1.0f ? -contact.restitution * normalVelocity : 0.0f);
             }
@@ -720,8 +734,10 @@ namespace york::engine::physics::detail {
         });
         dormant.assign(activeEnd, contactsFound.end());
         contactsFound.erase(activeEnd, contactsFound.end());
-        const std::vector<float> targets = restitutionTargets(contactsFound);
-        const std::vector<PreparedContact> prepared = prepareContacts(contactsFound);
+        scratch.massFrames.resize(bodies.size());
+        scratch.massFrameReady.assign(bodies.size(), 0);
+        const std::vector<PreparedContact> prepared = prepareContacts(contactsFound, scratch);
+        const std::vector<float> targets = restitutionTargets(contactsFound, prepared);
         if (!contactsFound.empty()) warmStart(contactsFound, cache, cacheIndex, prepared);
         for (SolverConstraint *constraint : constraints) {
             constraint->linearImpulse = glm::vec3{0.0f};
@@ -730,6 +746,9 @@ namespace york::engine::physics::detail {
             constraint->swingImpulse = 0.0f;
             constraint->motorImpulse = 0.0f;
             constraint->forceApplied = false;
+            // Pre-fill shared endpoints on the calling thread before any island jobs.
+            massFrame(*constraint->a, scratch);
+            massFrame(*constraint->b, scratch);
         }
         // Preserve first-iteration ordering, including one-shot motor
         // and spring impulses. Only joints with rows need later iterations.
@@ -737,8 +756,11 @@ namespace york::engine::physics::detail {
                                     const std::vector<std::size_t> *indices) {
             std::vector<SolverConstraint *> iterative;
             iterative.reserve(group.size());
+            const auto &frames = std::as_const(scratch.massFrames);
             for (SolverConstraint *joint : group) {
-                prepareConstraint(*joint, deltaTime);
+                const auto &a = frames[joint->a->solverIndex];
+                const auto &b = frames[joint->b->solverIndex];
+                prepareConstraint(*joint, deltaTime, a.inertia, b.inertia, a.center, b.center);
                 if (joint->rowCount != 0) iterative.push_back(joint);
             }
             for (unsigned iteration = 0; iteration < iterations; ++iteration) {
