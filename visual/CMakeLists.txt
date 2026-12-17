@@ -100,6 +100,11 @@ if(BUILD_TESTING)
   add_test(NAME AtmosphereTest COMMAND AtmosphereTest)
   set_tests_properties(AtmosphereTest PROPERTIES SKIP_RETURN_CODE 77)
 
+  add_executable(SceneVisibilityTest tests/scene_visibility_test.cxx)
+  target_link_libraries(SceneVisibilityTest PRIVATE YorkVisualEngine)
+  add_test(NAME SceneVisibilityTest COMMAND SceneVisibilityTest)
+  set_tests_properties(SceneVisibilityTest PROPERTIES SKIP_RETURN_CODE 77)
+
   # YorkCompute on a headless device; 77 (skipped) without a Vulkan driver.
   add_executable(ComputeTest tests/compute_test.cxx)
   target_link_libraries(ComputeTest PRIVATE YorkVisualEngine)
