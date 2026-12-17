@@ -648,6 +648,7 @@ namespace york::render {
             const glm::mat4 cameraWorld = glm::inverse(frame.camera.view);
             const glm::vec3 cameraForward = -glm::normalize(glm::vec3{cameraWorld[2]});
             const glm::mat4 orientation = glm::lookAtRH(glm::vec3{0.0f}, -direction, up);
+            const glm::mat4 worldFromLight = glm::inverse(orientation);
             const float cascadeTexels = static_cast<float>(std::max(shadowMap_->extent().width / 2, 1u));
             // Cascades nest around the camera: a few metres of sharp contact
             // shadow, out to the full shadow distance. Every cascade shares
@@ -666,9 +667,7 @@ namespace york::render {
                 glm::vec3 lightSpace = glm::vec3{orientation * glm::vec4{centre, 1.0f}};
                 lightSpace.x = std::floor(lightSpace.x / texel) * texel;
                 lightSpace.y = std::floor(lightSpace.y / texel) * texel;
-                centre = glm::vec3{glm::inverse(orientation) * glm::vec4{lightSpace, 1.0f}};
-                const glm::vec3 eye = centre + direction * distance;
-                const glm::mat4 lightView = glm::lookAtRH(eye, centre, up);
+                centre = glm::vec3{worldFromLight * glm::vec4{lightSpace, 1.0f}};
                 // Near cascades every frame; cascade 2 on even frames, 3 on
                 // every fourth (offset, so they never share a frame). The
                 // atlas is undefined before its first read layout: draw all.
@@ -683,13 +682,16 @@ namespace york::render {
                 const bool stale = !cache.valid || cache.radius != radius ||
                                    glm::dot(cache.direction, direction) < 0.9999995f ||
                                    glm::distance(cache.centre, centre) > radius * 0.2f;
-                if (periodic || stale)
+                if (periodic || stale) {
+                    const glm::vec3 eye = centre + direction * distance;
+                    const glm::mat4 lightView = glm::lookAtRH(eye, centre, up);
                     cache = {.viewProj = glm::orthoRH_ZO(-radius, radius, -radius, radius, nearPlane, farPlane) * lightView,
                              .params = glm::vec4{texel, radius, 0.0f, 0.0f},
                              .direction = direction,
                              .centre = centre,
                              .radius = radius,
                              .valid = true};
+                }
                 cascadeDue_[cascade] = periodic || stale;
                 cascadeViewProj_[cascade] = cache.viewProj;
                 frameUniforms.cascadeViewProj[cascade] = cache.viewProj;
@@ -1902,6 +1904,18 @@ namespace york::render {
                                     const uint32_t frameIndex,
                                     const VisualAssets &assets,
                                     const RenderFrame &frame) {
+        const auto shadowLight = std::ranges::find_if(frame.lights, [](const types::Light &light) {
+            return light.type == types::LightType::Directional && light.castsShadows;
+        });
+        const bool anyShadowLight = shadowLight != frame.lights.end();
+        // When no light reads the atlas, leave it in its existing shader-read
+        // layout instead of issuing a full depth clear and two barriers every
+        // frame. The first unlit frame still establishes the descriptor layout.
+        // updateFrameUniforms invalidates all cascade caches on unlit frames,
+        // so the first lit frame redraws the entire atlas.
+        if (!anyShadowLight && shadowReadLayoutValid_)
+            return;
+
         const vk::ImageAspectFlags depthAspect = vk::ImageAspectFlagBits::eDepth;
         // First frame starts from UNDEFINED; later frames resume from the
         // shader-read layout left behind by the previous main pass.
@@ -1965,10 +1979,6 @@ namespace york::render {
         // convention as the swapchain pass; the shaders account for it when
         // mapping light-space Y to atlas coordinates.
         const uint32_t half = shadowExtent.width / 2;
-        // Without a shadow-casting light nothing reads the atlas: just clear it.
-        const bool anyShadowLight = std::ranges::any_of(frame.lights, [](const types::Light &light) {
-            return light.type == types::LightType::Directional && light.castsShadows;
-        });
         for (uint32_t cascade = 0; anyShadowLight && cascade < 4; ++cascade) {
             if (!cascadeDue_[cascade])
                 continue;
@@ -1996,9 +2006,6 @@ namespace york::render {
         // drop-sized shadows, and those cascades are redrawn often enough
         // (every frame, every other) to follow a moving liquid.
         if (anyShadowLight) {
-            const auto shadowLight = std::ranges::find_if(frame.lights, [](const types::Light &light) {
-                return light.type == types::LightType::Directional && light.castsShadows;
-            });
             const glm::vec3 towardLight = glm::length(shadowLight->directionToLight) > 1.0e-6f
                 ? glm::normalize(shadowLight->directionToLight) : glm::vec3{0.0f, 1.0f, 0.0f};
             for (uint32_t cascade = 0; cascade < 2; ++cascade) {
