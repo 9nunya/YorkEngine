@@ -202,6 +202,7 @@ namespace york::engine {
             .tensileStrength = tensileStrength_,
             .surfaceTension = surfaceTension_,
             .shearModulus = elasticity_,
+            .fractureStretch = preset_ == "Gelatin" ? ::york::fluid::Material::gelatin().fractureStretch : 0.0f,
         };
     }
 

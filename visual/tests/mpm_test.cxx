@@ -431,6 +431,44 @@ namespace {
         check(water < 0.5f * height, "water did not flatten");
     }
 
+    void testHighGelatinDrop(compute::Context &context) {
+        MpmSolver::Settings settings;
+        settings.cellSize = 0.015f;
+        MpmSolver solver{context, settings};
+        const uint32_t material = solver.addMaterial(fluid::Material::gelatin());
+        constexpr float edge = 0.135f, bottom = 0.7f;
+        const glm::vec3 centre{0.0f, bottom + edge / 2.0f, 0.0f};
+        auto gel = block(solver, centre - glm::vec3(edge / 2.0f), centre + glm::vec3(edge / 2.0f), material);
+        for (auto &particle : gel)
+            particle.velocity = glm::cross(glm::vec3{2.0f, 3.0f, 1.0f}, particle.position - centre);
+        solver.emit(gel);
+        auto params = boxed({-0.55f, 0.0f, -0.55f}, {0.55f, 1.1f, 0.55f});
+        // The 17.5 ms cadence from the stability diagnosis. The first physical
+        // impact happens during the first half-second; samples cover rebound
+        // and later settling, not just the immediate optimistic frame.
+        params.dt = 0.0175f;
+        const auto impact = run(solver, params, 25);
+        const auto early = download(context, solver, impact.particles);
+        const auto mid = run(solver, params, 96);
+        const auto middle = download(context, solver, mid.particles);
+        const auto report = run(solver, params, 84);
+        const auto late = download(context, solver, report.particles);
+        check(finite(early) && finite(middle) && finite(late), "high drop produced nonfinite gelatin");
+        check(early.size() == gel.size() && middle.size() == gel.size() && late.size() == gel.size(),
+              "high drop lost gelatin in the closed box");
+        const auto groups = components(late, solver.particleSpacing() * 1.8f);
+        const float earlyHeight = percentileY(early, 0.98f);
+        const float middleHeight = percentileY(middle, 0.98f);
+        const float lateHeight = percentileY(late, 0.98f);
+        std::cout << "high gelatin: particles " << gel.size() << ", components " << groups.size()
+                  << ", largest " << groups.front() << ", height mm " << earlyHeight * 1000.0f
+                  << "/" << middleHeight * 1000.0f << "/" << lateHeight * 1000.0f
+                  << ", final substeps " << report.substeps << '\n';
+        check(groups.front() * 100 >= gel.size() * 99, "high drop fragmented most of the gelatin");
+        check(lateHeight >= edge * 0.68f && lateHeight <= edge * 1.25f,
+              "after impact gelatin failed to recover and settle near its original height");
+    }
+
     void testColliders(compute::Context &context) {
         // A stream onto a static sphere and the floor.
         {
@@ -598,6 +636,7 @@ int main() {
         testDrops(context);
         testHoneyJetDoesNotSplay(context);
         testGelatin(context);
+        testHighGelatinDrop(context);
         testColliders(context);
         testInFlightEmits(context);
         testPerformance(context);

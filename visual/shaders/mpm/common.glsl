@@ -79,6 +79,7 @@ struct Header {
 struct Material {
     vec4 a; // x density (kg/m^3), y viscosity / consistency K (Pa*s^n), z flow index n, w yield stress (Pa)
     vec4 b; // x bulk modulus (Pa), y tensile strength (Pa), z surface tension (N/m), w shear modulus (Pa)
+    vec4 elastic; // x principal stretch at rupture (0: legacy elastic law)
 };
 
 struct Collider {

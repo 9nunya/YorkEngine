@@ -80,6 +80,7 @@ namespace york::fluid {
         float tensileStrength{20.0f}; // Pa: the most negative pressure (cohesion)
         float surfaceTension{0.072f}; // N/m
         float shearModulus{0.0f};     // Pa: elasticity of a gel; 0 for liquids
+        float fractureStretch{0.0f};  // >1: use finite-strain elasticity and release stress after rupture
 
         // Water, 1000 kg/m^3, 0.001 Pa*s.
         [[nodiscard]] static Material water();
@@ -89,8 +90,7 @@ namespace york::fluid {
         [[nodiscard]] static Material blood();
         // Honey, 1420 kg/m^3, 10 Pa*s.
         [[nodiscard]] static Material honey();
-        // Gelatin: an elastic gel (shear modulus 4 kPa) that yields at
-        // 800 Pa and flows like a 2 Pa*s liquid past it.
+        // Gelatin: a finite-strain gel (4 kPa) that can stretch and recover.
         [[nodiscard]] static Material gelatin();
     };
 

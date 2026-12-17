@@ -64,7 +64,8 @@ void scatter(bool live, vec4 xm, vec4 vj, mat3 C, uint material, vec4 e0, vec4 e
         // round a lone drop or a one-particle thread, where tension pulling
         // on a few particles is the tensile instability (clumping that throws
         // them apart; honey's 200 Pa did). A gel keeps its full strength.
-        float cohesion = mat.b.w > 0.0 ? 1.0 : smoothstep(0.55, 0.95, g.w);
+        bool ruptured = mat.elastic.x > 1.0 && e1.z != 0.0;
+        float cohesion = mat.b.w > 0.0 && !ruptured ? 1.0 : smoothstep(0.55, 0.95, g.w);
         pressure = max(pressure, -mat.b.y * cohesion);
 
         mat3 D = 0.5 * (C + transpose(C));
@@ -88,11 +89,16 @@ void scatter(bool live, vec4 xm, vec4 vj, mat3 C, uint material, vec4 e0, vec4 e
             ? (1.0 - cohesion) : 0.0;
         mat3 viscousRate = Ddev + (unresolved * trace / 3.0) * mat3(1.0);
         mat3 sigma = -pressure * mat3(1.0) + 2.0 * mu * viscousRate;
-        if (mat.b.w > 0.0) {
+        if (mat.b.w > 0.0 && !ruptured) {
             mat3 E = mat3(e0.x, e0.w, e1.x,
                           e0.w, e0.y, e1.y,
                           e1.x, e1.y, e0.z);
-            sigma += 2.0 * mat.b.w * E;
+            if (mat.elastic.x > 1.0) {
+                float traceE = E[0][0] + E[1][1] + E[2][2];
+                sigma += (mat.b.w / J) * (E - (traceE / 3.0) * mat3(1.0));
+            } else {
+                sigma += 2.0 * mat.b.w * E;
+            }
         }
         float gl = length(g.xyz);
         if (mat.b.z > 0.0 && gl > 1.0e-6)
