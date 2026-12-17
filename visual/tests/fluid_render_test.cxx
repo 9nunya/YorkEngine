@@ -277,14 +277,7 @@ namespace {
 
 int main() {
     try {
-        std::unique_ptr<york::platform::Window> window;
-        try {
-            window = std::make_unique<york::platform::Window>(320, 240, "FluidRenderTest", false);
-        } catch (const std::exception &error) {
-            std::cerr << "skipping, no window: " << error.what() << '\n';
-            return kSkip;
-        }
-        york::render::VisualEngine engine{*window};
+        york::render::VisualEngine engine{vk::Extent2D{kWidth, kHeight}};
         try {
             engine.initialize();
         } catch (const std::exception &error) {
@@ -359,6 +352,55 @@ int main() {
         const float pixelsPerMetre = camera.projection[1][1] * static_cast<float>(kHeight) * 0.5f;
         const auto empty = render({}, sky, "empty");
         const auto emptyDark = render({}, sky, "empty_dark", true);
+
+        // A real surface-layer film on a flat unobstructed receiver. The
+        // underlying opaque scene is constant; only sunlight shadowing changes.
+        if (std::getenv("YORK_FILM_SHADOW_TEST") != nullptr) {
+            const std::vector<york::render::RenderItem> floorOnly{items.front()};
+            york::render::SkySettings grazing = sky;
+            grazing.sunDirection = glm::normalize(glm::vec3{-0.5f, 0.10f, 0.86f});
+            grazing.sunIlluminance = 8.0f;
+            sun.directionToLight = grazing.sunDirection;
+            sun.intensity = grazing.sunIlluminance;
+            sun.castsShadows = false;
+            const auto uncoated = renderWith({}, grazing, "film_uncoated", floorOnly);
+            york::fluid::LiquidFrame deposit;
+            deposit.sequence = 1;
+            deposit.dt = 1.0f / 60.0f;
+            deposit.surface.focus = {0.0f, -0.4f, -1.4f};
+            deposit.surface.materials.resize(1);
+            deposit.surface.ground.push_back({.position = {0.0f, -0.55f, -1.4f}, .extents = {2.0f, 0.15f, 2.0f}});
+            deposit.surface.groundVersion = 1;
+            for (int x = -18; x <= 18; ++x)
+                for (int z = -16; z <= 16; ++z)
+                    deposit.surface.deposits.push_back({{x * 0.025f, -0.4f, -1.4f + z * 0.025f}, 2.0e-6f, 0});
+            engine.stepLiquid(deposit);
+            york::render::FluidDraw film;
+            film.run = 0;
+            film.albedo = {0.53f, 0.08f, 0.02f};
+            film.opacity = 1.0f;
+            film.roughness = 0.23f;
+            const auto litFilm = renderWith({film}, grazing, "film_shadow_off", floorOnly);
+            sun.castsShadows = true;
+            const auto shadowFilm = renderWith({film}, grazing, "film_shadow_on", floorOnly);
+            int covered = 0, incorrect = 0, peak = 0;
+            const auto sum = [](const Rgb c) { return c.r + c.g + c.b; };
+            for (uint32_t y = kHeight / 2; y < kHeight - 5; ++y)
+                for (uint32_t x = 5; x < kWidth - 5; ++x) {
+                    const auto base = texel(uncoated, x, y);
+                    const auto coat = texel(litFilm, x, y);
+                    if (std::abs(sum(base) - sum(coat)) < 18) continue;
+                    ++covered;
+                    const int delta = std::abs(sum(coat) - sum(texel(shadowFilm, x, y)));
+                    incorrect += delta > 8;
+                    peak = std::max(peak, delta);
+                }
+            std::cout << "film shadow: covered " << covered << ", incorrect " << incorrect
+                      << ", peak RGB sum " << peak << '\n';
+            require(covered > 500, "GPU surface layer did not draw a visible film");
+            require(incorrect == 0, "unoccluded liquid film has false shadows");
+            return 0;
+        }
 
         // (a) A single-file stream falling at 2 m/s, 1.5 m away, drops 1.2
         // radii apart: a thin straight filament (long and narrow, as narrow

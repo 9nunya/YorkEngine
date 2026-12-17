@@ -25,6 +25,7 @@ layout(location = 0) out vec4 outColor;
 #include "fluid_stain.glsl"
 
 layout(set = 0, binding = 1) uniform sampler2D shadowMap;
+#include "lighting.glsl"
 layout(set = 0, binding = 2) uniform sampler2D skyMap;
 layout(set = 1, binding = 0) uniform sampler2D filmMap;
 layout(set = 1, binding = 1) uniform sampler2D sceneColor; // the scene so far (a copy)
@@ -40,8 +41,6 @@ layout(push_constant) uniform Composite {
     vec4 ambient;    // rgb flat ambient without a sky, w scattering per metre
 } c;
 
-const float kPi = 3.14159265359;
-
 float ggx(float NoH, float roughness) {
     float a = roughness * roughness;
     float a2 = a * a;
@@ -52,34 +51,6 @@ float ggx(float NoH, float roughness) {
 float smithG(float NoV, float NoL, float roughness) {
     float k = (roughness + 1.0) * (roughness + 1.0) / 8.0;
     return NoV / (NoV * (1.0 - k) + k) * NoL / (NoL * (1.0 - k) + k);
-}
-
-// The sun's shadow at a world point (the scene's cascades, four taps).
-float sunShadow(vec3 world, vec3 normal) {
-    if (ubo.counts.y == 0u)
-        return 1.0;
-    float rotation = interleavedGradientNoise(gl_FragCoord.xy, 0.0) * 6.2831853;
-    float s = sin(rotation), co = cos(rotation);
-    mat2 spin = mat2(co, s, -s, co);
-    const vec2 kTaps[4] = vec2[](vec2(-0.840, -0.074), vec2(0.185, -0.893), vec2(0.962, -0.195), vec2(-0.203, 0.621));
-    for (int cascade = 0; cascade < 4; ++cascade) {
-        float texelWorld = ubo.cascadeParams[cascade].x;
-        vec4 lightSpace = ubo.cascadeViewProj[cascade] * vec4(world + normal * texelWorld * 1.5, 1.0);
-        vec3 ndc = lightSpace.xyz / lightSpace.w;
-        if (ndc.z < 0.0 || ndc.z > 1.0 || any(greaterThan(abs(ndc.xy), vec2(0.97))))
-            continue;
-        vec2 uv = vec2(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
-        vec2 atlasTexel = 1.0 / vec2(textureSize(shadowMap, 0));
-        float radiusTexels = clamp(0.06 / texelWorld, 1.5, 6.0);
-        vec2 inset = atlasTexel * 2.0;
-        float sum = 0.0;
-        for (int i = 0; i < 4; ++i) {
-            vec2 tap = clamp(uv + spin * kTaps[i] * radiusTexels * atlasTexel * 2.0, inset, vec2(1.0) - inset);
-            sum += step(ndc.z - 0.00005, texture(shadowMap, shadowAtlasUv(cascade, tap)).r);
-        }
-        return sum / 4.0;
-    }
-    return 1.0;
 }
 
 vec3 worldAt(vec2 uv) {
@@ -174,7 +145,8 @@ void main() {
     vec3 skyDiffuse = hasSky ? textureLod(skyMap, skyMapUv(N), max(maxMip - 1.0, 0.0)).rgb * c.sunColor.w : c.ambient.rgb;
     vec3 L = normalize(c.sun.xyz);
     float NoL = max(dot(N, L), 0.0);
-    float shadow = NoL > 0.0 ? sunShadow(p, ng) : 0.0;
+    // Use the same receiver-plane shadow comparison as opaque surfaces.
+    float shadow = NoL > 0.0 ? sampleShadow(p, max(dot(ng, L), 0.0), ng) : 0.0;
     vec3 sunLight = c.sunColor.rgb * c.sun.w * shadow;
     vec3 lit = sunLight * max(dot(ng, L), 0.0) / kPi + skyDiffuse;
 

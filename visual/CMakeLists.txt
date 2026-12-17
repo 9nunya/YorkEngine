@@ -86,6 +86,8 @@ if(BUILD_TESTING)
   add_executable(FluidRenderTest tests/fluid_render_test.cxx)
   target_link_libraries(FluidRenderTest PRIVATE YorkVisualEngine)
   add_test(NAME FluidRenderTest COMMAND FluidRenderTest)
+  add_test(NAME FluidFilmShadowTest COMMAND ${CMAKE_COMMAND} -E env YORK_FILM_SHADOW_TEST=1 $<TARGET_FILE:FluidRenderTest>)
+  set_tests_properties(FluidFilmShadowTest PROPERTIES SKIP_RETURN_CODE 77)
   set_tests_properties(FluidRenderTest PROPERTIES SKIP_RETURN_CODE 77)
   # Its anisotropy pre-pass (drop ellipsoids, GPU time) on a headless device.
   add_executable(FluidAnisotropyTest tests/fluid_anisotropy_test.cxx)
