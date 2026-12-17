@@ -27,6 +27,7 @@ namespace york::engine::physics::detail {
         // Prepared once after integration/CCD; the velocity solve only changes velocities.
         std::vector<SolverMassFrame> massFrames;
         std::vector<unsigned char> massFrameReady;
+        std::vector<std::vector<Contact>> collisionBatches;
 
         std::vector<Aabb> boxes;
         std::vector<std::span<const Aabb>> byBody;

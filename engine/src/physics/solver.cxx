@@ -281,13 +281,32 @@ namespace york::engine::physics::detail {
                 for (std::size_t index = 0; index < candidates.size(); ++index)
                     processPair(index, result);
             } else {
-                std::vector<std::vector<Contact>> perPair(candidates.size());
-                workers.parallelFor(candidates.size(), [&](std::size_t begin, std::size_t end) {
-                    for (std::size_t index = begin; index < end; ++index)
-                        processPair(index, perPair[index]);
+                // A bounded number of contiguous batches instead of one heap
+                // vector per pair. Each task writes only its own reusable
+                // buffer. Merge by batch index to retain serial contact order.
+                const std::size_t size = candidates.size();
+                const std::size_t maxBatches = static_cast<std::size_t>(workers.count()) * 8;
+                const std::size_t grain = std::max<std::size_t>(4, (size + maxBatches - 1) / maxBatches);
+                const std::size_t batchCount = (size + grain - 1) / grain;
+                auto &batches = scratch.collisionBatches;
+                if (batches.size() < batchCount)
+                    batches.resize(batchCount);
+                workers.parallelFor(batchCount, [&](std::size_t begin, std::size_t end) {
+                    for (std::size_t batch = begin; batch < end; ++batch) {
+                        auto &output = batches[batch];
+                        output.clear();
+                        const auto first = batch * grain;
+                        const auto last = std::min(first + grain, size);
+                        for (auto index = first; index < last; ++index)
+                            processPair(index, output);
+                    }
                 });
-                for (auto &pair : perPair)
-                    result.insert(result.end(), pair.begin(), pair.end());
+                std::size_t count = 0;
+                for (std::size_t batch = 0; batch < batchCount; ++batch)
+                    count += batches[batch].size();
+                result.reserve(count);
+                for (std::size_t batch = 0; batch < batchCount; ++batch)
+                    result.insert(result.end(), batches[batch].begin(), batches[batch].end());
             }
             return result;
         }
