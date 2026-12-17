@@ -180,6 +180,7 @@ namespace york::engine {
             rebuildVignettes();
         }
         if (removedRenderable) {
+            ++spatialRevision_;
             std::erase(renderOrder_, &instance);
             rebuildRenderItems();
         }
@@ -220,6 +221,7 @@ namespace york::engine {
             : nullptr;
         if (renderable == entry.renderable)
             return;
+        ++spatialRevision_;
 
         if (entry.renderable != nullptr) {
             entry.visualChanged.disconnect();
@@ -233,6 +235,12 @@ namespace york::engine {
             renderOrder_.push_back(&instance);
             resolveMaterialName(instance);
             itemByInstance_[&instance] = renderable->visualTransform();
+            // Skin and stain residency emit VisualChanged and move a mesh
+            // out of the cached cohort before the next snapshot.
+            itemByInstance_[&instance].stableSpatialBounds =
+                (entry.part && entry.part->bodyMode() == physics::BodyMode::Static) ||
+                (entry.meshPart && entry.meshPart->bodyMode() == physics::BodyMode::Static &&
+                 !entry.meshPart->skin() && entry.meshPart->stainSurface() == 0);
             entry.visualChanged = renderable->VisualChanged.connect(
                 [this, ptr = &instance] { refreshRenderable(*ptr); });
         }
@@ -244,7 +252,17 @@ namespace york::engine {
         if (found == tracked_.end() || found->second.renderable == nullptr)
             return;
         resolveMaterialName(instance);
-        itemByInstance_[&instance] = found->second.renderable->visualTransform();
+        auto next = found->second.renderable->visualTransform();
+        const auto &entry = found->second;
+        next.stableSpatialBounds = (entry.part && entry.part->bodyMode() == physics::BodyMode::Static) ||
+            (entry.meshPart && entry.meshPart->bodyMode() == physics::BodyMode::Static &&
+             !entry.meshPart->skin() && entry.meshPart->stainSurface() == 0);
+        auto &old = itemByInstance_[&instance];
+        if (next.stableSpatialBounds != old.stableSpatialBounds ||
+            (!found->second.part && (next.mesh.value == 0) != (old.mesh.value == 0)) ||
+            (next.stableSpatialBounds && (next.mesh != old.mesh || next.worldTransform != old.worldTransform)))
+            ++spatialRevision_;
+        old = next;
         rebuildRenderItems();
     }
 

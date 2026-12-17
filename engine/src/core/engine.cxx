@@ -2192,6 +2192,8 @@ namespace york::engine {
             .post = post,
             .sky = sky,
             .ui = uiService != nullptr ? &uiService->buildDrawData() : nullptr,
+            .indexedScenePrefix = sceneItems.size(),
+            .spatialRevision = visualScene_.spatialRevision(),
         };
         visualEngine_->renderFrame(frame);
         if (uiService != nullptr) uiService->frameSubmitted();
@@ -2364,6 +2366,8 @@ namespace york::engine {
         const auto &sceneVignettes = visualScene_.vignettes();
         snapshot.vignettes.assign(sceneVignettes.begin(), sceneVignettes.end());
         snapshot.camera = renderCamera;
+        snapshot.indexedScenePrefix = sceneItems.size();
+        snapshot.spatialRevision = visualScene_.spatialRevision();
         snapshot.ambientColor = hasSky ? glm::vec3{0.0f} : ambientColor_;
         snapshot.post = post;
         snapshot.sky = sky;
@@ -2393,6 +2397,8 @@ namespace york::engine {
             .post = snapshot.post,
             .sky = snapshot.sky,
             .ui = snapshot.hasUi ? &snapshot.ui : nullptr,
+            .indexedScenePrefix = snapshot.indexedScenePrefix,
+            .spatialRevision = snapshot.spatialRevision,
         };
         visualEngine_->renderFrame(frame);
     }

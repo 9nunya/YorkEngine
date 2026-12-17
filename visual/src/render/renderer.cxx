@@ -1687,24 +1687,54 @@ namespace york::render {
         }
     }
 
+    std::size_t Renderer::nonSpatialCount(std::size_t size) const {
+        if (sceneVisibility_.nodes.empty()) return size;
+        return sceneVisibility_.uncached.size() + size - sceneVisibility_.prefix;
+    }
+
+    std::size_t Renderer::nonSpatialIndex(std::size_t i) const {
+        if (sceneVisibility_.nodes.empty()) return i;
+        const auto n = sceneVisibility_.uncached.size();
+        return i < n ? sceneVisibility_.uncached[i] : sceneVisibility_.prefix + (i - n);
+    }
+
+    vk::DeviceSize Renderer::deformedOffset(uint32_t slot, std::size_t item) const {
+        if (!sceneVisibility_.nodes.empty()) {
+            const auto &offsets = indexedDeformedOffsets_[slot];
+            const auto at = offsets.find(item);
+            return at != offsets.end() ? at->second : kNoDeformation;
+        }
+        const auto &offsets = deformedRings_[slot].offsets;
+        return item < offsets.size() ? offsets[item] : kNoDeformation;
+    }
+
     void Renderer::uploadDeformedVertices(const uint32_t frameIndex, const RenderFrame &frame) {
         DeformedVertexRing &ring = deformedRings_[frameIndex];
-        ring.offsets.assign(frame.items.size(), kNoDeformation);
+        const bool indexed = !sceneVisibility_.nodes.empty();
+        auto &sparse = indexedDeformedOffsets_[frameIndex];
+        sparse.clear();
+        if (!indexed)
+            ring.offsets.assign(frame.items.size(), kNoDeformation);
+        const auto count = nonSpatialCount(frame.items.size());
         vk::DeviceSize needed = 0;
-        for (const RenderItem &item : frame.items)
+        for (std::size_t i = 0; i < count; ++i) {
+            const auto &item = frame.items[nonSpatialIndex(i)];
             if (item.visible && !item.deformedVertices.empty())
                 needed += item.deformedVertices.size_bytes();
+        }
         if (needed == 0)
             return;
         reserveRing(ring, needed);
         vk::DeviceSize offset = 0;
         auto *bytes = static_cast<std::byte *>(ring.mapped);
-        for (std::size_t index = 0; index < frame.items.size(); ++index) {
+        for (std::size_t i = 0; i < count; ++i) {
+            const auto index = nonSpatialIndex(i);
             const RenderItem &item = frame.items[index];
             if (!item.visible || item.deformedVertices.empty())
                 continue;
             std::memcpy(bytes + offset, item.deformedVertices.data(), item.deformedVertices.size_bytes());
-            ring.offsets[index] = offset;
+            if (indexed) sparse.emplace(index, offset);
+            else ring.offsets[index] = offset;
             offset += item.deformedVertices.size_bytes();
         }
     }
@@ -1713,7 +1743,9 @@ namespace york::render {
                                 const VisualAssets &assets, const RenderFrame &frame) {
         const DeformedVertexRing &ring = deformedRings_[frameIndex];
         std::vector<StainAtlases::Draw> draws;
-        for (std::size_t index = 0; index < frame.items.size(); ++index) {
+        const auto count = nonSpatialCount(frame.items.size());
+        for (std::size_t i = 0; i < count; ++i) {
+            const auto index = nonSpatialIndex(i);
             const RenderItem &item = frame.items[index];
             if (item.stainSurface == 0 || item.stainResolution == 0)
                 continue;
@@ -1730,9 +1762,10 @@ namespace york::render {
             // impacts queued until it is drawn again).
             if (item.visible) {
                 const auto &mesh = assets.mesh(item.mesh);
-                const bool deformed = index < ring.offsets.size() && ring.offsets[index] != kNoDeformation;
+                const auto offset = deformedOffset(frameIndex, index);
+                const bool deformed = offset != kNoDeformation;
                 draw.vertexBuffer = deformed ? *ring.buffer : mesh.geometry().getVertexBuffer();
-                draw.vertexOffset = deformed ? ring.offsets[index] : 0;
+                draw.vertexOffset = deformed ? offset : 0;
                 draw.indexBuffer = mesh.geometry().getIndexBuffer();
                 draw.primitives = mesh.primitives();
                 const glm::mat4 &world = item.worldTransform;
@@ -1743,6 +1776,115 @@ namespace york::render {
         }
         const double now = std::chrono::duration<double>(std::chrono::steady_clock::now() - stainClock_).count();
         stainAtlases_->record(*commandBuffer, frameIndex, draws, now);
+    }
+
+    void Renderer::SceneVisibility::update(const VisualAssets &assets, const RenderFrame &frame) {
+        cameraPrepared = false;
+        static const bool disabled = [] {
+            const auto *option = std::getenv("YORK_SCENE_BVH");
+            return option && option[0] == '0';
+        }();
+        if (disabled) return;
+        const auto activePrefix = std::min(frame.indexedScenePrefix, frame.items.size());
+        if (frame.spatialRevision == revision && prefix == activePrefix)
+            return;
+        prefix = activePrefix;
+        revision = frame.spatialRevision;
+        nodes.clear();
+        items.clear();
+        uncached.clear();
+        if (!revision || prefix < 128) return;
+        for (std::size_t i = 0; i < prefix; ++i) {
+            const RenderItem &item = frame.items[i];
+            if (!item.stableSpatialBounds || !item.deformedVertices.empty() || item.stainSurface != 0) {
+                uncached.push_back(i);
+                continue;
+            }
+            // Keep all item slots, including currently hidden objects: a
+            // visibility/material toggle does not require updating geometry.
+            const auto &mesh = assets.mesh(item.mesh);
+            const glm::vec3 size = mesh.boundsMax() - mesh.boundsMin();
+            if (!(size.x > 0 || size.y > 0 || size.z > 0)) {
+                uncached.push_back(i);
+                continue;
+            }
+            const auto &model = item.worldTransform;
+            const float scale = std::max({glm::length(glm::vec3(model[0])),
+                glm::length(glm::vec3(model[1])), glm::length(glm::vec3(model[2]))});
+            const glm::vec3 center = glm::vec3(model * glm::vec4((mesh.boundsMin() + mesh.boundsMax()) * 0.5f, 1.0f));
+            const float radius = 0.5f * glm::length(size) * scale;
+            if (!std::isfinite(center.x) || !std::isfinite(center.y) || !std::isfinite(center.z) ||
+                !std::isfinite(radius)) {
+                uncached.push_back(i);
+                continue;
+            }
+            const glm::vec3 padding = glm::vec3{radius} + (glm::abs(center) + radius + 1.0f) * 1e-5f;
+            items.push_back({center - padding, center + padding, i});
+        }
+        if (items.size() >= 128) {
+            nodes.reserve(items.size() / 2);
+            build(0, items.size());
+        }
+    }
+
+    std::size_t Renderer::SceneVisibility::build(std::size_t begin, std::size_t end) {
+        glm::vec3 lo = items[begin].lo, hi = items[begin].hi;
+        for (std::size_t i = begin + 1; i < end; ++i) {
+            lo = glm::min(lo, items[i].lo);
+            hi = glm::max(hi, items[i].hi);
+        }
+        const auto node = nodes.size();
+        nodes.push_back({lo, hi, begin, end});
+        if (end - begin > 8) {
+            const glm::vec3 size = hi - lo;
+            const int axis = size.x >= size.y && size.x >= size.z ? 0 : size.y >= size.z ? 1 : 2;
+            const auto mid = begin + (end - begin) / 2;
+            std::nth_element(items.begin() + begin, items.begin() + mid, items.begin() + end,
+                [axis](const Item &a, const Item &b) {
+                    const double x = static_cast<double>(a.lo[axis]) + a.hi[axis];
+                    const double y = static_cast<double>(b.lo[axis]) + b.hi[axis];
+                    return x == y ? a.index < b.index : x < y;
+                });
+            const auto left = build(begin, mid);
+            const auto right = build(mid, end);
+            nodes[node].left = left;
+            nodes[node].right = right;
+        }
+        return node;
+    }
+
+    void Renderer::SceneVisibility::query(std::size_t index, const glm::mat4 &clip,
+                                           std::vector<std::size_t> &out) const {
+        const auto &n = nodes[index];
+        const glm::vec3 center = (n.lo + n.hi) * 0.5f;
+        const glm::vec3 extent = (n.hi - n.lo) * 0.5f;
+        const glm::vec4 p = clip * glm::vec4{center, 1.0f};
+        const glm::vec4 r = glm::abs(clip[0]) * extent.x +
+                            glm::abs(clip[1]) * extent.y + glm::abs(clip[2]) * extent.z;
+        // Use independent clip x/y/z/w intervals, the same conservative
+        // convention as the per-object reference. In particular, no camera
+        // visibility is allowed to affect a shadow caster's eligibility.
+        if (p.x + r.x < -p.w - r.w || p.x - r.x > p.w + r.w ||
+            p.y + r.y < -p.w - r.w || p.y - r.y > p.w + r.w ||
+            p.z + r.z < 0 || p.z - r.z > p.w + r.w)
+            return;
+        if (n.left) {
+            query(n.left, clip, out);
+            query(n.right, clip, out);
+        } else {
+            for (std::size_t i = n.begin; i < n.end; ++i)
+                out.push_back(items[i].index);
+        }
+    }
+
+    void Renderer::SceneVisibility::select(const glm::mat4 &clip, std::size_t frameItems,
+                                            std::vector<std::size_t> &out) const {
+        out.clear();
+        query(0, clip, out);
+        out.insert(out.end(), uncached.begin(), uncached.end());
+        // Preserve alpha-blended order and reproducible draw order.
+        std::sort(out.begin(), out.end());
+        for (std::size_t i = prefix; i < frameItems; ++i) out.push_back(i);
     }
 
     void Renderer::drawSceneObjects(vk::raii::CommandBuffer &commandBuffer,
@@ -1782,7 +1924,22 @@ namespace york::render {
         vk::Pipeline boundPipeline{};
         vk::DescriptorSet boundMaterial{};
         vk::DescriptorSet boundStain{};
-        for (std::size_t itemIndex = 0; itemIndex < frame.items.size(); ++itemIndex) {
+        const std::vector<std::size_t> *visible = nullptr;
+        if (!sceneVisibility_.nodes.empty()) {
+            if (shadowPass) {
+                sceneVisibility_.select(cullViewProj, frame.items.size(), sceneVisibility_.shadow);
+                visible = &sceneVisibility_.shadow;
+            } else {
+                if (!sceneVisibility_.cameraPrepared) {
+                    sceneVisibility_.select(cullViewProj, frame.items.size(), sceneVisibility_.camera);
+                    sceneVisibility_.cameraPrepared = true;
+                }
+                visible = &sceneVisibility_.camera;
+            }
+        }
+        const auto candidateCount = visible ? visible->size() : frame.items.size();
+        for (std::size_t index = 0; index < candidateCount; ++index) {
+            const auto itemIndex = visible ? (*visible)[index] : index;
             const RenderItem &item = frame.items[itemIndex];
             if (!item.visible)
                 continue;
@@ -1791,7 +1948,8 @@ namespace york::render {
             const auto &geometry = mesh.geometry();
             // A skinned item draws this frame's deformed copy; the mesh's own
             // indices still apply because the vertex order is the same.
-            const bool deformed = itemIndex < ring.offsets.size() && ring.offsets[itemIndex] != kNoDeformation;
+            const auto deformation = deformedOffset(frameIndex, itemIndex);
+            const bool deformed = deformation != kNoDeformation;
 
             // World bounding sphere, shared by the frustum cull and the LOD
             // pick. A skinned item may deform past its rest bounds, so it is
@@ -1809,7 +1967,7 @@ namespace york::render {
                 continue;
 
             const vk::Buffer vertexBuffer = deformed ? *ring.buffer : geometry.getVertexBuffer();
-            const vk::DeviceSize vertexOffset = deformed ? ring.offsets[itemIndex] : 0;
+            const vk::DeviceSize vertexOffset = deformed ? deformation : 0;
             commandBuffer.bindVertexBuffers(0, vertexBuffer, vertexOffset);
             commandBuffer.bindIndexBuffer(
                 geometry.getIndexBuffer(), 0, vk::IndexType::eUint32);
@@ -2080,6 +2238,7 @@ namespace york::render {
             return;
         RenderFrame frame = input;
         applyJitter(frame);
+        sceneVisibility_.update(assets, frame);
         if (frame.lights.size() > types::kMaxFrameLights)
             throw std::length_error("render frame exceeds the supported light limit");
         // Before anything below can skip the frame, so no texture upload is lost.

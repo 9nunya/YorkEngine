@@ -208,6 +208,26 @@ namespace york::render {
 
         void createUniformResources();
         void updateFrameUniforms(uint32_t frameIndex, const RenderFrame &frame);
+        struct SceneVisibility {
+            struct Item { glm::vec3 lo, hi; std::size_t index; };
+            struct Node { glm::vec3 lo, hi; std::size_t begin, end, left{}, right{}; };
+            std::vector<Item> items;
+            std::vector<Node> nodes;
+            std::vector<std::size_t> uncached;
+            // Camera list is read by both opaque and blended passes, and
+            // every shadow cascade queries its own light-space clip volume.
+            std::vector<std::size_t> camera;
+            std::vector<std::size_t> shadow;
+            std::size_t prefix{};
+            std::uint64_t revision{};
+            bool cameraPrepared{};
+            void update(const VisualAssets &assets, const RenderFrame &frame);
+            std::size_t build(std::size_t begin, std::size_t end);
+            void query(std::size_t node, const glm::mat4 &clip, std::vector<std::size_t> &out) const;
+            void select(const glm::mat4 &clip, std::size_t frameItems, std::vector<std::size_t> &out) const;
+        };
+        // Draw calls are recorded sequentially on the render-owning thread.
+        mutable SceneVisibility sceneVisibility_;
         void recordShadowPass(vk::raii::CommandBuffer &commandBuffer,
                               uint32_t frameIndex, const VisualAssets &assets,
                               const RenderFrame &frame);
@@ -296,6 +316,10 @@ namespace york::render {
         };
         static constexpr vk::DeviceSize kNoDeformation = ~vk::DeviceSize{0};
         std::array<DeformedVertexRing, maxFramesInFlight> deformedRings_;
+        std::array<std::unordered_map<std::size_t, vk::DeviceSize>, maxFramesInFlight> indexedDeformedOffsets_;
+        [[nodiscard]] vk::DeviceSize deformedOffset(uint32_t slot, std::size_t item) const;
+        [[nodiscard]] std::size_t nonSpatialCount(std::size_t size) const;
+        [[nodiscard]] std::size_t nonSpatialIndex(std::size_t i) const;
         std::array<DeformedVertexRing, maxFramesInFlight> instanceRings_;
         // Per instanced batch of the frame being recorded: how many of its
         // transforms survived the main-camera frustum cull and were compacted

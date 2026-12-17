@@ -445,6 +445,8 @@ namespace york::engine {
         // One frame's render input, fully owned: its spans point into this
         // struct's own storage, never into live scene memory the sim mutates.
         struct FrameSnapshot {
+            std::size_t indexedScenePrefix{};
+            std::uint64_t spatialRevision{};
             bool valid{false};   // false frames (no camera / zero-size target) are skipped
             bool hasUi{false};
             render::RenderCamera camera;

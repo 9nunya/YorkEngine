@@ -31,6 +31,7 @@ namespace york::engine {
             if (renderItemsDirty_) buildRenderItems();
             return renderItems_;
         }
+        [[nodiscard]] std::uint64_t spatialRevision() const noexcept { return spatialRevision_; }
         [[nodiscard]] const std::vector<types::Light> &lights() const noexcept {
             if (lightsDirty_) buildLights();
             return lights_;
@@ -91,6 +92,7 @@ namespace york::engine {
         mutable std::vector<render::RenderItem> renderItems_;
         mutable std::vector<types::Light> lights_;
         mutable bool renderItemsDirty_{true};
+        std::uint64_t spatialRevision_{1};
         mutable bool lightsDirty_{true};
         // MeshParts with stains queued for the next frame.
         std::vector<MeshPartInstance *> stained_;
