@@ -360,6 +360,53 @@ namespace {
         check(spread[0] / spread[2] < 1.5f, "the merged drop is not roughly spherical");
     }
 
+    void testHoneyJetDoesNotSplay(compute::Context &context) {
+        MpmSolver::Settings settings;
+        settings.cellSize = 0.015f;
+        MpmSolver solver{context, settings};
+        const uint32_t honey = solver.addMaterial(fluid::Material::honey());
+        const auto params = boxed({-0.30f, 0.0f, -0.30f}, {0.30f, 1.2f, 0.30f});
+        constexpr float speed = 0.3f, radius = 0.011f;
+        const float spacing = solver.particleSpacing();
+        double nextLayer = 0.0;
+        fluid::Report report{};
+        std::size_t emitted = 0;
+        double sumRadiusSquared = 0.0;
+        std::size_t samples = 0;
+        for (int frame = 0; frame < 66; ++frame) {
+            const double t = frame * static_cast<double>(params.dt);
+            const double end = t + params.dt;
+            std::vector<fluid::EmitParticle> fresh;
+            while (nextLayer < end) {
+                const float y = 1.0f - speed * static_cast<float>(end - nextLayer);
+                for (int dz = -1; dz <= 1; ++dz)
+                    for (int dx = -1; dx <= 1; ++dx) {
+                        const float x = dx * spacing, z = dz * spacing;
+                        if (x * x + z * z <= radius * radius)
+                            fresh.push_back({glm::vec3{x, y, z}, honey, {0.0f, -speed, 0.0f}, 0.0f});
+                    }
+                nextLayer += spacing / speed;
+            }
+            emitted += fresh.size();
+            if (!fresh.empty()) solver.emit(fresh);
+            report = run(solver, params, 1);
+            if (frame < 30 || frame % 3 != 0) continue;
+            const auto particles = download(context, solver, report.particles);
+            check(finite(particles), "honey jet has NaN/inf");
+            for (const auto &p : particles) {
+                if (p.position.y < 0.20f || p.position.y > 0.55f) continue;
+                sumRadiusSquared += p.position.x * p.position.x + p.position.z * p.position.z;
+                ++samples;
+            }
+        }
+        check(report.particles == emitted, "honey jet lost particles in the closed container");
+        check(samples >= 180, "honey jet had too few samples in the falling band");
+        const double lateralRms = std::sqrt(sumRadiusSquared / samples);
+        std::cout << "honey jet: " << samples << " samples, lateral RMS "
+                  << fmt(lateralRms * 1000, 2) << " mm, " << report.particles << " particles retained\n";
+        check(lateralRms < 0.018, "honey jet splayed to more than 18 mm RMS");
+    }
+
     float settledHeight(compute::Context &context, const fluid::Material &material) {
         MpmSolver::Settings settings;
         settings.cellSize = 0.01f;
@@ -549,6 +596,7 @@ int main() {
         testDamBreak(context);
         testViscosity(context);
         testDrops(context);
+        testHoneyJetDoesNotSplay(context);
         testGelatin(context);
         testColliders(context);
         testInFlightEmits(context);
