@@ -75,14 +75,16 @@ void main() {
         radiance += (lit * maria + earthshine) * edge * ubo.moonDirection.w * 25.0 * viewTransmittance;
     }
 
+    // Derivatives must run in uniform control flow. A rare star candidate
+    // cannot rely on its quad neighbours taking the same branch.
+    float skyPixel = length(fwidth(dir));
     // Stars: one candidate per small cell of directions, twinkling.
     if (ubo.moonParams.z > 0.0 && aboveGround) {
         vec3 cell = floor(dir * 300.0);
         float chance = hash(cell);
         if (chance > 0.996) {
             vec3 starDir = normalize((cell + 0.5 + (vec3(hash(cell + 1.3), hash(cell + 2.7), hash(cell + 4.1)) - 0.5) * 0.7) / 300.0);
-            float pixel = length(fwidth(dir));
-            float shape = 1.0 - smoothstep(0.0, pixel * 1.5, distance(dir, starDir));
+            float shape = 1.0 - smoothstep(0.0, skyPixel * 1.5, distance(dir, starDir));
             float twinkle = 0.75 + 0.25 * sin(ubo.moonParams.w * (2.0 + 6.0 * hash(cell + 7.0)) + chance * 100.0);
             float brightness = pow(hash(cell + 9.0), 6.0) * 4.0 + 0.2;
             radiance += vec3(0.9, 0.95, 1.0) * shape * twinkle * brightness * ubo.moonParams.z * viewTransmittance;

@@ -10,7 +10,6 @@
 
 #include <glm/gtc/matrix_transform.hpp>
 
-#include "platform/window.hxx"
 #include "render/visual_engine.hxx"
 
 // Renders the physically based sky, clouds and fog offscreen through a real
@@ -75,14 +74,7 @@ namespace {
 
 int main() {
     try {
-        std::unique_ptr<york::platform::Window> window;
-        try {
-            window = std::make_unique<york::platform::Window>(320, 240, "AtmosphereTest", false);
-        } catch (const std::exception &error) {
-            std::cerr << "skipping, no window: " << error.what() << '\n';
-            return kSkip;
-        }
-        york::render::VisualEngine engine{*window};
+        york::render::VisualEngine engine{vk::Extent2D{256, 128}};
         try {
             engine.initialize();
         } catch (const std::exception &error) {

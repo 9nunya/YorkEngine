@@ -34,6 +34,8 @@ namespace york::render {
     class VisualEngine {
     public:
         explicit VisualEngine(platform::Window &window);
+        // Capture the regular renderer on a Vulkan device without a surface.
+        explicit VisualEngine(vk::Extent2D captureExtent);
         ~VisualEngine();
 
         VisualEngine(const VisualEngine &) = delete;
@@ -84,7 +86,7 @@ namespace york::render {
         void waitIdle() const;
 
     private:
-        platform::Window &window_;
+        platform::Window *window_{nullptr};
         Device device_;
         types::UniformRegistry uniformRegistry_{};
         RenderPipeline pipeline_;

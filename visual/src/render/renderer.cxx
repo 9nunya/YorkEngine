@@ -787,10 +787,6 @@ namespace york::render {
         writeGpuStage(commandBuffer, frameIndex, Begin);
         ++gTriangles.frames;
 
-        const auto extent = swapchain_.getExtent();
-        const vk::Image image = swapchain_.getImages()[imageIndex];
-        const vk::ImageView imageView = swapchain_.getImageViews()[imageIndex];
-
         // Stains first: every pass below may sample the atlases.
         recordStains(commandBuffer, frameIndex, assets, frame);
         gpu_markers::mark(commandBuffer, "stains");
@@ -834,6 +830,13 @@ namespace york::render {
                                       vk::AccessFlagBits::eShaderRead);
             }
 
+            if (device_.isHeadless()) {
+                commandBuffer.end();
+                return;
+            }
+            const vk::Image image = swapchain_.getImages()[imageIndex];
+            const vk::ImageView imageView = swapchain_.getImageViews()[imageIndex];
+            const auto extent = swapchain_.getExtent();
             transitionImageLayout(commandBuffer, image, vk::ImageAspectFlagBits::eColor,
                                   vk::ImageLayout::eUndefined,
                                   vk::ImageLayout::eColorAttachmentOptimal,
@@ -843,14 +846,15 @@ namespace york::render {
                                   vk::AccessFlagBits::eColorAttachmentWrite);
             recordOverlayPass(commandBuffer, frameIndex, imageView, extent);
         } else {
-            recordScenePass(commandBuffer, frameIndex, image, imageView,
+            const auto extent = swapchain_.getExtent();
+            recordScenePass(commandBuffer, frameIndex, swapchain_.getImages()[imageIndex], swapchain_.getImageViews()[imageIndex],
                             sceneExtentFor(extent), extent, *depthBuffer_, assets, frame,
                             swapchain_.supportsTransferSource());
         }
 
         // The presentation engine reads the image, so it has to be handed
         // over in the present layout before the frame is submitted.
-        transitionImageLayout(commandBuffer, image, vk::ImageAspectFlagBits::eColor,
+        transitionImageLayout(commandBuffer, swapchain_.getImages()[imageIndex], vk::ImageAspectFlagBits::eColor,
                               vk::ImageLayout::eColorAttachmentOptimal,
                               vk::ImageLayout::ePresentSrcKHR,
                               vk::PipelineStageFlagBits::eColorAttachmentOutput,
@@ -2064,6 +2068,9 @@ namespace york::render {
     }
 
     void Renderer::drawFrame(const VisualAssets &assets, const RenderFrame &input) {
+        const bool windowless = device_.isHeadless();
+        if (windowless && (!viewportExtent_ || viewportExtent_->width == 0 || viewportExtent_->height == 0))
+            return;
         RenderFrame frame = input;
         applyJitter(frame);
         if (frame.lights.size() > types::kMaxFrameLights)
@@ -2102,6 +2109,30 @@ namespace york::render {
             liquid_->retire(std::exchange(liquidFrames_[currentFrame_], 0));
             for (fluid::LiquidResult &result : liquid_->takeResults())
                 liquidResults_.push_back(std::move(result));
+        }
+        if (windowless) {
+            ++frameNumber_;
+            updateFrameUniforms(currentFrame_, frame);
+            uploadDeformedVertices(currentFrame_, frame);
+            uploadInstances(currentFrame_, assets, frame);
+            syncViewportTarget(currentFrame_);
+            const auto afterUpload = ProfClock::now();
+            recordCommandBuffer(currentFrame_, 0, assets, frame);
+            const auto afterRecord = ProfClock::now();
+            const vk::CommandBuffer commands = *commandBuffers_[currentFrame_];
+            vk::SubmitInfo submit;
+            submit.commandBufferCount = 1;
+            submit.pCommandBuffers = &commands;
+            device_.getDevice().resetFences(inFlightFence);
+            device_.getQueue().submit(submit, inFlightFence);
+            lastViewportFrame_ = currentFrame_;
+            currentFrame_ = (currentFrame_ + 1) % maxFramesInFlight;
+            if (profiler.enabled()) {
+                const auto end = ProfClock::now();
+                profiler.record(profMs(profAfterWait - profStart), 0.0, profMs(afterUpload - profAfterWait),
+                                profMs(afterRecord - afterUpload), 0.0, profMs(end - profStart));
+            }
+            return;
         }
         const vk::Semaphore imageAvailableSemaphore = *imageAvailableSemaphores_[currentFrame_];
         const auto acquireResult = swapchain_.getSwapchain().acquireNextImage(
