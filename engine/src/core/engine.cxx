@@ -802,6 +802,13 @@ namespace york::engine {
         if (initialized_)
             throw std::logic_error("the game pack must be set before the Engine is initialized");
         pack_ = std::move(pack);
+        // Packed players enqueue assets before engine initialization. Install
+        // the immutable provider before publishing any decode jobs.
+        setCookedMeshProvider([pack = pack_](std::string_view id) -> std::optional<std::string> {
+            if (const std::string *data = pack->find(std::string{pack::kMeshPrefix} + std::string{id}))
+                return *data;
+            return std::nullopt;
+        });
         if (auto *audio = getService<AudioService>())
             audio->setAssetProvider(audio::packProvider(pack_));
         if (auto *ui = getService<UiService>())
@@ -834,11 +841,6 @@ namespace york::engine {
         auto pack = pack_;
         scripting_->setBytecodeProvider([pack](std::string_view module) -> std::optional<std::string> {
             if (const std::string *data = pack->find(std::string{pack::kLuauPrefix} + std::string{module}))
-                return *data;
-            return std::nullopt;
-        });
-        setCookedMeshProvider([pack](std::string_view id) -> std::optional<std::string> {
-            if (const std::string *data = pack->find(std::string{pack::kMeshPrefix} + std::string{id}))
                 return *data;
             return std::nullopt;
         });
