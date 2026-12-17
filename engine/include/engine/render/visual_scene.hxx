@@ -32,6 +32,15 @@ namespace york::engine {
             return renderItems_;
         }
         [[nodiscard]] std::uint64_t spatialRevision() const noexcept { return spatialRevision_; }
+        [[nodiscard]] std::uint64_t packetRevision() const noexcept { return packetRevision_; }
+        [[nodiscard]] const std::vector<std::size_t> &liveDrawSlots() const noexcept {
+            if (renderItemsDirty_) buildRenderItems();
+            return liveDrawSlots_;
+        }
+        static bool usePersistentPackets() noexcept;
+        // Keeps an owned, ordered copy. The destination may have frame-only
+        // terrain from its last use; trim it and refresh only live slots.
+        void copyRenderItems(std::vector<render::RenderItem> &out, std::uint64_t &revision) const;
         [[nodiscard]] const std::vector<types::Light> &lights() const noexcept {
             if (lightsDirty_) buildLights();
             return lights_;
@@ -53,6 +62,7 @@ namespace york::engine {
             VignetteInstance *vignette{};
             Part *part{};
             MeshPartInstance *meshPart{};
+            mutable std::size_t drawSlot{static_cast<std::size_t>(-1)};
             Event<Instance *>::Connection destroying;
             Event<ClassAttribute, bool>::Connection classAttributeChanged;
             Event<>::Connection visualChanged;
@@ -61,6 +71,7 @@ namespace york::engine {
             Event<Part::Shape, Part::Shape>::Connection partShapeChanged;
             Event<PFrame, PFrame>::Connection worldPFrameChanged;
             Event<>::Connection stainsPending;
+            Event<>::Connection physicsChanged;
         };
 
         void scanExisting();
@@ -74,7 +85,7 @@ namespace york::engine {
         void refreshRenderable(Instance &instance);
         void refreshLight(Instance &instance);
         // Mark the lists stale; build* make them again when next read.
-        void rebuildRenderItems() noexcept { renderItemsDirty_ = true; }
+        void rebuildRenderItems() noexcept { renderItemsDirty_ = true; ++packetRevision_; }
         void rebuildLights() noexcept { lightsDirty_ = true; }
         void buildRenderItems() const;
         void buildLights() const;
@@ -92,6 +103,8 @@ namespace york::engine {
         mutable std::vector<render::RenderItem> renderItems_;
         mutable std::vector<types::Light> lights_;
         mutable bool renderItemsDirty_{true};
+        mutable std::vector<std::size_t> liveDrawSlots_;
+        std::uint64_t packetRevision_{1};
         std::uint64_t spatialRevision_{1};
         mutable bool lightsDirty_{true};
         // MeshParts with stains queued for the next frame.

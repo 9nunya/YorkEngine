@@ -2146,7 +2146,7 @@ namespace york::engine {
         if (graphics_ != nullptr) graphics_->constrain(post);
         const render::RenderCamera renderCamera = camera->renderCamera(aspect);
         const auto sceneItems = visualScene_.renderItems();
-        frameItems_.assign(sceneItems.begin(), sceneItems.end());
+        visualScene_.copyRenderItems(frameItems_, framePacketRevision_);
         visualScene_.takeStains(frameItems_, frameStains_);
         streamMaterials(frameItems_, renderCamera, viewportHeightPx(height));
         frameBatches_.clear();
@@ -2206,7 +2206,8 @@ namespace york::engine {
         snapshot.valid = false;
         snapshot.liquid.reset();
         snapshot.hasUi = false;
-        snapshot.items.clear();
+        // Stable entries in snapshot.items belong to this slot and can be
+        // reused even though its live backing stores are rewritten below.
         snapshot.deformedStore.clear();
         snapshot.stainImpactStore.clear();
         snapshot.batches.clear();
@@ -2227,6 +2228,10 @@ namespace york::engine {
             // Standalone player with no camera keeps the last image (skip). An
             // offscreen host still draws its overlay over an empty scene.
             if (visualEngine_->getViewportExtent()) {
+                snapshot.items.clear();
+                snapshot.indexedScenePrefix = 0;
+                snapshot.packetRevision = 0;
+                snapshot.spatialRevision = 0;
                 snapshot.ambientColor = ambientColor_;
                 if (uiService != nullptr) {
                     snapshot.ui = uiService->buildDrawData();
@@ -2251,7 +2256,7 @@ namespace york::engine {
         const render::RenderCamera renderCamera = camera->renderCamera(aspect);
 
         const auto &sceneItems = visualScene_.renderItems();
-        frameItems_.assign(sceneItems.begin(), sceneItems.end());
+        visualScene_.copyRenderItems(frameItems_, framePacketRevision_);
         visualScene_.takeStains(frameItems_, frameStains_);
         streamMaterials(frameItems_, renderCamera, viewportHeightPx(height));
         frameBatches_.clear();
@@ -2289,32 +2294,50 @@ namespace york::engine {
         // snapshot's own store (the sim worker rewrites the live deformed data
         // next frame). The store is reserved to the exact total first, so it
         // never reallocates and the spans we set below stay valid.
-        std::size_t deformedTotal = 0;
-        std::size_t impactTotal = 0;
-        for (const render::RenderItem &item : frameItems_) {
+        const auto prefix = sceneItems.size();
+        const auto revision = visualScene_.packetRevision();
+        const bool cached = VisualScene::usePersistentPackets() && snapshot.packetRevision == revision &&
+                            snapshot.indexedScenePrefix == prefix && snapshot.items.size() >= prefix;
+        if (!cached)
+            snapshot.items.assign(frameItems_.begin(), frameItems_.end());
+        else {
+            snapshot.items.resize(prefix);
+            snapshot.items.insert(snapshot.items.end(), frameItems_.begin() + prefix, frameItems_.end());
+            for (const std::size_t slot : visualScene_.liveDrawSlots())
+                snapshot.items[slot] = frameItems_[slot];
+        }
+        snapshot.packetRevision = revision;
+        const auto &live = visualScene_.liveDrawSlots();
+        // Rigid cached packets contain neither a borrowed deformation span nor
+        // frame-local stain commands. Terrain and live slots always refresh.
+        const auto count = cached ? live.size() + frameItems_.size() - prefix : frameItems_.size();
+        const auto index = [&](std::size_t i) {
+            return !cached ? i : i < live.size() ? live[i] : prefix + (i - live.size());
+        };
+        std::size_t deformedTotal = 0, impactTotal = 0;
+        for (std::size_t i = 0; i < count; ++i) {
+            const auto &item = snapshot.items[index(i)];
             deformedTotal += item.deformedVertices.size();
             impactTotal += item.stainImpacts.size();
         }
         snapshot.deformedStore.reserve(deformedTotal);
         snapshot.stainImpactStore.reserve(impactTotal);
-        snapshot.items.reserve(frameItems_.size());
-        for (render::RenderItem item : frameItems_) {
+        for (std::size_t i = 0; i < count; ++i) {
+            auto &item = snapshot.items[index(i)];
             if (!item.deformedVertices.empty()) {
-                const std::size_t offset = snapshot.deformedStore.size();
+                const auto offset = snapshot.deformedStore.size();
                 snapshot.deformedStore.insert(snapshot.deformedStore.end(),
                                               item.deformedVertices.begin(), item.deformedVertices.end());
-                item.deformedVertices = std::span<const types::Vertex>(
-                    snapshot.deformedStore.data() + offset, item.deformedVertices.size());
+                item.deformedVertices = std::span<const types::Vertex>{
+                    snapshot.deformedStore.data() + offset, item.deformedVertices.size()};
             }
-            // Stains were taken from their parts for this snapshot only.
             if (!item.stainImpacts.empty()) {
-                const std::size_t offset = snapshot.stainImpactStore.size();
+                const auto offset = snapshot.stainImpactStore.size();
                 snapshot.stainImpactStore.insert(snapshot.stainImpactStore.end(),
-                                           item.stainImpacts.begin(), item.stainImpacts.end());
-                item.stainImpacts = std::span<const render::StainImpact>(
-                    snapshot.stainImpactStore.data() + offset, item.stainImpacts.size());
+                                                 item.stainImpacts.begin(), item.stainImpacts.end());
+                item.stainImpacts = std::span<const render::StainImpact>{
+                    snapshot.stainImpactStore.data() + offset, item.stainImpacts.size()};
             }
-            snapshot.items.push_back(item);
         }
 
         // Same for instance batches: copy the transforms the Landscape keeps

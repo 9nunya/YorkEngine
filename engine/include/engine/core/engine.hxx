@@ -447,6 +447,7 @@ namespace york::engine {
         struct FrameSnapshot {
             std::size_t indexedScenePrefix{};
             std::uint64_t spatialRevision{};
+            std::uint64_t packetRevision{};
             bool valid{false};   // false frames (no camera / zero-size target) are skipped
             bool hasUi{false};
             render::RenderCamera camera;
@@ -591,6 +592,7 @@ namespace york::engine {
         // This frame's items and instanced batches: the scene's plus the
         // Landscape's (whose transforms it keeps until the next frame).
         std::vector<render::RenderItem> frameItems_;
+        std::uint64_t framePacketRevision_{};
         // The stains taken from MeshParts for the frame being built.
         std::vector<render::StainImpact> frameStains_;
         std::vector<render::InstanceBatch> frameBatches_;

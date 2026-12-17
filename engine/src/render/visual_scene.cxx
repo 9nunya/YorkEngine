@@ -1,6 +1,7 @@
 #include "engine/render/visual_scene.hxx"
 
 #include <algorithm>
+#include <cstdlib>
 #include <stdexcept>
 
 #include "engine/core/positional_instance.hxx"
@@ -46,6 +47,7 @@ namespace york::engine {
             entry.partShapeChanged.disconnect();
             entry.worldPFrameChanged.disconnect();
             entry.stainsPending.disconnect();
+            entry.physicsChanged.disconnect();
         }
     }
 
@@ -57,6 +59,26 @@ namespace york::engine {
             if (entry.part != nullptr && entry.part->shape() == shape)
                 entry.part->setResolvedMesh(mesh);
         }
+    }
+
+    bool VisualScene::usePersistentPackets() noexcept {
+        static const bool enabled = [] {
+            const auto *flag = std::getenv("YORK_FRAME_PACKET_CACHE");
+            return flag && flag[0] == '1' && flag[1] == '\0';
+        }();
+        return enabled;
+    }
+
+    void VisualScene::copyRenderItems(std::vector<render::RenderItem> &out, std::uint64_t &revision) const {
+        const auto &source = renderItems();
+        if (!usePersistentPackets() || revision != packetRevision_ || out.size() < source.size()) {
+            out.assign(source.begin(), source.end());
+            revision = packetRevision_;
+            return;
+        }
+        out.resize(source.size());
+        for (std::size_t slot : liveDrawSlots_)
+            out[slot] = source[slot];
     }
 
     void VisualScene::takeStains(const std::span<render::RenderItem> items, std::vector<render::StainImpact> &store) {
@@ -143,6 +165,21 @@ namespace york::engine {
                 queue();
         }
 
+        // Body-mode changes use PhysicsChanged, not VisualChanged. Subscribe
+        // only for typed draw packets and ignore physics edits that do not
+        // change whether this instance belongs to the static cohort.
+        if (auto *part = entry.part != nullptr ? static_cast<BasePart *>(entry.part)
+                                              : static_cast<BasePart *>(entry.meshPart)) {
+            entry.physicsChanged = part->PhysicsChanged.connect(
+                [this, part, rigid = (part->bodyMode() == physics::BodyMode::Static)]() mutable {
+                    const bool nowRigid = part->bodyMode() == physics::BodyMode::Static;
+                    if (nowRigid == rigid)
+                        return;
+                    rigid = nowRigid;
+                    refreshRenderable(*part);
+                });
+        }
+
         if (auto *positional = dynamic_cast<PositionalInstance *>(&instance)) {
             entry.worldPFrameChanged = positional->WorldPFrameChanged.connect(
                 [this, ptr = &instance](PFrame, PFrame) {
@@ -168,6 +205,7 @@ namespace york::engine {
         found->second.partShapeChanged.disconnect();
         found->second.worldPFrameChanged.disconnect();
         found->second.stainsPending.disconnect();
+        found->second.physicsChanged.disconnect();
         if (found->second.meshPart != nullptr)
             std::erase(stained_, found->second.meshPart);
 
@@ -258,12 +296,23 @@ namespace york::engine {
             (entry.meshPart && entry.meshPart->bodyMode() == physics::BodyMode::Static &&
              !entry.meshPart->skin() && entry.meshPart->stainSurface() == 0);
         auto &old = itemByInstance_[&instance];
-        if (next.stableSpatialBounds != old.stableSpatialBounds ||
-            (!found->second.part && (next.mesh.value == 0) != (old.mesh.value == 0)) ||
-            (next.stableSpatialBounds && (next.mesh != old.mesh || next.worldTransform != old.worldTransform)))
+        const bool membershipChanged = !entry.part && (next.mesh.value == 0) != (old.mesh.value == 0);
+        const bool cohortChanged = next.stableSpatialBounds != old.stableSpatialBounds;
+        const bool spatialChanged = next.stableSpatialBounds &&
+            (next.mesh != old.mesh || next.worldTransform != old.worldTransform ||
+             next.visible != old.visible || next.materialOverride != old.materialOverride);
+        if (cohortChanged || membershipChanged || spatialChanged)
             ++spatialRevision_;
+        // Color and roughness change the stable packet, but not its bounds.
+        if (spatialChanged || (next.stableSpatialBounds &&
+            (next.color != old.color || next.roughnessOverride != old.roughnessOverride)))
+            ++packetRevision_;
         old = next;
-        rebuildRenderItems();
+        if (!usePersistentPackets() || cohortChanged || membershipChanged) {
+            rebuildRenderItems();
+        } else if (!renderItemsDirty_ && entry.drawSlot < renderItems_.size()) {
+            renderItems_[entry.drawSlot] = next;
+        }
     }
 
     void VisualScene::refreshLight(Instance &instance) {
@@ -277,6 +326,7 @@ namespace york::engine {
     void VisualScene::buildRenderItems() const {
         renderItemsDirty_ = false;
         renderItems_.clear();
+        liveDrawSlots_.clear();
         renderItems_.reserve(renderOrder_.size());
         for (Instance *instance : renderOrder_) {
             const auto found = itemByInstance_.find(instance);
@@ -289,8 +339,15 @@ namespace york::engine {
             // contexts, so it is kept regardless of MeshId.
             const auto tracked = tracked_.find(instance);
             const bool isPart = tracked != tracked_.end() && tracked->second.part != nullptr;
+            if (tracked != tracked_.end())
+                tracked->second.drawSlot = static_cast<std::size_t>(-1);
             if (!isPart && found->second.mesh.value == 0)
                 continue;
+            const auto slot = renderItems_.size();
+            if (tracked != tracked_.end())
+                tracked->second.drawSlot = slot;
+            if (!found->second.stableSpatialBounds)
+                liveDrawSlots_.push_back(slot);
             renderItems_.push_back(found->second);
         }
     }

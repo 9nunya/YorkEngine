@@ -515,6 +515,105 @@ namespace {
     // Stains reach the frame through VisualScene::takeStains: attached to
     // the item for one frame, in the part's model space (Size included),
     // queued while the part is not drawn, and settable from Luau.
+    void testIncrementalDrawPackets() {
+        World world;
+        VisualScene scene{world};
+        auto rigidOwner = std::make_unique<Part>(Part::Shape::Box, glm::vec3{1.0f});
+        auto liveOwner = std::make_unique<Part>(Part::Shape::Box, glm::vec3{1.0f});
+        auto *rigid = rigidOwner.get();
+        auto *live = liveOwner.get();
+        rigid->setBodyMode(physics::BodyMode::Static);
+        live->setBodyMode(physics::BodyMode::Dynamic);
+        world.addChild(std::move(rigidOwner));
+        world.addChild(std::move(liveOwner));
+        std::vector<render::RenderItem> a, b;
+        std::uint64_t av = 0, bv = 0;
+        scene.copyRenderItems(a, av);
+        scene.copyRenderItems(b, bv);
+        check(a.size() == 2 && b.size() == 2, "two complete draw packets");
+        const auto original = scene.packetRevision();
+        a.push_back({}); // frame-only terrain suffix does not persist to next frame
+        live->setPosition({2, 0, 0});
+        scene.copyRenderItems(a, av);
+        check(a.size() == 2 && a[1].worldTransform[3].x == 2.0f, "live moved item and clipped terrain tail");
+        if (scene.usePersistentPackets())
+            check(original == scene.packetRevision(), "moving a live slot did not invalidate static packets");
+        check(b[1].worldTransform[3].x != 2.0f, "the other render slot still owns its old packet");
+        rigid->setColor({0.25f, 0.5f, 0.75f});
+        scene.copyRenderItems(b, bv);
+        check(b[0].color.r == 0.25f && b[1].worldTransform[3].x == 2.0f, "static color and latest live data publish together");
+        rigid->setPosition({3, 0, 0});
+        scene.copyRenderItems(a, av);
+        check(a[0].worldTransform[3].x == 3.0f, "moved static packet published");
+        rigid->setVisible(false);
+        scene.copyRenderItems(a, av);
+        check(!a[0].visible, "visibility toggle publishes");
+        auto third = std::make_unique<Part>(Part::Shape::Box, glm::vec3{1.0f});
+        world.addChild(std::move(third));
+        scene.copyRenderItems(b, bv);
+        check(b.size() == 3 && !b[0].visible, "appended slot resets the cached topology");
+        rigid->setRoughnessOverride(0.35f);
+        scene.copyRenderItems(a, av);
+        check(a[0].roughnessOverride == 0.35f, "static roughness publishes without relying on a bounds change");
+        live->setBodyMode(physics::BodyMode::Static);
+        scene.copyRenderItems(a, av);
+        check(a[1].stableSpatialBounds, "live-to-static cohort transition invalidates an existing slot");
+        live->setBodyMode(physics::BodyMode::Dynamic);
+        live->setPosition({4, 0, 0});
+        scene.copyRenderItems(b, bv);
+        check(!b[1].stableSpatialBounds && b[1].worldTransform[3].x == 4.0f,
+              "static-to-live cohort transition restores dynamic updates");
+        const auto removed = world.removeChild(*rigid);
+        scene.copyRenderItems(a, av);
+        check(removed && a.size() == 2 && a[0].worldTransform[3].x == 4.0f,
+              "compacted slots preserve order and live movement after a static removal");
+        rigid->setBodyMode(physics::BodyMode::Dynamic);
+        check(!rigid->PhysicsChanged.hasListeners(), "detached part no longer retains render listener");
+    }
+
+    void testDrawPacketListenerLifetime() {
+        World world;
+        auto owner = std::make_unique<Part>(Part::Shape::Box, glm::vec3{1.0f});
+        auto *part = owner.get();
+        world.addChild(std::move(owner));
+        {
+            VisualScene scene{world};
+            check(part->PhysicsChanged.hasListeners(), "tracked draw packet observes body mode");
+        }
+        part->setBodyMode(physics::BodyMode::Dynamic);
+        check(!part->PhysicsChanged.hasListeners(), "destroyed scene no longer observes part");
+    }
+
+    void benchmarkIncrementalDrawPackets(int count) {
+        World world;
+        VisualScene scene{world};
+        for (int i = 0; i < count; ++i) {
+            auto node = std::make_unique<Part>(Part::Shape::Box, glm::vec3{1.0f});
+            node->setBodyMode(physics::BodyMode::Static);
+            node->setPosition({static_cast<float>(i), 0, 0});
+            world.addChild(std::move(node));
+        }
+        auto mover = std::make_unique<Part>(Part::Shape::Box, glm::vec3{1.0f});
+        auto *live = mover.get();
+        live->setBodyMode(physics::BodyMode::Dynamic);
+        world.addChild(std::move(mover));
+        std::vector<render::RenderItem> packet;
+        std::uint64_t revision = 0;
+        scene.copyRenderItems(packet, revision);
+        using Clock = std::chrono::steady_clock;
+        const auto t0 = Clock::now();
+        int samples = 0;
+        do {
+            live->setPosition({static_cast<float>(samples % 1024), 0, 1});
+            scene.copyRenderItems(packet, revision);
+            check(packet.back().worldTransform[3].z == 1.0f, "live transform reaches packet");
+            ++samples;
+        } while (Clock::now() - t0 < std::chrono::seconds{2});
+        std::cout << "scene packet static=" << count << " live=1 cached=" << scene.usePersistentPackets()
+                  << " batch_ms=" << std::chrono::duration<double, std::milli>(Clock::now() - t0).count() / samples
+                  << " samples=" << samples << '\n';
+    }
+
     void testStains() {
         World world;
         VisualScene scene{world};
@@ -1434,6 +1533,17 @@ namespace {
 }
 
 int main(int argc, char **argv) {
+    if (const auto *bench = std::getenv("YORK_FRAME_PACKET_BENCHMARK")) {
+        try {
+            const int count = std::stoi(bench);
+            if (count < 128 || count > 100000) return 2;
+            benchmarkIncrementalDrawPackets(count);
+            return 0;
+        } catch (const std::exception &e) {
+            std::cerr << e.what() << '\n';
+            return 1;
+        }
+    }
     if (argc == 4 && std::string_view{argv[1]} == "motion") {
         try {
             return motionBench(argv[2], argv[3]);
@@ -1455,6 +1565,8 @@ int main(int argc, char **argv) {
         testCamera();
         testSinkChanges();
         testBindPose();
+        testIncrementalDrawPackets();
+        testDrawPacketListenerLifetime();
         testStains();
         testHandCurl();
         testCloth();
