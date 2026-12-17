@@ -814,7 +814,7 @@ namespace {
     // Spray alone (no bulk particle anywhere) is drawn: a mist thrown across
     // the view shows in the frames it flies through.
     void testRenderedSprayAlone() {
-        Engine engine{EngineConfig{.windowWidth = 160, .windowHeight = 90, .windowVisible = false}};
+        Engine engine{EngineConfig{.windowWidth = 160, .windowHeight = 90, .windowVisible = false, .offscreen = true}};
         engine.initialize();
         const std::string setup = engine.scripting().execute(R"luau(
             local floor = Instance.new("Part")
@@ -868,7 +868,7 @@ namespace {
     // on a 60 Hz simulation); and a render frame every second simulated one
     // (30 Hz drawing, the system stepping the undrawn frame itself).
     void testRenderedStreamStaysVisible(const int simFramesPerDraw, const int drawsPerSimFrame, const char *name) {
-        Engine engine{EngineConfig{.windowWidth = 160, .windowHeight = 90, .windowVisible = false}};
+        Engine engine{EngineConfig{.windowWidth = 160, .windowHeight = 90, .windowVisible = false, .offscreen = true}};
         engine.initialize();
         const std::string setup = engine.scripting().execute(R"luau(
             local floor = Instance.new("Part")

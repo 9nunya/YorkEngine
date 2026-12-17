@@ -92,7 +92,7 @@ namespace {
 #endif
     }
 
-    // Runs the project behind an invisible window at a fixed 60 Hz for
+    // Runs the project without a platform window at a fixed 60 Hz for
     // `seconds`, then saves the last frame. For looking at the renderer from
     // a script or an agent without putting a window on anyone's screen.
     void shotProject(const york::engine::Project &project, const fs::path &output, const float seconds,
@@ -105,6 +105,7 @@ namespace {
             .moduleRoot = project.resolve("src"),
             .fileSystemRoot = project.manifest.parent_path(),
             .windowVisible = false,
+            .offscreen = true,
             .scriptExecutionBudget = std::chrono::seconds{30},
             .shellUi = true,   // same engine services as `run`, so a shot exercises the player's startup
         }};
@@ -128,7 +129,6 @@ namespace {
             }
         const int frames = std::max(1, static_cast<int>(seconds * 60.0f));
         for (int frame = 0; frame < frames; ++frame) {
-            york::platform::Window::pollEvents();
             engine.step(1.0f / 60.0f);
             engine.render();
         }

@@ -410,6 +410,7 @@ namespace york::engine::testing {
             config.moduleRoot = setup.project.resolve("src");
             config.fileSystemRoot = setup.project.manifest.parent_path();
             config.windowVisible = setup.options.show && !config.headless;
+            config.offscreen = !setup.options.show && !config.headless;
             config.scriptExecutionBudget = std::chrono::seconds{30};
             participant.engine = std::make_unique<Engine>(std::move(config));
             Engine &engine = *participant.engine;
@@ -552,7 +553,7 @@ namespace york::engine::testing {
                 bool anyWindow = false;
                 for (const auto &participant : session.participants)
                     anyWindow = anyWindow || !participant->engine->isHeadless();
-                if (anyWindow) platform::Window::pollEvents();
+                if (options.show && anyWindow) platform::Window::pollEvents();
                 for (const auto &participant : session.participants) {
                     participant->engine->step(static_cast<float>(kFrameSeconds));
                     if (options.show && !participant->engine->isHeadless())

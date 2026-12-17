@@ -81,6 +81,8 @@ namespace york::engine {
         // False for automated runs (editor smoke test): a real swapchain,
         // nothing on screen.
         bool windowVisible{true};
+        // Render with a Vulkan device but without creating a platform window.
+        bool offscreen{false};
         // Where sound goes. An invisible window means an automated run, which
         // is always silent whatever this says.
         AudioBackend audioBackend{AudioBackend::Auto};
@@ -355,7 +357,10 @@ namespace york::engine {
         // Hosts that draw their own UI around the game (the editor) need the
         // window for input and the visual engine for render-to-texture.
         // Throw std::logic_error on a headless Engine; check isHeadless() first.
-        [[nodiscard]] platform::Window &window() { requireGpu(); return *window_; }
+        [[nodiscard]] platform::Window &window() {
+            if (!window_) throw std::logic_error("this Engine has no platform window");
+            return *window_;
+        }
         [[nodiscard]] render::VisualEngine &visualEngine() { requireGpu(); return *visualEngine_; }
         [[nodiscard]] bool isHeadless() const noexcept { return headless_; }
         // Ends run() at the next frame boundary; safe from any thread.
@@ -529,6 +534,7 @@ namespace york::engine {
         // Steps on the simulation's ticks: declared after it, destroyed before it.
         FluidSystem fluids_;
         std::unique_ptr<input::WindowInputDevice> inputDevice_;
+        std::unique_ptr<input::InputDevice> offscreenInput_;
         // Destroy scripting before the World and services it will eventually bind.
         std::vector<std::unique_ptr<Service>> services_;
         std::unique_ptr<LuauRuntime> scripting_;

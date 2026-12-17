@@ -234,19 +234,43 @@ namespace york::engine {
         simulation.setSettings(settings);
     }
 
+    namespace {
+        // Rendered tests keep game.Input bindings without a native device.
+        class OffscreenInput final : public input::InputDevice {
+        public:
+            bool isKeyDown(input::KeyCode) const override { return false; }
+            bool wasKeyPressed(input::KeyCode) const override { return false; }
+            float gamepadAxis(input::GamepadAxis) const override { return 0.0f; }
+            glm::vec2 consumeMouseDelta() override { return {}; }
+            glm::vec2 consumeScrollDelta() override { return {}; }
+            glm::vec2 mousePosition() const override { return {}; }
+            bool isMouseCaptured() const override { return behavior_ == input::MouseBehavior::LockCenter; }
+            void setMouseCaptured(bool captured) override {
+                behavior_ = captured ? input::MouseBehavior::LockCenter : input::MouseBehavior::Default;
+            }
+            input::MouseBehavior mouseBehavior() const override { return behavior_; }
+            void setMouseBehavior(input::MouseBehavior behavior) override { behavior_ = behavior; }
+        private:
+            input::MouseBehavior behavior_{input::MouseBehavior::Default};
+        };
+    }
+
     Engine::Engine(EngineConfig config)
-        : window_{config.headless ? nullptr
+        : window_{config.headless || config.offscreen ? nullptr
                       : std::make_unique<platform::Window>(config.windowWidth, config.windowHeight,
                                                            config.windowTitle, config.windowVisible)},
-          visualEngine_{config.headless ? nullptr : std::make_unique<render::VisualEngine>(*window_)},
+          visualEngine_{config.headless ? nullptr : window_ ? std::make_unique<render::VisualEngine>(*window_)
+                      : std::make_unique<render::VisualEngine>(vk::Extent2D{
+                          static_cast<std::uint32_t>(std::max(config.windowWidth, 1)),
+                          static_cast<std::uint32_t>(std::max(config.windowHeight, 1))})},
           visualScene_{world_},
           animation_{world_},
           environment_{world_},
           simulation_{world_},
           landscape_{world_, &simulation_},
           fluids_{world_, simulation_},
-          inputDevice_{config.headless ? nullptr
-                           : std::make_unique<input::WindowInputDevice>(window_->input(), window_->gamepad())},
+          inputDevice_{window_ ? std::make_unique<input::WindowInputDevice>(window_->input(), window_->gamepad()) : nullptr},
+          offscreenInput_{config.offscreen && !config.headless ? std::make_unique<OffscreenInput>() : nullptr},
           scripting_{std::make_unique<LuauRuntime>(world_, simulation_, config.scriptExecutionBudget)},
           headless_{config.headless},
           moduleRoot_{config.moduleRoot},
@@ -295,12 +319,11 @@ namespace york::engine {
 
         // A headless Engine (dedicated server) has no input, window or UI:
         // those globals are simply absent from Luau.
-        if (!headless_) {
-            addService<InputService>(*inputDevice_);
-            addService<WindowService>(*window_);
-        }
+        if (inputDevice_) addService<InputService>(*inputDevice_);
+        else if (offscreenInput_) addService<InputService>(*offscreenInput_);
+        if (window_) addService<WindowService>(*window_);
         auto &audio = addService<AudioService>(world_, AudioConfig{
-            .backend = (config.windowVisible && !config.headless) ? config.audioBackend : AudioBackend::Null});
+            .backend = (config.windowVisible && window_) ? config.audioBackend : AudioBackend::Null});
         audio.setTimeScaleProvider([this] { return simulation_.timeScale(); });
         audio.setListenerProvider([this]() -> const PositionalInstance * {
             return observer_ != nullptr ? observer_->currentCamera() : nullptr;
@@ -431,6 +454,7 @@ namespace york::engine {
         if (!graphics_->consumeChange(settings))
             return;
         float renderScale = settings.renderScale;
+        if (!window_ && renderScale <= 0.0f) renderScale = 1.0f;
         if (renderScale <= 0.0f) {
             // Auto: render at the window's size in points, not its backing
             // pixels; the tonemap upscales to the Retina framebuffer.
@@ -1655,7 +1679,7 @@ namespace york::engine {
         }
         // Kill switch: the exact pre-overlap loop, for A/B comparison and as a
         // fallback if the overlapped path ever misbehaves on a platform.
-        if (const char *serial = std::getenv("YORK_SERIAL_FRAME"); serial != nullptr && serial[0] == '1') {
+        if (const char *serial = std::getenv("YORK_SERIAL_FRAME"); !window_ || (serial && serial[0] == '1')) {
             runSerial(update);
             return;
         }
@@ -1801,7 +1825,7 @@ namespace york::engine {
         auto previous = std::chrono::steady_clock::now();
         int framesRun = 0;
         while (!quitRequested() && (frameLimit_ <= 0 || framesRun++ < frameLimit_)) {
-            platform::Window::pollEvents();
+            if (window_) platform::Window::pollEvents();
             if (quitRequested())
                 break;
 
@@ -1928,9 +1952,15 @@ namespace york::engine {
         if (target == nullptr || target->isDestroyed())
             throw std::runtime_error("there is no camera to capture from");
         if (width == 0 || height == 0) {
-            const auto [framebufferWidth, framebufferHeight] = window_->framebufferSize();
-            width = static_cast<std::uint32_t>(std::max(framebufferWidth, 1));
-            height = static_cast<std::uint32_t>(std::max(framebufferHeight, 1));
+            if (window_) {
+                const auto [framebufferWidth, framebufferHeight] = window_->framebufferSize();
+                width = static_cast<std::uint32_t>(std::max(framebufferWidth, 1));
+                height = static_cast<std::uint32_t>(std::max(framebufferHeight, 1));
+            } else {
+                const auto extent = visualEngine_->getViewportExtent().value_or(vk::Extent2D{1, 1});
+                width = extent.width;
+                height = extent.height;
+            }
         }
         constexpr std::uint32_t maxEdge = 8192;
         if (width > maxEdge || height > maxEdge)
@@ -2080,7 +2110,9 @@ namespace york::engine {
             : observer_ != nullptr ? observer_->currentCamera() : nullptr;
         applyGraphicsChanges();
         const bool hasCamera = camera != nullptr && !camera->isDestroyed();
-        const auto [width, height] = window_->framebufferSize();
+        const auto viewportSize = visualEngine_->getViewportExtent().value_or(vk::Extent2D{1, 1});
+        const auto [width, height] = window_ ? window_->framebufferSize()
+            : std::pair{static_cast<int>(viewportSize.width), static_cast<int>(viewportSize.height)};
         if (width <= 0 || height <= 0)
             return;
         auto *uiService = drawUi ? getService<UiService>() : nullptr;
@@ -2183,7 +2215,9 @@ namespace york::engine {
         const CameraInstance *camera = observer_ != nullptr ? observer_->currentCamera() : nullptr;
         applyGraphicsChanges();
         const bool hasCamera = camera != nullptr && !camera->isDestroyed();
-        const auto [width, height] = window_->framebufferSize();
+        const auto viewportSize = visualEngine_->getViewportExtent().value_or(vk::Extent2D{1, 1});
+        const auto [width, height] = window_ ? window_->framebufferSize()
+            : std::pair{static_cast<int>(viewportSize.width), static_cast<int>(viewportSize.height)};
         if (width <= 0 || height <= 0)
             return;   // zero-size target: nothing to submit this frame (matches renderWorld)
         auto *uiService = getService<UiService>();
@@ -2381,8 +2415,10 @@ namespace york::engine {
             framebufferWidth = capturedFramebufferWidth_;
             viewport = capturedViewport_;
         } else {
-            glfwGetWindowSize(window_->nativeHandle(), &windowWidth, &windowHeight);
-            framebufferWidth = window_->framebufferSize().first;
+            if (window_) {
+                glfwGetWindowSize(window_->nativeHandle(), &windowWidth, &windowHeight);
+                framebufferWidth = window_->framebufferSize().first;
+            }
             viewport = visualEngine_->getViewportExtent();
         }
         float scale = 1.0f;
@@ -2400,10 +2436,10 @@ namespace york::engine {
         }
         const bool f9 = getService<InputService>() != nullptr && getService<InputService>()->wasKeyPressed(input::KeyCode::F9);
 
-        if (!interactive) {
+        if (!interactive || !inputDevice_) {
             if (auto *shell = getService<ShellService>()) shell->update(deltaSeconds, UiInputFrame{}, f9);
             ui->layout();
-            inputDevice_->setPointerSunk(false);
+            if (inputDevice_) inputDevice_->setPointerSunk(false);
             return;
         }
         UiInputFrame frame;
