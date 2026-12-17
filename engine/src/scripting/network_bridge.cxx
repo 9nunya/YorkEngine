@@ -22,7 +22,8 @@ namespace york::engine {
         Impl(lua_State *s, NetworkService &n, Invoke i, InvokeReading r, scripting::detail::TaskScheduler &t, InstanceAccess a)
             : state{s}, net{n}, invoke{std::move(i)}, invokeReading{std::move(r)}, tasks{t}, instances{std::move(a)},
               playerAdded{std::make_shared<Signal>(s)}, playerRemoving{std::make_shared<Signal>(s)},
-              disconnected{std::make_shared<Signal>(s)} {}
+              disconnected{std::make_shared<Signal>(s)}, connected{std::make_shared<Signal>(s)},
+              connectFailed{std::make_shared<Signal>(s)} {}
 
         lua_State *state;
         NetworkService &net;
@@ -35,10 +36,12 @@ namespace york::engine {
         std::map<std::string, std::shared_ptr<Signal>> signals;   // packet name -> OnServerEvent / OnClientEvent
         std::map<std::string, int> handlers;                      // packet name -> registry ref of OnServer/ClientInvoke
         std::map<PeerId, int> playerRefs;
-        std::shared_ptr<Signal> playerAdded, playerRemoving, disconnected;
+        std::shared_ptr<Signal> playerAdded, playerRemoving, disconnected, connected, connectFailed;
         NetworkService::Config none;
         Event<PeerId, std::string>::Connection addedLink, removingLink;
         Event<std::string, bool>::Connection disconnectedLink;
+        Event<>::Connection connectedLink;
+        Event<std::string>::Connection connectFailedLink;
 
         static Impl &from(lua_State *L) { return *static_cast<Impl *>(lua_touserdata(L, lua_upvalueindex(1))); }
 
@@ -407,6 +410,14 @@ namespace york::engine {
                 dispatchSignal(*playerRemoving, invoke, [this, id](lua_State *L) { pushPlayer(L, id); return 1; }, diagnostics);
                 if (const auto it = playerRefs.find(id); it != playerRefs.end()) { lua_unref(state, it->second); playerRefs.erase(it); }
             });
+            connectedLink = net.Connected.connect([this]() {
+                dispatchSignal(*connected, invoke, [](lua_State *) { return 0; }, diagnostics);
+            });
+            connectFailedLink = net.ConnectFailed.connect([this](std::string reason) {
+                dispatchSignal(*connectFailed, invoke, [reason](lua_State *L) {
+                    lua_pushlstring(L, reason.data(), reason.size()); return 1;
+                }, diagnostics);
+            });
             disconnectedLink = net.Disconnected.connect([this](std::string reason, bool kicked) {
                 dispatchSignal(*disconnected, invoke, [reason, kicked](lua_State *L) {
                     lua_pushlstring(L, reason.data(), reason.size()); lua_pushboolean(L, kicked); return 2;
@@ -489,6 +500,50 @@ namespace york::engine {
                 lua_pushstring(S, names[static_cast<int>(from(S).net.role())]);
                 return 1;
             });
+            // ---- changing role while the game runs ----
+            // Net.ReplicateWorld(false): before the game starts, say the World is not replicated (packets only).
+            member(L, "ReplicateWorld", [](lua_State *S) {
+                const auto r = from(S).net.setReplicatesWorld(lua_toboolean(S, 1) != 0);
+                if (!r.ok) luaL_error(S, "%s", r.error.c_str());
+                return 0;
+            });
+            // Net.Host(port?, lobby?) -> ok, error. Net.Join("host[:port]") -> ok, error (then Connected or ConnectFailed).
+            member(L, "Host", [](lua_State *S) {
+                const auto port = static_cast<std::uint16_t>(std::clamp(luaL_optnumber(S, 1, 0.0), 0.0, 65535.0));
+                const auto r = from(S).net.host(port, luaL_optstring(S, 2, ""));
+                lua_pushboolean(S, r.ok);
+                if (r.ok) return 1;
+                lua_pushlstring(S, r.error.data(), r.error.size());
+                return 2;
+            });
+            member(L, "Join", [](lua_State *S) {
+                const auto r = from(S).net.join(luaL_checkstring(S, 1));
+                lua_pushboolean(S, r.ok);
+                if (r.ok) return 1;
+                lua_pushlstring(S, r.error.data(), r.error.size());
+                return 2;
+            });
+            member(L, "SetName", [](lua_State *S) { from(S).net.setPlayerName(luaL_checkstring(S, 1)); return 0; });
+            member(L, "Leave", [](lua_State *S) { from(S).net.leave(); return 0; });
+            // Net.FindHosts() asks the LAN; Net.GetHosts() is what has answered so far.
+            member(L, "FindHosts", [](lua_State *S) { lua_pushboolean(S, from(S).net.findHosts()); return 1; });
+            member(L, "GetHosts", [](lua_State *S) {
+                lua_createtable(S, 0, 0);
+                int i = 1;
+                for (const auto &host : from(S).net.hosts()) {
+                    lua_createtable(S, 0, 6);
+                    const std::string address = host.endpoint.toString();
+                    lua_pushlstring(S, host.name.data(), host.name.size()); lua_setfield(S, -2, "Name");
+                    lua_pushlstring(S, host.info.data(), host.info.size()); lua_setfield(S, -2, "Lobby");
+                    lua_pushlstring(S, address.data(), address.size()); lua_setfield(S, -2, "Address");
+                    lua_pushnumber(S, host.players); lua_setfield(S, -2, "Players");
+                    lua_pushnumber(S, host.maxPlayers); lua_setfield(S, -2, "MaxPlayers");
+                    lua_rawseti(S, -2, i++);
+                }
+                return 1;
+            });
+            // True on a client whose link to the server is up.
+            member(L, "IsLinked", [](lua_State *S) { lua_pushboolean(S, from(S).net.linked()); return 1; });
             member(L, "GetPlayers", [](lua_State *S) {
                 Impl &b = from(S);
                 lua_createtable(S, 0, 0);
@@ -553,6 +608,8 @@ namespace york::engine {
             pushSignal(L, playerAdded); lua_setfield(L, -2, "PlayerAdded");
             pushSignal(L, playerRemoving); lua_setfield(L, -2, "PlayerRemoving");
             pushSignal(L, disconnected); lua_setfield(L, -2, "Disconnected");
+            pushSignal(L, connected); lua_setfield(L, -2, "Connected");
+            pushSignal(L, connectFailed); lua_setfield(L, -2, "ConnectFailed");
             lua_setreadonly(L, -1, true);
             lua_pushvalue(L, -1);
             lua_setglobal(L, "__york_net");
@@ -577,6 +634,8 @@ namespace york::engine {
         impl_->addedLink.disconnect();
         impl_->removingLink.disconnect();
         impl_->disconnectedLink.disconnect();
+        impl_->connectedLink.disconnect();
+        impl_->connectFailedLink.disconnect();
     }
     void NetworkBridge::install() { impl_->install(); }
     std::vector<std::string> NetworkBridge::takeDiagnostics() { return std::exchange(impl_->diagnostics, {}); }

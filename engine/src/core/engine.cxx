@@ -355,6 +355,7 @@ namespace york::engine {
         }
         network_ = &addService<NetworkService>(world_, [this] { return propertyContext(); }, [this](const Instance &instance) {
             return isEngineOwned(instance) || dynamic_cast<const ScreenGui *>(&instance) != nullptr ||
+                   (network_ != nullptr && !network_->replicatesWorld()) ||   // a game that talks in packets only
                    (scripting_ != nullptr && scripting_->isClientMade(instance));   // local to this client: never replicated
         });
         network_->setLog(&debugLog_);
@@ -1989,7 +1990,7 @@ namespace york::engine {
         if (options.updateInput)
             if (auto *input = getService<InputService>()) input->update(deltaSeconds);
         // A client does not simulate the server's world; it shows what it is sent, and runs only what it owns.
-        if (options.simulate && (netConfig_.role != NetworkService::Role::Client || (network_ != nullptr && network_->ownsAnything()))) {
+        if (options.simulate && (network_ == nullptr || network_->role() != NetworkService::Role::Client || !network_->replicatesWorld() || network_->ownsAnything())) {
             const CpuSection timed{CpuFrameProfiler::Physics};
             landscape_.updateTreePhysics(deltaSeconds);
             simulation_.advance(deltaSeconds);

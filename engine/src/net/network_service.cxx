@@ -69,6 +69,8 @@ namespace york::engine {
         sealed_ = true;
     }
 
+    std::string NetworkService::gameId() const { return "york-" + hex(hashString(config_.project) ^ schemaHash_); }
+
     NetworkService::Result NetworkService::start(const Config &config, const double now) {
         if (running_) return {false, "network already started"};
         config_ = config;
@@ -76,7 +78,8 @@ namespace york::engine {
         sealPackets();
         Session::Config sc;
         // Two builds, or two games, with a different packet schema refuse each other at the handshake.
-        sc.gameId = "york-" + hex(hashString(config.project) ^ schemaHash_);
+        sc.gameId = gameId();
+        sc.info = config.lobby;
         sc.maxPeers = config.maxPlayers;
         sc.pinnedServerKey = config.pinnedServerKey;
         sc.serverSecretKey = config.serverSecret;
@@ -109,6 +112,9 @@ namespace york::engine {
 
     void NetworkService::stop(const std::string &reason) {
         if (!running_ && !session_) return;
+        if (session_ && hasServer())
+            for (const auto &[id, player] : players_)
+                if (id != localPlayer_) replicator_->removeClient(id);
         if (session_) session_->shutdown(reason);
         session_.reset();
         running_ = false;
@@ -118,6 +124,67 @@ namespace york::engine {
         localToClient_.clear();
         heldForServer_.clear();
         heldBytes_ = 0;
+    }
+
+    NetworkService::Result NetworkService::host(const std::uint16_t port, const std::string &lobby) {
+        if (!sealed_) return {false, "the network has not started yet"};
+        Config c = config_;
+        stop("restart");
+        c.role = Role::Host;
+        c.port = port == 0 ? net::kDefaultGamePort : port;
+        c.lobby = lobby;
+        return start(c, now_);
+    }
+
+    NetworkService::Result NetworkService::join(const std::string &address) {
+        if (!sealed_) return {false, "the network has not started yet"};
+        const auto colon = address.rfind(':');
+        const std::string host = colon == std::string::npos ? address : address.substr(0, colon);
+        std::uint16_t port = net::kDefaultGamePort;
+        if (colon != std::string::npos) {
+            try { port = static_cast<std::uint16_t>(std::stoi(address.substr(colon + 1))); }
+            catch (...) { return {false, "bad port in '" + address + "'"}; }
+        }
+        const auto endpoint = net::Endpoint::resolve(host.empty() ? "127.0.0.1" : host, port);
+        if (!endpoint) return {false, "cannot resolve '" + address + "'"};
+        Config c = config_;
+        stop("restart");
+        c.role = Role::Client;
+        c.server = *endpoint;
+        return start(c, now_);
+    }
+
+    void NetworkService::leave() {
+        if (!sealed_) return;
+        Config c = config_;
+        stop("left");
+        c.role = Role::Standalone;
+        (void) start(c, now_);
+    }
+
+    NetworkService::Result NetworkService::setReplicatesWorld(const bool on) {
+        if (running_) return {false, "whether the World replicates is decided before the network starts"};
+        replicateWorld_ = on;
+        return {};
+    }
+
+    bool NetworkService::findHosts() {
+        if (!sealed_) return false;
+        if (!finder_) {
+            Session::Config sc;
+            sc.gameId = gameId();
+            finder_ = std::make_unique<Session>(sc);
+        }
+        return finder_->beginDiscovery(now_);
+    }
+
+    const std::vector<net::HostInfo> &NetworkService::hosts() const noexcept {
+        static const std::vector<net::HostInfo> none;
+        return finder_ ? finder_->discovered() : none;
+    }
+
+    bool NetworkService::linked() const noexcept {
+        return session_ && session_->state() == Session::State::Connected;
     }
 
     void NetworkService::reset() {
@@ -453,6 +520,7 @@ namespace york::engine {
                         replicator_->addClient(event->peer);
                     } else {
                         localPlayer_ = session_->localPeer();
+                        Connected.fire();
                         for (auto &held : heldForServer_) session_->send(kServerPeer, held.bytes, held.reliable);
                         heldForServer_.clear();
                         heldBytes_ = 0;
@@ -491,6 +559,7 @@ namespace york::engine {
         if (!running_ && !(session_ != nullptr)) return;
         now_ = now;
         replicator_->setClock(now);
+        if (finder_) finder_->update(now);
         if (session_) pumpSession(now);
         // The local player's half of the conversation, through the same decode path.
         for (int guard = 0; guard < 4096 && !localToServer_.empty(); ++guard) {

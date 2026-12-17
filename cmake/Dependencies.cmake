@@ -177,6 +177,8 @@ else()
     set(SHADERC_SKIP_COPYRIGHT_CHECK ON CACHE BOOL "" FORCE)
     set(SHADERC_ENABLE_WERROR_COMPILE OFF CACHE BOOL "" FORCE)
     set(SHADERC_ENABLE_HLSL OFF CACHE BOOL "" FORCE)
+    # MSVC: link the dynamic CRT like the rest of the engine (/MD), not /MT.
+    set(SHADERC_ENABLE_SHARED_CRT ON CACHE BOOL "" FORCE)
     set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
 
     # SHADERC_SKIP_INSTALL stays off on purpose: it also switches off the
@@ -196,6 +198,11 @@ else()
     if(NOT TARGET shaderc_combined)
         message(FATAL_ERROR "YorkEngine: the shaderc source build produced no shaderc_combined target")
     endif()
+
+    # Upstream's shaderc_combined carries no include directory; the public
+    # header lives in libshaderc/include.
+    target_include_directories(shaderc_combined SYSTEM INTERFACE
+        "${shaderc_SOURCE_DIR}/libshaderc/include")
 
     add_library(shaderc::shaderc_combined ALIAS shaderc_combined)
 endif()

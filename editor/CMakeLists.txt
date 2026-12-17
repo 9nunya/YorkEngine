@@ -48,7 +48,7 @@ else()
   include(ExternalProject)
   set(YORK_PLAYER_SOURCE_ARGS "")
   foreach(dependency volk york_fastgltf york_meshoptimizer york_draco york_stb_image_source york_luau
-                     york_miniaudio york_glfw york_glm vulkan_hpp shaderc)
+                     york_miniaudio york_glfw york_glm vulkan_hpp shaderc york_monocypher york_lz4)
     FetchContent_GetProperties(${dependency})
     if(${dependency}_POPULATED)
       string(TOUPPER "${dependency}" upper)

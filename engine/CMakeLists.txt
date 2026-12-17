@@ -85,6 +85,10 @@ else()
   set(YORK_SIMDJSON_TARGET fastgltf::simdjson)
 endif()
 target_link_libraries(YorkEngineLayer PUBLIC York::VisualEngine PRIVATE Threads::Threads Luau.VM Luau.Compiler ${YORK_SIMDJSON_TARGET} york_miniaudio ${CMAKE_DL_LIBS} york_stb_image york_netlibs)
+if(WIN32)
+  # Sockets (udp_socket) and the OS random source (crypto) live in these.
+  target_link_libraries(YorkEngineLayer PUBLIC ws2_32 bcrypt iphlpapi)
+endif()
 
 if(BUILD_TESTING)
   add_executable(ReplicationTest tests/replication_test.cxx)

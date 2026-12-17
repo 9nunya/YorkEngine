@@ -331,9 +331,27 @@ declare extern type NetworkService with
     GetNetworkOwner: (self: NetworkService, instance: any) -> NetPlayer?
     -- True on the owning client (and for the host's own player); on a server, true if the host owns it.
     IsNetworkOwner: (self: NetworkService, instance: any) -> boolean
+    -- Before the game starts: true (the default) replicates the World to clients; false leaves it local, so
+    -- the game talks in packets alone and every process simulates what its own scripts made.
+    ReplicateWorld: (on: boolean) -> ()
+    -- Changing role while the game runs (a menu's Host / Join / Leave). Each drops the current link first.
+    -- Host(port?, lobby?): this process becomes the server and a player; `lobby` is shown to FindHosts.
+    Host: (port: number?, lobby: string?) -> (boolean, string?)
+    -- Join("host[:port]"): returns at once; Connected or ConnectFailed follows.
+    Join: (address: string) -> (boolean, string?)
+    -- The name the next Host or Join goes by.
+    SetName: (name: string) -> ()
+    -- Back to single player.
+    Leave: () -> ()
+    -- Asks the LAN for hosts of this game; GetHosts is what has answered so far (a moment later).
+    FindHosts: () -> boolean
+    GetHosts: () -> { { Name: string, Lobby: string, Address: string, Players: number, MaxPlayers: number } }
+    IsLinked: () -> boolean
     read PlayerAdded: NetSignal
     read PlayerRemoving: NetSignal
     read Disconnected: NetSignal
+    read Connected: NetSignal
+    read ConnectFailed: NetSignal
 end
 
 declare extern type GraphicsService with

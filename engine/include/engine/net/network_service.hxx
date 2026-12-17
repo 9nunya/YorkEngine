@@ -52,6 +52,7 @@ namespace york::engine {
             float streamExit{360.0f};
             float replicationHz{20.0f};
             bool lanDiscovery{true};
+            std::string lobby;              // Host: shown to LAN discovery (HostInfo::info), to tell games apart
             std::optional<std::array<std::uint8_t, 32>> serverSecret;     // Server/Host: a stored identity
             std::optional<std::array<std::uint8_t, 32>> pinnedServerKey;  // Client: refuse any other server
         };
@@ -75,6 +76,22 @@ namespace york::engine {
         // Forgets every packet definition too, for a restarted game (editor Play, Stop, Play).
         void reset();
         [[nodiscard]] bool running() const noexcept { return running_; }
+        // ---- changing role while the game runs (a menu's Host / Join / Leave) ---------------------
+        // Packets keep their definitions; the World is not replicated (see replicateWorld), so a game that
+        // uses these talks in packets. Each stops the current link first. Join returns at once; the
+        // result is Connected or ConnectFailed.
+        Result host(std::uint16_t port, const std::string &lobby);
+        Result join(const std::string &address);
+        // The name the next Host or Join goes by (the first is --name or "Player").
+        void setPlayerName(std::string name) { config_.playerName = std::move(name); }
+        void leave();
+        // Before start only: whether the World is replicated at all (default yes).
+        Result setReplicatesWorld(bool on);
+        [[nodiscard]] bool replicatesWorld() const noexcept { return replicateWorld_; }
+        // Looks for hosts of this game on the LAN; the answers collect over the next moments.
+        bool findHosts();
+        [[nodiscard]] const std::vector<net::HostInfo> &hosts() const noexcept;
+        [[nodiscard]] bool linked() const noexcept;   // a client's link to its server is up
         // Receives and dispatches everything due; call once per frame before scripts.
         void update(double now);
         // The server's public key (hex), for clients to pin; empty until the network has started as a server.
@@ -124,6 +141,7 @@ namespace york::engine {
         Event<net::PeerId, std::string> PlayerRemoving;   // id, reason
         Event<std::string, bool> Disconnected;            // reason, kicked (client side)
         Event<std::string> ConnectFailed;                 // reason (client side)
+        Event<> Connected;                                // the link to the server is up (client side)
         Event<std::string> Failure;                       // errors worth showing the player
 
         [[nodiscard]] net::Replicator &replicator() noexcept { return *replicator_; }
@@ -162,9 +180,14 @@ namespace york::engine {
         std::vector<PacketDef> packets_;
         std::map<std::string, int> byName_;
         bool sealed_{false}, running_{false};
+        // False: nothing in the World is replicated; the game talks in packets alone and every process
+        // simulates what its own scripts made. Decided before start, and kept across role changes.
+        bool replicateWorld_{true};
         std::uint64_t schemaHash_{0};
         std::unique_ptr<net::Replicator> replicator_;
         std::unique_ptr<net::Session> session_;
+        std::unique_ptr<net::Session> finder_;   // LAN discovery while there is no link to ask with
+        [[nodiscard]] std::string gameId() const;
         std::map<net::PeerId, Player> players_;
         // Who the instance codec should treat the other end of a message as. A client that lives in
         // this process (Standalone, Host) is the local player, whatever peer id the wire gave the sender.
