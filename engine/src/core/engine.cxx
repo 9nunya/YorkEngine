@@ -234,19 +234,43 @@ namespace york::engine {
         simulation.setSettings(settings);
     }
 
+    namespace {
+        // Rendered tests keep game.Input bindings without a native device.
+        class OffscreenInput final : public input::InputDevice {
+        public:
+            bool isKeyDown(input::KeyCode) const override { return false; }
+            bool wasKeyPressed(input::KeyCode) const override { return false; }
+            float gamepadAxis(input::GamepadAxis) const override { return 0.0f; }
+            glm::vec2 consumeMouseDelta() override { return {}; }
+            glm::vec2 consumeScrollDelta() override { return {}; }
+            glm::vec2 mousePosition() const override { return {}; }
+            bool isMouseCaptured() const override { return behavior_ == input::MouseBehavior::LockCenter; }
+            void setMouseCaptured(bool captured) override {
+                behavior_ = captured ? input::MouseBehavior::LockCenter : input::MouseBehavior::Default;
+            }
+            input::MouseBehavior mouseBehavior() const override { return behavior_; }
+            void setMouseBehavior(input::MouseBehavior behavior) override { behavior_ = behavior; }
+        private:
+            input::MouseBehavior behavior_{input::MouseBehavior::Default};
+        };
+    }
+
     Engine::Engine(EngineConfig config)
-        : window_{config.headless ? nullptr
+        : window_{config.headless || config.offscreen ? nullptr
                       : std::make_unique<platform::Window>(config.windowWidth, config.windowHeight,
                                                            config.windowTitle, config.windowVisible)},
-          visualEngine_{config.headless ? nullptr : std::make_unique<render::VisualEngine>(*window_)},
+          visualEngine_{config.headless ? nullptr : window_ ? std::make_unique<render::VisualEngine>(*window_)
+                      : std::make_unique<render::VisualEngine>(vk::Extent2D{
+                          static_cast<std::uint32_t>(std::max(config.windowWidth, 1)),
+                          static_cast<std::uint32_t>(std::max(config.windowHeight, 1))})},
           visualScene_{world_},
           animation_{world_},
           environment_{world_},
           simulation_{world_},
           landscape_{world_, &simulation_},
           fluids_{world_, simulation_},
-          inputDevice_{config.headless ? nullptr
-                           : std::make_unique<input::WindowInputDevice>(window_->input(), window_->gamepad())},
+          inputDevice_{window_ ? std::make_unique<input::WindowInputDevice>(window_->input(), window_->gamepad()) : nullptr},
+          offscreenInput_{config.offscreen && !config.headless ? std::make_unique<OffscreenInput>() : nullptr},
           scripting_{std::make_unique<LuauRuntime>(world_, simulation_, config.scriptExecutionBudget)},
           headless_{config.headless},
           moduleRoot_{config.moduleRoot},
@@ -295,12 +319,11 @@ namespace york::engine {
 
         // A headless Engine (dedicated server) has no input, window or UI:
         // those globals are simply absent from Luau.
-        if (!headless_) {
-            addService<InputService>(*inputDevice_);
-            addService<WindowService>(*window_);
-        }
+        if (inputDevice_) addService<InputService>(*inputDevice_);
+        else if (offscreenInput_) addService<InputService>(*offscreenInput_);
+        if (window_) addService<WindowService>(*window_);
         auto &audio = addService<AudioService>(world_, AudioConfig{
-            .backend = (config.windowVisible && !config.headless) ? config.audioBackend : AudioBackend::Null});
+            .backend = (config.windowVisible && window_) ? config.audioBackend : AudioBackend::Null});
         audio.setTimeScaleProvider([this] { return simulation_.timeScale(); });
         audio.setListenerProvider([this]() -> const PositionalInstance * {
             return observer_ != nullptr ? observer_->currentCamera() : nullptr;
@@ -432,6 +455,7 @@ namespace york::engine {
         if (!graphics_->consumeChange(settings))
             return;
         float renderScale = settings.renderScale;
+        if (!window_ && renderScale <= 0.0f) renderScale = 1.0f;
         if (renderScale <= 0.0f) {
             // Auto: render at the window's size in points, not its backing
             // pixels; the tonemap upscales to the Retina framebuffer.
@@ -1656,7 +1680,7 @@ namespace york::engine {
         }
         // Kill switch: the exact pre-overlap loop, for A/B comparison and as a
         // fallback if the overlapped path ever misbehaves on a platform.
-        if (const char *serial = std::getenv("YORK_SERIAL_FRAME"); serial != nullptr && serial[0] == '1') {
+        if (const char *serial = std::getenv("YORK_SERIAL_FRAME"); !window_ || (serial && serial[0] == '1')) {
             runSerial(update);
             return;
         }
@@ -1802,7 +1826,7 @@ namespace york::engine {
         auto previous = std::chrono::steady_clock::now();
         int framesRun = 0;
         while (!quitRequested() && (frameLimit_ <= 0 || framesRun++ < frameLimit_)) {
-            platform::Window::pollEvents();
+            if (window_) platform::Window::pollEvents();
             if (quitRequested())
                 break;
 
@@ -1929,9 +1953,15 @@ namespace york::engine {
         if (target == nullptr || target->isDestroyed())
             throw std::runtime_error("there is no camera to capture from");
         if (width == 0 || height == 0) {
-            const auto [framebufferWidth, framebufferHeight] = window_->framebufferSize();
-            width = static_cast<std::uint32_t>(std::max(framebufferWidth, 1));
-            height = static_cast<std::uint32_t>(std::max(framebufferHeight, 1));
+            if (window_) {
+                const auto [framebufferWidth, framebufferHeight] = window_->framebufferSize();
+                width = static_cast<std::uint32_t>(std::max(framebufferWidth, 1));
+                height = static_cast<std::uint32_t>(std::max(framebufferHeight, 1));
+            } else {
+                const auto extent = visualEngine_->getViewportExtent().value_or(vk::Extent2D{1, 1});
+                width = extent.width;
+                height = extent.height;
+            }
         }
         constexpr std::uint32_t maxEdge = 8192;
         if (width > maxEdge || height > maxEdge)
@@ -2081,7 +2111,9 @@ namespace york::engine {
             : observer_ != nullptr ? observer_->currentCamera() : nullptr;
         applyGraphicsChanges();
         const bool hasCamera = camera != nullptr && !camera->isDestroyed();
-        const auto [width, height] = window_->framebufferSize();
+        const auto viewportSize = visualEngine_->getViewportExtent().value_or(vk::Extent2D{1, 1});
+        const auto [width, height] = window_ ? window_->framebufferSize()
+            : std::pair{static_cast<int>(viewportSize.width), static_cast<int>(viewportSize.height)};
         if (width <= 0 || height <= 0)
             return;
         auto *uiService = drawUi ? getService<UiService>() : nullptr;
@@ -2115,7 +2147,7 @@ namespace york::engine {
         if (graphics_ != nullptr) graphics_->constrain(post);
         const render::RenderCamera renderCamera = camera->renderCamera(aspect);
         const auto sceneItems = visualScene_.renderItems();
-        frameItems_.assign(sceneItems.begin(), sceneItems.end());
+        visualScene_.copyRenderItems(frameItems_, framePacketRevision_);
         visualScene_.takeStains(frameItems_, frameStains_);
         streamMaterials(frameItems_, renderCamera, viewportHeightPx(height));
         frameBatches_.clear();
@@ -2161,6 +2193,8 @@ namespace york::engine {
             .post = post,
             .sky = sky,
             .ui = uiService != nullptr ? &uiService->buildDrawData() : nullptr,
+            .indexedScenePrefix = sceneItems.size(),
+            .spatialRevision = visualScene_.spatialRevision(),
         };
         visualEngine_->renderFrame(frame);
         if (uiService != nullptr) uiService->frameSubmitted();
@@ -2173,7 +2207,8 @@ namespace york::engine {
         snapshot.valid = false;
         snapshot.liquid.reset();
         snapshot.hasUi = false;
-        snapshot.items.clear();
+        // Stable entries in snapshot.items belong to this slot and can be
+        // reused even though its live backing stores are rewritten below.
         snapshot.deformedStore.clear();
         snapshot.stainImpactStore.clear();
         snapshot.batches.clear();
@@ -2184,7 +2219,9 @@ namespace york::engine {
         const CameraInstance *camera = observer_ != nullptr ? observer_->currentCamera() : nullptr;
         applyGraphicsChanges();
         const bool hasCamera = camera != nullptr && !camera->isDestroyed();
-        const auto [width, height] = window_->framebufferSize();
+        const auto viewportSize = visualEngine_->getViewportExtent().value_or(vk::Extent2D{1, 1});
+        const auto [width, height] = window_ ? window_->framebufferSize()
+            : std::pair{static_cast<int>(viewportSize.width), static_cast<int>(viewportSize.height)};
         if (width <= 0 || height <= 0)
             return;   // zero-size target: nothing to submit this frame (matches renderWorld)
         auto *uiService = getService<UiService>();
@@ -2192,6 +2229,10 @@ namespace york::engine {
             // Standalone player with no camera keeps the last image (skip). An
             // offscreen host still draws its overlay over an empty scene.
             if (visualEngine_->getViewportExtent()) {
+                snapshot.items.clear();
+                snapshot.indexedScenePrefix = 0;
+                snapshot.packetRevision = 0;
+                snapshot.spatialRevision = 0;
                 snapshot.ambientColor = ambientColor_;
                 if (uiService != nullptr) {
                     snapshot.ui = uiService->buildDrawData();
@@ -2216,7 +2257,7 @@ namespace york::engine {
         const render::RenderCamera renderCamera = camera->renderCamera(aspect);
 
         const auto &sceneItems = visualScene_.renderItems();
-        frameItems_.assign(sceneItems.begin(), sceneItems.end());
+        visualScene_.copyRenderItems(frameItems_, framePacketRevision_);
         visualScene_.takeStains(frameItems_, frameStains_);
         streamMaterials(frameItems_, renderCamera, viewportHeightPx(height));
         frameBatches_.clear();
@@ -2254,32 +2295,50 @@ namespace york::engine {
         // snapshot's own store (the sim worker rewrites the live deformed data
         // next frame). The store is reserved to the exact total first, so it
         // never reallocates and the spans we set below stay valid.
-        std::size_t deformedTotal = 0;
-        std::size_t impactTotal = 0;
-        for (const render::RenderItem &item : frameItems_) {
+        const auto prefix = sceneItems.size();
+        const auto revision = visualScene_.packetRevision();
+        const bool cached = VisualScene::usePersistentPackets() && snapshot.packetRevision == revision &&
+                            snapshot.indexedScenePrefix == prefix && snapshot.items.size() >= prefix;
+        if (!cached)
+            snapshot.items.assign(frameItems_.begin(), frameItems_.end());
+        else {
+            snapshot.items.resize(prefix);
+            snapshot.items.insert(snapshot.items.end(), frameItems_.begin() + prefix, frameItems_.end());
+            for (const std::size_t slot : visualScene_.liveDrawSlots())
+                snapshot.items[slot] = frameItems_[slot];
+        }
+        snapshot.packetRevision = revision;
+        const auto &live = visualScene_.liveDrawSlots();
+        // Rigid cached packets contain neither a borrowed deformation span nor
+        // frame-local stain commands. Terrain and live slots always refresh.
+        const auto count = cached ? live.size() + frameItems_.size() - prefix : frameItems_.size();
+        const auto index = [&](std::size_t i) {
+            return !cached ? i : i < live.size() ? live[i] : prefix + (i - live.size());
+        };
+        std::size_t deformedTotal = 0, impactTotal = 0;
+        for (std::size_t i = 0; i < count; ++i) {
+            const auto &item = snapshot.items[index(i)];
             deformedTotal += item.deformedVertices.size();
             impactTotal += item.stainImpacts.size();
         }
         snapshot.deformedStore.reserve(deformedTotal);
         snapshot.stainImpactStore.reserve(impactTotal);
-        snapshot.items.reserve(frameItems_.size());
-        for (render::RenderItem item : frameItems_) {
+        for (std::size_t i = 0; i < count; ++i) {
+            auto &item = snapshot.items[index(i)];
             if (!item.deformedVertices.empty()) {
-                const std::size_t offset = snapshot.deformedStore.size();
+                const auto offset = snapshot.deformedStore.size();
                 snapshot.deformedStore.insert(snapshot.deformedStore.end(),
                                               item.deformedVertices.begin(), item.deformedVertices.end());
-                item.deformedVertices = std::span<const types::Vertex>(
-                    snapshot.deformedStore.data() + offset, item.deformedVertices.size());
+                item.deformedVertices = std::span<const types::Vertex>{
+                    snapshot.deformedStore.data() + offset, item.deformedVertices.size()};
             }
-            // Stains were taken from their parts for this snapshot only.
             if (!item.stainImpacts.empty()) {
-                const std::size_t offset = snapshot.stainImpactStore.size();
+                const auto offset = snapshot.stainImpactStore.size();
                 snapshot.stainImpactStore.insert(snapshot.stainImpactStore.end(),
-                                           item.stainImpacts.begin(), item.stainImpacts.end());
-                item.stainImpacts = std::span<const render::StainImpact>(
-                    snapshot.stainImpactStore.data() + offset, item.stainImpacts.size());
+                                                 item.stainImpacts.begin(), item.stainImpacts.end());
+                item.stainImpacts = std::span<const render::StainImpact>{
+                    snapshot.stainImpactStore.data() + offset, item.stainImpacts.size()};
             }
-            snapshot.items.push_back(item);
         }
 
         // Same for instance batches: copy the transforms the Landscape keeps
@@ -2331,6 +2390,8 @@ namespace york::engine {
         const auto &sceneVignettes = visualScene_.vignettes();
         snapshot.vignettes.assign(sceneVignettes.begin(), sceneVignettes.end());
         snapshot.camera = renderCamera;
+        snapshot.indexedScenePrefix = sceneItems.size();
+        snapshot.spatialRevision = visualScene_.spatialRevision();
         snapshot.ambientColor = hasSky ? glm::vec3{0.0f} : ambientColor_;
         snapshot.post = post;
         snapshot.sky = sky;
@@ -2360,6 +2421,8 @@ namespace york::engine {
             .post = snapshot.post,
             .sky = snapshot.sky,
             .ui = snapshot.hasUi ? &snapshot.ui : nullptr,
+            .indexedScenePrefix = snapshot.indexedScenePrefix,
+            .spatialRevision = snapshot.spatialRevision,
         };
         visualEngine_->renderFrame(frame);
     }
@@ -2382,8 +2445,10 @@ namespace york::engine {
             framebufferWidth = capturedFramebufferWidth_;
             viewport = capturedViewport_;
         } else {
-            glfwGetWindowSize(window_->nativeHandle(), &windowWidth, &windowHeight);
-            framebufferWidth = window_->framebufferSize().first;
+            if (window_) {
+                glfwGetWindowSize(window_->nativeHandle(), &windowWidth, &windowHeight);
+                framebufferWidth = window_->framebufferSize().first;
+            }
             viewport = visualEngine_->getViewportExtent();
         }
         float scale = 1.0f;
@@ -2401,10 +2466,10 @@ namespace york::engine {
         }
         const bool f9 = getService<InputService>() != nullptr && getService<InputService>()->wasKeyPressed(input::KeyCode::F9);
 
-        if (!interactive) {
+        if (!interactive || !inputDevice_) {
             if (auto *shell = getService<ShellService>()) shell->update(deltaSeconds, UiInputFrame{}, f9);
             ui->layout();
-            inputDevice_->setPointerSunk(false);
+            if (inputDevice_) inputDevice_->setPointerSunk(false);
             return;
         }
         UiInputFrame frame;

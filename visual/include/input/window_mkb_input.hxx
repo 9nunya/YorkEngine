@@ -7,6 +7,7 @@
 
 #include <glm/vec2.hpp>
 
+#include <atomic>
 #include <string>
 #include <unordered_set>
 #include <vector>
@@ -48,7 +49,7 @@ namespace york::input {
         [[nodiscard]] bool isWindowFocused() const
             { return windowFocused_; };
         [[nodiscard]] bool isMouseLocked() const
-            { return isMouseLocked_; };
+            { return requestedMode_.load() == CursorMode::Center; }
 
         void setMouseLocked(bool lock);
 
@@ -59,7 +60,7 @@ namespace york::input {
         // recent call wins.
         void setMouseLockedInPlace(bool lock);
         [[nodiscard]] bool isMouseLockedInPlace() const
-            { return lockedInPlace_; }
+            { return requestedMode_.load() == CursorMode::InPlace; }
 
         // Text typed this frame (codepoints) and the GLFW keys pressed or
         // auto-repeated this frame, in order, for text entry. Both are
@@ -73,8 +74,11 @@ namespace york::input {
         friend void beginInputFrame();
 
         void beginFrame();
-        // Applies the GLFW cursor and raw-motion modes for the current lock state.
+        enum class CursorMode { Free, Center, InPlace };
+        // Requested by Lua on the simulation/boot worker. GLFW and its
+        // callbacks stay on the window-owning thread at the event pump.
         void applyCursorMode();
+        void rebaseCursor();
 
         static void keyCallback(
             GLFWwindow *window,
@@ -108,14 +112,13 @@ namespace york::input {
         // mousePosition_ while locked in place, where that stays pinned.
         glm::vec2 lastCursorPosition_{};
         glm::vec2 lockAnchor_{};
-        // Cursor callbacks before the first one (or after a focus loss / lock
-        // toggle) only re-anchor mousePosition_; they emit no delta, so the
-        // camera never jumps by (0,0) -> cursor or by a gap while unfocused.
+        // Seeded from GLFW's cursor/virtual cursor after a mode transition,
+        // so the first real movement is measured rather than discarded.
         bool hasMousePosition_{false};
         glm::vec2 mouseDeltaAccumulator_{};
         glm::vec2 scrollAccumulator_{};
-        bool isMouseLocked_{false};
-        bool lockedInPlace_{false};
+        std::atomic<CursorMode> requestedMode_{CursorMode::Free};
+        CursorMode appliedMode_{CursorMode::Free};
         bool windowFocused_{false};
         std::unordered_set<int> heldKeys_{};
         std::unordered_set<int> heldMouseButtons_{};

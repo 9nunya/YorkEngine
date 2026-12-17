@@ -47,6 +47,119 @@ namespace york::engine::physics::detail {
         }, collider.geometry);
     }
 
+    namespace {
+        Aabb boxUnion(const Aabb &a, const Aabb &b) {
+            return {glm::min(a.minimum, b.minimum), glm::max(a.maximum, b.maximum)};
+        }
+
+        Aabb combine(std::span<const Aabb> boxes) {
+            Aabb combined = boxes.front();
+            for (const Aabb &box : boxes.subspan(1))
+                combined = boxUnion(combined, box);
+            return combined;
+        }
+    }
+
+    void StaticBroadphase::refresh(std::span<RigidBody *const> bodies,
+                                  std::span<const std::span<const Aabb>> colliderBounds) {
+        // Dynamic-heavy scenes retain the existing SIMD sweep. Count enough
+        // statics to decide before copying or combining any collider bounds.
+        const std::size_t fixedCount = static_cast<std::size_t>(std::count_if(bodies.begin(), bodies.end(),
+            [](const RigidBody *body) { return body->mode == BodyMode::Static && !body->colliders.empty(); }));
+        if (fixedCount <= 64 || fixedCount <= bodies.size() / 2) {
+            nodes_.clear();
+            fixed_.clear();
+            return;
+        }
+        bool changed = fixed_.size() != fixedCount;
+        snapshot_.clear();
+        snapshot_.reserve(fixedCount);
+        moving_.clear();
+        for (std::size_t i = 0; i < bodies.size(); ++i) {
+            const auto boxes = colliderBounds[i];
+            if (boxes.empty()) continue;
+            if (bodies[i]->mode != BodyMode::Static) {
+                moving_.push_back({{}, i});
+                continue;
+            }
+            const auto box = combine(boxes);
+            if (!changed) {
+                const auto &old = fixed_[snapshot_.size()];
+                changed = old.index != i || old.box.minimum != box.minimum || old.box.maximum != box.maximum;
+            }
+            snapshot_.push_back({box, i});
+        }
+        if (!changed) return;
+        fixed_.swap(snapshot_);
+        partitions_ = fixed_;
+        nodes_.clear();
+        nodes_.reserve(partitions_.size());
+        build(0, partitions_.size());
+    }
+
+    std::size_t StaticBroadphase::build(std::size_t begin, std::size_t end) {
+        Aabb box = partitions_[begin].box;
+        for (std::size_t i = begin + 1; i < end; ++i)
+            box = boxUnion(box, partitions_[i].box);
+        const auto index = nodes_.size();
+        nodes_.push_back({box, begin, end});
+        if (end - begin > 8) {
+            const glm::vec3 extent = box.maximum - box.minimum;
+            const int axis = extent.x >= extent.y && extent.x >= extent.z ? 0 : extent.y >= extent.z ? 1 : 2;
+            const auto mid = begin + (end - begin) / 2;
+            std::nth_element(partitions_.begin() + begin, partitions_.begin() + mid, partitions_.begin() + end,
+                [axis](const Proxy &a, const Proxy &b) {
+                    const double x = static_cast<double>(a.box.minimum[axis]) + a.box.maximum[axis];
+                    const double y = static_cast<double>(b.box.minimum[axis]) + b.box.maximum[axis];
+                    return x == y ? a.index < b.index : x < y;
+                });
+            const auto left = build(begin, mid);
+            const auto right = build(mid, end);
+            nodes_[index].left = left;
+            nodes_[index].right = right;
+        }
+        return index;
+    }
+
+    void StaticBroadphase::query(std::size_t index, const Proxy &moving,
+                                  std::vector<std::pair<std::size_t, std::size_t>> &out) const {
+        const auto &node = nodes_[index];
+        if (!overlaps(node.box, moving.box)) return;
+        if (node.left != 0) {
+            query(node.left, moving, out);
+            query(node.right, moving, out);
+            return;
+        }
+        for (std::size_t i = node.begin; i < node.end; ++i) {
+            const auto &fixed = partitions_[i];
+            if (overlaps(fixed.box, moving.box))
+                out.emplace_back(std::min(fixed.index, moving.index), std::max(fixed.index, moving.index));
+        }
+    }
+
+    std::vector<std::pair<std::size_t, std::size_t>>
+    StaticBroadphase::pairs(std::span<const std::span<const Aabb>> colliderBounds) {
+        std::vector<std::pair<std::size_t, std::size_t>> out;
+        for (auto &proxy : moving_)
+            proxy.box = combine(colliderBounds[proxy.index]);
+        std::sort(moving_.begin(), moving_.end(), [](const Proxy &a, const Proxy &b) {
+            return a.box.minimum.x == b.box.minimum.x ? a.index < b.index :
+                   a.box.minimum.x < b.box.minimum.x;
+        });
+        for (std::size_t i = 0; i < moving_.size(); ++i) {
+            const auto &a = moving_[i];
+            query(0, a, out);
+            for (std::size_t j = i + 1; j < moving_.size(); ++j) {
+                const auto &b = moving_[j];
+                if (b.box.minimum.x > a.box.maximum.x) break;
+                if (overlaps(a.box, b.box))
+                    out.emplace_back(std::min(a.index, b.index), std::max(a.index, b.index));
+            }
+        }
+        std::sort(out.begin(), out.end());
+        return out;
+    }
+
     bool simdBroadphaseAvailable() noexcept {
 #if defined(YORK_PHYSICS_NEON) || defined(YORK_PHYSICS_SSE2)
         return true;

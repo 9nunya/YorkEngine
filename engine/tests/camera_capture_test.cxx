@@ -26,7 +26,7 @@ int main() {
         fs::create_directories(out);
         {
             Engine engine{EngineConfig{.windowWidth = 320, .windowHeight = 180, .fileSystemRoot = out,
-                                       .windowVisible = false}};
+                                       .windowVisible = false, .offscreen = true}};
             engine.initialize();
 
             // Two bright parts at opposite sides of the origin, and two

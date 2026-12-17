@@ -284,6 +284,22 @@ namespace york::render {
     }
 
     void RenderPipeline::selectColorFormat() {
+        if (device_.isHeadless()) {
+            constexpr auto required = vk::FormatFeatureFlagBits::eColorAttachment |
+                                      vk::FormatFeatureFlagBits::eColorAttachmentBlend |
+                                      vk::FormatFeatureFlagBits::eSampledImage |
+                                      vk::FormatFeatureFlagBits::eSampledImageFilterLinear |
+                                      vk::FormatFeatureFlagBits::eTransferSrc;
+            for (const auto format : {vk::Format::eB8G8R8A8Srgb, vk::Format::eR8G8B8A8Srgb}) {
+                const auto features = device_.getPhysicalDevice().getFormatProperties(format).optimalTilingFeatures;
+                if ((features & required) == required) {
+                    colorFormat_ = format;
+                    LOG_INFO("selected windowless render colour format: {}", vk::to_string(colorFormat_));
+                    return;
+                }
+            }
+            throw std::runtime_error("No 8-bit sRGB attachment supports windowless render and readback");
+        }
         const auto formats = device_.getPhysicalDevice().getSurfaceFormatsKHR(device_.getSurface());
         if (formats.empty())
             throw std::runtime_error("No surface formats are available for the render pipeline");

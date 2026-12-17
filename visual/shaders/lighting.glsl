@@ -48,7 +48,8 @@ float cascadeShadow(int c, vec3 worldPosition, float normalDotLight, vec3 normal
     // Normal offset: pushed off the surface by about a texel and a half so
     // it never compares against its own rasterized depth.
     vec3 offset = normal * texelWorld * 1.5 * (1.0 - 0.5 * normalDotLight);
-    vec4 lightSpace = ubo.cascadeViewProj[c] * vec4(worldPosition + offset, 1.0);
+    mat4 lightProj = ubo.cascadeViewProj[c];
+    vec4 lightSpace = lightProj * vec4(worldPosition + offset, 1.0);
     vec3 ndc = lightSpace.xyz / lightSpace.w;
     if (ndc.z < 0.0 || ndc.z > 1.0 || any(greaterThan(abs(ndc.xy), vec2(0.97))))
         return -1.0;
@@ -59,6 +60,20 @@ float cascadeShadow(int c, vec3 worldPosition, float normalDotLight, vec3 normal
     // under a texel and a half.
     vec2 atlasSize = vec2(textureSize(shadowMap, 0));
     vec2 atlasTexel = 1.0 / atlasSize;
+    // An orthographic cascade has three perpendicular (scaled) axes. Solve
+    // n dot dx = 0 for depth at each tap on the receiver plane, not only the
+    // centre fragment. A constant centre depth incorrectly self-shadows the
+    // uphill side of every filter footprint at low solar elevations.
+    vec3 lx = vec3(lightProj[0].x, lightProj[1].x, lightProj[2].x);
+    vec3 ly = vec3(lightProj[0].y, lightProj[1].y, lightProj[2].y);
+    vec3 lz = vec3(lightProj[0].z, lightProj[1].z, lightProj[2].z);
+    vec3 axisScale2 = vec3(dot(lx, lx), dot(ly, ly), dot(lz, lz));
+    float normalZ = dot(normal, lz);
+    float depthDenom = max(abs(normalZ), 0.015 * sqrt(axisScale2.z));
+    depthDenom *= normalZ < 0.0 ? -1.0 : 1.0;
+    vec2 depthPerTexel = -vec2(dot(normal, lx), -dot(normal, ly))
+        * (axisScale2.z / depthDenom) / axisScale2.xy * (4.0 * atlasTexel);
+    vec2 centre = shadowAtlasUv(c, uv) * atlasSize - 0.5;
     float radiusTexels = clamp(0.06 / texelWorld, 1.5, 6.0);
     float s = sin(rotation), co = cos(rotation);
     mat2 spin = mat2(co, s, -s, co);
@@ -72,8 +87,13 @@ float cascadeShadow(int c, vec3 worldPosition, float normalDotLight, vec3 normal
         vec2 tap = clamp(uv + spin * kPoisson4[i] * radiusTexels * atlasTexel * 2.0, inset, vec2(1.0) - inset);
         vec2 atlas = shadowAtlasUv(c, tap);
         vec4 depths = textureGather(shadowMap, atlas, 0);
-        vec4 lit = step(vec4(referenceDepth), depths);
-        vec2 f = fract(atlas * atlasSize - 0.5);
+        vec2 texel = atlas * atlasSize - 0.5;
+        float depth00 = referenceDepth + dot(floor(texel) - centre, depthPerTexel);
+        // textureGather returns bottom-left, bottom-right, top-right, top-left
+        // in texture coordinates (Y increases downward on this atlas).
+        vec4 ref = depth00 + vec4(depthPerTexel.y, depthPerTexel.x + depthPerTexel.y, depthPerTexel.x, 0.0);
+        vec4 lit = step(ref, depths);
+        vec2 f = fract(texel);
         sum += mix(mix(lit.w, lit.z, f.x), mix(lit.x, lit.y, f.x), f.y);
     }
     return sum / 4.0;

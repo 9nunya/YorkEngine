@@ -270,6 +270,51 @@ void gather(uint i, out vec4 xmOut, out vec4 vjOut, out mat3 COut, out uint mate
         mat3 E = mat3(e0.x, e0.w, e1.x,
                       e0.w, e0.y, e1.y,
                       e1.x, e1.y, e0.z);
+        if (mat.elastic.x > 1.0) {
+            // E stores the isochoric left Cauchy-Green tensor minus I.
+            // A multiplicative update preserves positive definiteness for
+            // an invertible step; remove volume change, already kept in J.
+            if (e1.z == 0.0) {
+                mat3 A = mat3(1.0) + dt * C;
+                float detA = determinant(A);
+                if (detA > 1.0e-4) {
+                    mat3 Biso = A * (E + mat3(1.0)) * transpose(A);
+                    float detB = determinant(Biso);
+                    if (detB > 1.0e-5) {
+                        Biso *= pow(detB, -1.0 / 3.0);
+                        float traceB = Biso[0][0] + Biso[1][1] + Biso[2][2];
+                        float limit2 = mat.elastic.x * mat.elastic.x;
+                        bool broken = isnan(traceB) || isinf(traceB);
+                        // With determinant 1, no eigenvalue can exceed the
+                        // limit below this trace bound. Avoid an eigen solve
+                        // except for highly stretched particles.
+                        if (!broken && traceB > limit2 + 2.0 / mat.elastic.x) {
+                            // Symmetric 3x3 maximum eigenvalue, via the
+                            // characteristic cubic with a clamped acos.
+                            float m = traceB / 3.0;
+                            mat3 dev = Biso - m * mat3(1.0);
+                            float r = sqrt((dot(dev[0], dev[0]) + dot(dev[1], dev[1])
+                                         + dot(dev[2], dev[2])) / 6.0);
+                            float angle = acos(clamp(0.5 * determinant(dev / max(r, 1.0e-6)), -1.0, 1.0)) / 3.0;
+                            broken = m + 2.0 * r * cos(angle) > limit2;
+                        }
+                        if (!broken) {
+                            E = Biso - mat3(1.0);
+                            e0Out = vec4(E[0][0], E[1][1], E[2][2], E[0][1]);
+                            e1Out = vec4(E[0][2], E[1][2], 0.0, 0.0);
+                        } else {
+                            e1Out.z = 1.0;
+                        }
+                    } else {
+                        e1Out.z = 1.0;
+                    }
+                } else {
+                    e1Out.z = 1.0;
+                }
+            } else {
+                e1Out.z = 1.0;
+            }
+        } else {
         mat3 D = 0.5 * (C + transpose(C));
         mat3 W = 0.5 * (C - transpose(C));
         float trace = D[0][0] + D[1][1] + D[2][2];
@@ -282,6 +327,7 @@ void gather(uint i, out vec4 xmOut, out vec4 vjOut, out mat3 COut, out uint mate
             E *= limit / norm;
         e0Out = vec4(E[0][0], E[1][1], E[2][2], E[0][1]);
         e1Out = vec4(E[0][2], E[1][2], 0.0, 0.0);
+        }
         strain[2u * i] = e0Out;
         strain[2u * i + 1u] = e1Out;
     }

@@ -648,6 +648,7 @@ namespace york::render {
             const glm::mat4 cameraWorld = glm::inverse(frame.camera.view);
             const glm::vec3 cameraForward = -glm::normalize(glm::vec3{cameraWorld[2]});
             const glm::mat4 orientation = glm::lookAtRH(glm::vec3{0.0f}, -direction, up);
+            const glm::mat4 worldFromLight = glm::inverse(orientation);
             const float cascadeTexels = static_cast<float>(std::max(shadowMap_->extent().width / 2, 1u));
             // Cascades nest around the camera: a few metres of sharp contact
             // shadow, out to the full shadow distance. Every cascade shares
@@ -666,9 +667,7 @@ namespace york::render {
                 glm::vec3 lightSpace = glm::vec3{orientation * glm::vec4{centre, 1.0f}};
                 lightSpace.x = std::floor(lightSpace.x / texel) * texel;
                 lightSpace.y = std::floor(lightSpace.y / texel) * texel;
-                centre = glm::vec3{glm::inverse(orientation) * glm::vec4{lightSpace, 1.0f}};
-                const glm::vec3 eye = centre + direction * distance;
-                const glm::mat4 lightView = glm::lookAtRH(eye, centre, up);
+                centre = glm::vec3{worldFromLight * glm::vec4{lightSpace, 1.0f}};
                 // Near cascades every frame; cascade 2 on even frames, 3 on
                 // every fourth (offset, so they never share a frame). The
                 // atlas is undefined before its first read layout: draw all.
@@ -683,13 +682,16 @@ namespace york::render {
                 const bool stale = !cache.valid || cache.radius != radius ||
                                    glm::dot(cache.direction, direction) < 0.9999995f ||
                                    glm::distance(cache.centre, centre) > radius * 0.2f;
-                if (periodic || stale)
+                if (periodic || stale) {
+                    const glm::vec3 eye = centre + direction * distance;
+                    const glm::mat4 lightView = glm::lookAtRH(eye, centre, up);
                     cache = {.viewProj = glm::orthoRH_ZO(-radius, radius, -radius, radius, nearPlane, farPlane) * lightView,
                              .params = glm::vec4{texel, radius, 0.0f, 0.0f},
                              .direction = direction,
                              .centre = centre,
                              .radius = radius,
                              .valid = true};
+                }
                 cascadeDue_[cascade] = periodic || stale;
                 cascadeViewProj_[cascade] = cache.viewProj;
                 frameUniforms.cascadeViewProj[cascade] = cache.viewProj;
@@ -787,10 +789,6 @@ namespace york::render {
         writeGpuStage(commandBuffer, frameIndex, Begin);
         ++gTriangles.frames;
 
-        const auto extent = swapchain_.getExtent();
-        const vk::Image image = swapchain_.getImages()[imageIndex];
-        const vk::ImageView imageView = swapchain_.getImageViews()[imageIndex];
-
         // Stains first: every pass below may sample the atlases.
         recordStains(commandBuffer, frameIndex, assets, frame);
         gpu_markers::mark(commandBuffer, "stains");
@@ -834,6 +832,13 @@ namespace york::render {
                                       vk::AccessFlagBits::eShaderRead);
             }
 
+            if (device_.isHeadless()) {
+                commandBuffer.end();
+                return;
+            }
+            const vk::Image image = swapchain_.getImages()[imageIndex];
+            const vk::ImageView imageView = swapchain_.getImageViews()[imageIndex];
+            const auto extent = swapchain_.getExtent();
             transitionImageLayout(commandBuffer, image, vk::ImageAspectFlagBits::eColor,
                                   vk::ImageLayout::eUndefined,
                                   vk::ImageLayout::eColorAttachmentOptimal,
@@ -843,14 +848,15 @@ namespace york::render {
                                   vk::AccessFlagBits::eColorAttachmentWrite);
             recordOverlayPass(commandBuffer, frameIndex, imageView, extent);
         } else {
-            recordScenePass(commandBuffer, frameIndex, image, imageView,
+            const auto extent = swapchain_.getExtent();
+            recordScenePass(commandBuffer, frameIndex, swapchain_.getImages()[imageIndex], swapchain_.getImageViews()[imageIndex],
                             sceneExtentFor(extent), extent, *depthBuffer_, assets, frame,
                             swapchain_.supportsTransferSource());
         }
 
         // The presentation engine reads the image, so it has to be handed
         // over in the present layout before the frame is submitted.
-        transitionImageLayout(commandBuffer, image, vk::ImageAspectFlagBits::eColor,
+        transitionImageLayout(commandBuffer, swapchain_.getImages()[imageIndex], vk::ImageAspectFlagBits::eColor,
                               vk::ImageLayout::eColorAttachmentOptimal,
                               vk::ImageLayout::ePresentSrcKHR,
                               vk::PipelineStageFlagBits::eColorAttachmentOutput,
@@ -1681,24 +1687,54 @@ namespace york::render {
         }
     }
 
+    std::size_t Renderer::nonSpatialCount(std::size_t size) const {
+        if (sceneVisibility_.nodes.empty()) return size;
+        return sceneVisibility_.uncached.size() + size - sceneVisibility_.prefix;
+    }
+
+    std::size_t Renderer::nonSpatialIndex(std::size_t i) const {
+        if (sceneVisibility_.nodes.empty()) return i;
+        const auto n = sceneVisibility_.uncached.size();
+        return i < n ? sceneVisibility_.uncached[i] : sceneVisibility_.prefix + (i - n);
+    }
+
+    vk::DeviceSize Renderer::deformedOffset(uint32_t slot, std::size_t item) const {
+        if (!sceneVisibility_.nodes.empty()) {
+            const auto &offsets = indexedDeformedOffsets_[slot];
+            const auto at = offsets.find(item);
+            return at != offsets.end() ? at->second : kNoDeformation;
+        }
+        const auto &offsets = deformedRings_[slot].offsets;
+        return item < offsets.size() ? offsets[item] : kNoDeformation;
+    }
+
     void Renderer::uploadDeformedVertices(const uint32_t frameIndex, const RenderFrame &frame) {
         DeformedVertexRing &ring = deformedRings_[frameIndex];
-        ring.offsets.assign(frame.items.size(), kNoDeformation);
+        const bool indexed = !sceneVisibility_.nodes.empty();
+        auto &sparse = indexedDeformedOffsets_[frameIndex];
+        sparse.clear();
+        if (!indexed)
+            ring.offsets.assign(frame.items.size(), kNoDeformation);
+        const auto count = nonSpatialCount(frame.items.size());
         vk::DeviceSize needed = 0;
-        for (const RenderItem &item : frame.items)
+        for (std::size_t i = 0; i < count; ++i) {
+            const auto &item = frame.items[nonSpatialIndex(i)];
             if (item.visible && !item.deformedVertices.empty())
                 needed += item.deformedVertices.size_bytes();
+        }
         if (needed == 0)
             return;
         reserveRing(ring, needed);
         vk::DeviceSize offset = 0;
         auto *bytes = static_cast<std::byte *>(ring.mapped);
-        for (std::size_t index = 0; index < frame.items.size(); ++index) {
+        for (std::size_t i = 0; i < count; ++i) {
+            const auto index = nonSpatialIndex(i);
             const RenderItem &item = frame.items[index];
             if (!item.visible || item.deformedVertices.empty())
                 continue;
             std::memcpy(bytes + offset, item.deformedVertices.data(), item.deformedVertices.size_bytes());
-            ring.offsets[index] = offset;
+            if (indexed) sparse.emplace(index, offset);
+            else ring.offsets[index] = offset;
             offset += item.deformedVertices.size_bytes();
         }
     }
@@ -1707,7 +1743,9 @@ namespace york::render {
                                 const VisualAssets &assets, const RenderFrame &frame) {
         const DeformedVertexRing &ring = deformedRings_[frameIndex];
         std::vector<StainAtlases::Draw> draws;
-        for (std::size_t index = 0; index < frame.items.size(); ++index) {
+        const auto count = nonSpatialCount(frame.items.size());
+        for (std::size_t i = 0; i < count; ++i) {
+            const auto index = nonSpatialIndex(i);
             const RenderItem &item = frame.items[index];
             if (item.stainSurface == 0 || item.stainResolution == 0)
                 continue;
@@ -1724,9 +1762,10 @@ namespace york::render {
             // impacts queued until it is drawn again).
             if (item.visible) {
                 const auto &mesh = assets.mesh(item.mesh);
-                const bool deformed = index < ring.offsets.size() && ring.offsets[index] != kNoDeformation;
+                const auto offset = deformedOffset(frameIndex, index);
+                const bool deformed = offset != kNoDeformation;
                 draw.vertexBuffer = deformed ? *ring.buffer : mesh.geometry().getVertexBuffer();
-                draw.vertexOffset = deformed ? ring.offsets[index] : 0;
+                draw.vertexOffset = deformed ? offset : 0;
                 draw.indexBuffer = mesh.geometry().getIndexBuffer();
                 draw.primitives = mesh.primitives();
                 const glm::mat4 &world = item.worldTransform;
@@ -1737,6 +1776,115 @@ namespace york::render {
         }
         const double now = std::chrono::duration<double>(std::chrono::steady_clock::now() - stainClock_).count();
         stainAtlases_->record(*commandBuffer, frameIndex, draws, now);
+    }
+
+    void Renderer::SceneVisibility::update(const VisualAssets &assets, const RenderFrame &frame) {
+        cameraPrepared = false;
+        static const bool disabled = [] {
+            const auto *option = std::getenv("YORK_SCENE_BVH");
+            return option && option[0] == '0';
+        }();
+        if (disabled) return;
+        const auto activePrefix = std::min(frame.indexedScenePrefix, frame.items.size());
+        if (frame.spatialRevision == revision && prefix == activePrefix)
+            return;
+        prefix = activePrefix;
+        revision = frame.spatialRevision;
+        nodes.clear();
+        items.clear();
+        uncached.clear();
+        if (!revision || prefix < 128) return;
+        for (std::size_t i = 0; i < prefix; ++i) {
+            const RenderItem &item = frame.items[i];
+            if (!item.stableSpatialBounds || !item.deformedVertices.empty() || item.stainSurface != 0) {
+                uncached.push_back(i);
+                continue;
+            }
+            // Keep all item slots, including currently hidden objects: a
+            // visibility/material toggle does not require updating geometry.
+            const auto &mesh = assets.mesh(item.mesh);
+            const glm::vec3 size = mesh.boundsMax() - mesh.boundsMin();
+            if (!(size.x > 0 || size.y > 0 || size.z > 0)) {
+                uncached.push_back(i);
+                continue;
+            }
+            const auto &model = item.worldTransform;
+            const float scale = std::max({glm::length(glm::vec3(model[0])),
+                glm::length(glm::vec3(model[1])), glm::length(glm::vec3(model[2]))});
+            const glm::vec3 center = glm::vec3(model * glm::vec4((mesh.boundsMin() + mesh.boundsMax()) * 0.5f, 1.0f));
+            const float radius = 0.5f * glm::length(size) * scale;
+            if (!std::isfinite(center.x) || !std::isfinite(center.y) || !std::isfinite(center.z) ||
+                !std::isfinite(radius)) {
+                uncached.push_back(i);
+                continue;
+            }
+            const glm::vec3 padding = glm::vec3{radius} + (glm::abs(center) + radius + 1.0f) * 1e-5f;
+            items.push_back({center - padding, center + padding, i});
+        }
+        if (items.size() >= 128) {
+            nodes.reserve(items.size() / 2);
+            build(0, items.size());
+        }
+    }
+
+    std::size_t Renderer::SceneVisibility::build(std::size_t begin, std::size_t end) {
+        glm::vec3 lo = items[begin].lo, hi = items[begin].hi;
+        for (std::size_t i = begin + 1; i < end; ++i) {
+            lo = glm::min(lo, items[i].lo);
+            hi = glm::max(hi, items[i].hi);
+        }
+        const auto node = nodes.size();
+        nodes.push_back({lo, hi, begin, end});
+        if (end - begin > 8) {
+            const glm::vec3 size = hi - lo;
+            const int axis = size.x >= size.y && size.x >= size.z ? 0 : size.y >= size.z ? 1 : 2;
+            const auto mid = begin + (end - begin) / 2;
+            std::nth_element(items.begin() + begin, items.begin() + mid, items.begin() + end,
+                [axis](const Item &a, const Item &b) {
+                    const double x = static_cast<double>(a.lo[axis]) + a.hi[axis];
+                    const double y = static_cast<double>(b.lo[axis]) + b.hi[axis];
+                    return x == y ? a.index < b.index : x < y;
+                });
+            const auto left = build(begin, mid);
+            const auto right = build(mid, end);
+            nodes[node].left = left;
+            nodes[node].right = right;
+        }
+        return node;
+    }
+
+    void Renderer::SceneVisibility::query(std::size_t index, const glm::mat4 &clip,
+                                           std::vector<std::size_t> &out) const {
+        const auto &n = nodes[index];
+        const glm::vec3 center = (n.lo + n.hi) * 0.5f;
+        const glm::vec3 extent = (n.hi - n.lo) * 0.5f;
+        const glm::vec4 p = clip * glm::vec4{center, 1.0f};
+        const glm::vec4 r = glm::abs(clip[0]) * extent.x +
+                            glm::abs(clip[1]) * extent.y + glm::abs(clip[2]) * extent.z;
+        // Use independent clip x/y/z/w intervals, the same conservative
+        // convention as the per-object reference. In particular, no camera
+        // visibility is allowed to affect a shadow caster's eligibility.
+        if (p.x + r.x < -p.w - r.w || p.x - r.x > p.w + r.w ||
+            p.y + r.y < -p.w - r.w || p.y - r.y > p.w + r.w ||
+            p.z + r.z < 0 || p.z - r.z > p.w + r.w)
+            return;
+        if (n.left) {
+            query(n.left, clip, out);
+            query(n.right, clip, out);
+        } else {
+            for (std::size_t i = n.begin; i < n.end; ++i)
+                out.push_back(items[i].index);
+        }
+    }
+
+    void Renderer::SceneVisibility::select(const glm::mat4 &clip, std::size_t frameItems,
+                                            std::vector<std::size_t> &out) const {
+        out.clear();
+        query(0, clip, out);
+        out.insert(out.end(), uncached.begin(), uncached.end());
+        // Preserve alpha-blended order and reproducible draw order.
+        std::sort(out.begin(), out.end());
+        for (std::size_t i = prefix; i < frameItems; ++i) out.push_back(i);
     }
 
     void Renderer::drawSceneObjects(vk::raii::CommandBuffer &commandBuffer,
@@ -1776,7 +1924,22 @@ namespace york::render {
         vk::Pipeline boundPipeline{};
         vk::DescriptorSet boundMaterial{};
         vk::DescriptorSet boundStain{};
-        for (std::size_t itemIndex = 0; itemIndex < frame.items.size(); ++itemIndex) {
+        const std::vector<std::size_t> *visible = nullptr;
+        if (!sceneVisibility_.nodes.empty()) {
+            if (shadowPass) {
+                sceneVisibility_.select(cullViewProj, frame.items.size(), sceneVisibility_.shadow);
+                visible = &sceneVisibility_.shadow;
+            } else {
+                if (!sceneVisibility_.cameraPrepared) {
+                    sceneVisibility_.select(cullViewProj, frame.items.size(), sceneVisibility_.camera);
+                    sceneVisibility_.cameraPrepared = true;
+                }
+                visible = &sceneVisibility_.camera;
+            }
+        }
+        const auto candidateCount = visible ? visible->size() : frame.items.size();
+        for (std::size_t index = 0; index < candidateCount; ++index) {
+            const auto itemIndex = visible ? (*visible)[index] : index;
             const RenderItem &item = frame.items[itemIndex];
             if (!item.visible)
                 continue;
@@ -1785,7 +1948,8 @@ namespace york::render {
             const auto &geometry = mesh.geometry();
             // A skinned item draws this frame's deformed copy; the mesh's own
             // indices still apply because the vertex order is the same.
-            const bool deformed = itemIndex < ring.offsets.size() && ring.offsets[itemIndex] != kNoDeformation;
+            const auto deformation = deformedOffset(frameIndex, itemIndex);
+            const bool deformed = deformation != kNoDeformation;
 
             // World bounding sphere, shared by the frustum cull and the LOD
             // pick. A skinned item may deform past its rest bounds, so it is
@@ -1803,7 +1967,7 @@ namespace york::render {
                 continue;
 
             const vk::Buffer vertexBuffer = deformed ? *ring.buffer : geometry.getVertexBuffer();
-            const vk::DeviceSize vertexOffset = deformed ? ring.offsets[itemIndex] : 0;
+            const vk::DeviceSize vertexOffset = deformed ? deformation : 0;
             commandBuffer.bindVertexBuffers(0, vertexBuffer, vertexOffset);
             commandBuffer.bindIndexBuffer(
                 geometry.getIndexBuffer(), 0, vk::IndexType::eUint32);
@@ -1898,6 +2062,18 @@ namespace york::render {
                                     const uint32_t frameIndex,
                                     const VisualAssets &assets,
                                     const RenderFrame &frame) {
+        const auto shadowLight = std::ranges::find_if(frame.lights, [](const types::Light &light) {
+            return light.type == types::LightType::Directional && light.castsShadows;
+        });
+        const bool anyShadowLight = shadowLight != frame.lights.end();
+        // When no light reads the atlas, leave it in its existing shader-read
+        // layout instead of issuing a full depth clear and two barriers every
+        // frame. The first unlit frame still establishes the descriptor layout.
+        // updateFrameUniforms invalidates all cascade caches on unlit frames,
+        // so the first lit frame redraws the entire atlas.
+        if (!anyShadowLight && shadowReadLayoutValid_)
+            return;
+
         const vk::ImageAspectFlags depthAspect = vk::ImageAspectFlagBits::eDepth;
         // First frame starts from UNDEFINED; later frames resume from the
         // shader-read layout left behind by the previous main pass.
@@ -1961,10 +2137,6 @@ namespace york::render {
         // convention as the swapchain pass; the shaders account for it when
         // mapping light-space Y to atlas coordinates.
         const uint32_t half = shadowExtent.width / 2;
-        // Without a shadow-casting light nothing reads the atlas: just clear it.
-        const bool anyShadowLight = std::ranges::any_of(frame.lights, [](const types::Light &light) {
-            return light.type == types::LightType::Directional && light.castsShadows;
-        });
         for (uint32_t cascade = 0; anyShadowLight && cascade < 4; ++cascade) {
             if (!cascadeDue_[cascade])
                 continue;
@@ -1992,9 +2164,6 @@ namespace york::render {
         // drop-sized shadows, and those cascades are redrawn often enough
         // (every frame, every other) to follow a moving liquid.
         if (anyShadowLight) {
-            const auto shadowLight = std::ranges::find_if(frame.lights, [](const types::Light &light) {
-                return light.type == types::LightType::Directional && light.castsShadows;
-            });
             const glm::vec3 towardLight = glm::length(shadowLight->directionToLight) > 1.0e-6f
                 ? glm::normalize(shadowLight->directionToLight) : glm::vec3{0.0f, 1.0f, 0.0f};
             for (uint32_t cascade = 0; cascade < 2; ++cascade) {
@@ -2064,8 +2233,12 @@ namespace york::render {
     }
 
     void Renderer::drawFrame(const VisualAssets &assets, const RenderFrame &input) {
+        const bool windowless = device_.isHeadless();
+        if (windowless && (!viewportExtent_ || viewportExtent_->width == 0 || viewportExtent_->height == 0))
+            return;
         RenderFrame frame = input;
         applyJitter(frame);
+        sceneVisibility_.update(assets, frame);
         if (frame.lights.size() > types::kMaxFrameLights)
             throw std::length_error("render frame exceeds the supported light limit");
         // Before anything below can skip the frame, so no texture upload is lost.
@@ -2102,6 +2275,30 @@ namespace york::render {
             liquid_->retire(std::exchange(liquidFrames_[currentFrame_], 0));
             for (fluid::LiquidResult &result : liquid_->takeResults())
                 liquidResults_.push_back(std::move(result));
+        }
+        if (windowless) {
+            ++frameNumber_;
+            updateFrameUniforms(currentFrame_, frame);
+            uploadDeformedVertices(currentFrame_, frame);
+            uploadInstances(currentFrame_, assets, frame);
+            syncViewportTarget(currentFrame_);
+            const auto afterUpload = ProfClock::now();
+            recordCommandBuffer(currentFrame_, 0, assets, frame);
+            const auto afterRecord = ProfClock::now();
+            const vk::CommandBuffer commands = *commandBuffers_[currentFrame_];
+            vk::SubmitInfo submit;
+            submit.commandBufferCount = 1;
+            submit.pCommandBuffers = &commands;
+            device_.getDevice().resetFences(inFlightFence);
+            device_.getQueue().submit(submit, inFlightFence);
+            lastViewportFrame_ = currentFrame_;
+            currentFrame_ = (currentFrame_ + 1) % maxFramesInFlight;
+            if (profiler.enabled()) {
+                const auto end = ProfClock::now();
+                profiler.record(profMs(profAfterWait - profStart), 0.0, profMs(afterUpload - profAfterWait),
+                                profMs(afterRecord - afterUpload), 0.0, profMs(end - profStart));
+            }
+            return;
         }
         const vk::Semaphore imageAvailableSemaphore = *imageAvailableSemaphores_[currentFrame_];
         const auto acquireResult = swapchain_.getSwapchain().acquireNextImage(

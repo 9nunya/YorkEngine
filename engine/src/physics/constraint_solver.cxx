@@ -13,13 +13,6 @@ namespace york::engine::physics::detail {
         constexpr float bias = 0.2f;
         constexpr float unlimited = std::numeric_limits<float>::infinity();
 
-        glm::mat3 inverseInertia(const RigidBody &body) {
-            const glm::mat3 rotation = glm::mat3_cast(body.worldPose.rotation);
-            return rotation * body.inverseInertiaLocal * glm::transpose(rotation);
-        }
-        glm::vec3 center(const RigidBody &body) {
-            return body.worldPose.transformPoint(body.massProperties.center);
-        }
         glm::vec3 pointVelocity(const RigidBody &body, glm::vec3 offset) {
             return body.linearVelocity + glm::cross(body.angularVelocity, offset);
         }
@@ -163,7 +156,9 @@ namespace york::engine::physics::detail {
         }
     }
 
-    void prepareConstraint(SolverConstraint &joint, float dt) {
+    void prepareConstraint(SolverConstraint &joint, float dt,
+                           const glm::mat3 &inertiaA, const glm::mat3 &inertiaB,
+                           glm::vec3 centerA, glm::vec3 centerB) {
         joint.rowCount = 0;
         if (joint.broken) return;
         // A spring with no stiffness and no damping applies nothing (rigs use
@@ -171,12 +166,12 @@ namespace york::engine::physics::detail {
         if (joint.kind == ConstraintKind::Spring && joint.stiffness == 0.0f && joint.damping == 0.0f) return;
         joint.frameA = compose(joint.a->worldPose, joint.localA);
         joint.frameB = compose(joint.b->worldPose, joint.localB);
-        joint.offsetA = joint.frameA.position - center(*joint.a);
-        joint.offsetB = joint.frameB.position - center(*joint.b);
+        joint.offsetA = joint.frameA.position - centerA;
+        joint.offsetB = joint.frameB.position - centerB;
         joint.axes = glm::mat3_cast(joint.frameA.rotation);
         joint.error = joint.frameB.position - joint.frameA.position;
-        joint.inverseInertiaA = inverseInertia(*joint.a);
-        joint.inverseInertiaB = inverseInertia(*joint.b);
+        joint.inverseInertiaA = inertiaA;
+        joint.inverseInertiaB = inertiaB;
         if (joint.kind == ConstraintKind::Spring || joint.kind == ConstraintKind::Motor) return;
 
         const glm::mat3 &axes = joint.axes;

@@ -10,7 +10,6 @@
 
 #include <glm/gtc/matrix_transform.hpp>
 
-#include "platform/window.hxx"
 #include "render/visual_engine.hxx"
 
 // Renders the physically based sky, clouds and fog offscreen through a real
@@ -75,14 +74,7 @@ namespace {
 
 int main() {
     try {
-        std::unique_ptr<york::platform::Window> window;
-        try {
-            window = std::make_unique<york::platform::Window>(320, 240, "AtmosphereTest", false);
-        } catch (const std::exception &error) {
-            std::cerr << "skipping, no window: " << error.what() << '\n';
-            return kSkip;
-        }
-        york::render::VisualEngine engine{*window};
+        york::render::VisualEngine engine{vk::Extent2D{256, 128}};
         try {
             engine.initialize();
         } catch (const std::exception &error) {
@@ -94,6 +86,8 @@ int main() {
         bundle.meshes.push_back(quad({-3000, 0, 3000}, {3000, 0, 3000}, {3000, 0, -3000}, {-3000, 0, -3000}));
         // A wall straight ahead, 120 m away, for the fog.
         bundle.meshes.push_back(quad({120, 0, -30}, {120, 0, 30}, {120, 40, 30}, {120, 40, -30}));
+        // Entirely behind the eye, but high enough to shade the ground in front.
+        bundle.meshes.push_back(quad({-6, 3, 3}, {-2, 3, 3}, {-2, 3, -3}, {-6, 3, -3}));
         const auto handles = engine.loadSceneData(bundle);
         const std::vector<york::render::RenderItem> items{
             {.mesh = handles.meshes.at(0), .color = {0.35f, 0.33f, 0.3f, 1.0f}},
@@ -143,6 +137,73 @@ int main() {
         require(zenith.b > zenith.r + 20 && zenith.b > zenith.g, "the daytime zenith is not blue");
         require(horizon.sum() > zenith.sum(), "the horizon is not brighter than the zenith");
         require(ground.sum() > 30, "the sunlit ground is black (sun or sky lighting missing)");
+
+        // A large flat receiver has no occluders. At a grazing light angle
+        // every ground pixel should agree with the same light without shadows.
+        {
+            york::render::SkySettings grazing = day;
+            grazing.sunDirection = fromElevation(8.0f, 120.0f);
+            york::types::Light light;
+            light.directionToLight = grazing.sunDirection;
+            light.intensity = grazing.sunIlluminance;
+            light.castsShadows = true;
+            light.shadowRadius = 60.0f;
+            light.distance = 200.0f;
+            york::render::RenderFrame frame{
+                .camera = camera, .ambientColor = glm::vec3{0.0f},
+                .items = {items.data(), 1}, .lights = {&light, 1},
+                .post = {.bloomIntensity = 0.0f}, .sky = grazing,
+            };
+            for (int i = 0; i < 3; ++i) engine.renderFrame(frame);
+            const auto shadowed = engine.captureViewport();
+            save(shadowed, "ground_shadow_on");
+            light.castsShadows = false;
+            for (int i = 0; i < 3; ++i) engine.renderFrame(frame);
+            const auto unshadowed = engine.captureViewport();
+            save(unshadowed, "ground_shadow_off");
+            int different = 0;
+            int peak = 0;
+            for (uint32_t y = height / 2 + 8; y < height; ++y)
+                for (uint32_t x = 0; x < width; ++x) {
+                    const int delta = std::abs(texel(shadowed, x, y).sum() - texel(unshadowed, x, y).sum());
+                    peak = std::max(peak, delta);
+                    different += delta > 6;
+                }
+            std::cout << "flat receiver shadow error: pixels " << different << ", peak RGB sum " << peak << '\n';
+            require(different == 0, "unoccluded ground contains false shadow bands");
+        }
+
+        {
+            york::render::SkySettings sky = day;
+            sky.sunDirection = fromElevation(10.0f, 180.0f);
+            york::types::Light light;
+            light.directionToLight = sky.sunDirection;
+            light.intensity = sky.sunIlluminance;
+            light.castsShadows = true;
+            light.shadowRadius = 60.0f;
+            light.distance = 200.0f;
+            const std::array casters{items.front(), york::render::RenderItem{
+                .mesh = handles.meshes.at(2), .color = {0.9f, 0.1f, 0.9f, 1.0f},
+            }};
+            york::render::RenderFrame frame{
+                .camera = camera, .ambientColor = glm::vec3{0.0f},
+                .items = {casters.data(), 1}, .lights = {&light, 1},
+                .post = {.bloomIntensity = 0.0f}, .sky = sky,
+            };
+            for (int i = 0; i < 4; ++i) engine.renderFrame(frame);
+            const auto empty = engine.captureViewport();
+            save(empty, "offscreen_caster_absent");
+            frame.items = casters;
+            for (int i = 0; i < 4; ++i) engine.renderFrame(frame);
+            const auto cast = engine.captureViewport();
+            save(cast, "offscreen_caster_present");
+            int darker = 0;
+            for (uint32_t y = height / 2 + 2; y < height; ++y)
+                for (uint32_t x = 0; x < width; ++x)
+                    darker += texel(empty, x, y).sum() - texel(cast, x, y).sum() > 18;
+            std::cout << "offscreen caster darkened pixels " << darker << '\n';
+            require(darker > 30, "offscreen caster lost its visible shadow");
+        }
 
         // Sky light alone (sun below the horizon of the shading, not of
         // the sky): the ground must still be lit by the sky's irradiance.

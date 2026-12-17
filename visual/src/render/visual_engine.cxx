@@ -7,9 +7,17 @@
 
 namespace york::render {
     VisualEngine::VisualEngine(platform::Window &window)
-        : window_{window}, device_{window_}, pipeline_{device_, uniformRegistry_},
+        : window_{&window}, device_{window}, pipeline_{device_, uniformRegistry_},
           swapchain_{device_}, assets_{device_, pipeline_},
           renderer_{device_, swapchain_, pipeline_, uniformRegistry_} {}
+
+    VisualEngine::VisualEngine(const vk::Extent2D captureExtent)
+        : pipeline_{device_, uniformRegistry_}, swapchain_{device_}, assets_{device_, pipeline_},
+          renderer_{device_, swapchain_, pipeline_, uniformRegistry_} {
+        if (captureExtent.width == 0 || captureExtent.height == 0)
+            throw std::invalid_argument("windowless render extent is empty");
+        renderer_.setViewportExtent(captureExtent);
+    }
 
     VisualEngine::~VisualEngine() = default;
 
@@ -49,10 +57,12 @@ namespace york::render {
         // the window can show a flat colour instead of an undrawn surface for the
         // seconds the shaders and pipelines take.
         pipeline_.prepareFormats();
-        swapchain_.initialize(pipeline_.getColorFormat());
-        boot::mark("renderer: swapchain");
-        swapchain_.presentClear({0.010f, 0.010f, 0.014f, 1.0f});
-        boot::mark("renderer: first frame presented (clear)");
+        if (window_ != nullptr) {
+            swapchain_.initialize(pipeline_.getColorFormat());
+            boot::mark("renderer: swapchain");
+            swapchain_.presentClear({0.010f, 0.010f, 0.014f, 1.0f});
+            boot::mark("renderer: first frame presented (clear)");
+        }
         pipeline_.initialize();
         boot::mark("renderer: forward pipeline (shaders)");
         assets_.initialize();
@@ -84,11 +94,13 @@ namespace york::render {
         // Before anything below can skip the frame, so no liquid is lost.
         if (frame.liquid != nullptr)
             renderer_.applyLiquid(*frame.liquid);
-        const auto [width, height] = window_.framebufferSize();
-        if (width <= 0 || height <= 0)
-            return;
-        if (window_.consumeResize())
-            renderer_.recreate();
+        if (window_ != nullptr) {
+            const auto [width, height] = window_->framebufferSize();
+            if (width <= 0 || height <= 0)
+                return;
+            if (window_->consumeResize())
+                renderer_.recreate();
+        }
         // Counted in submitted frames: drawFrame waits on the slot's fence,
         // so a few submissions later nothing can still use a retired mesh.
         ++frameCount_;
@@ -144,7 +156,7 @@ namespace york::render {
     }
 
     vk::Format VisualEngine::getWindowColorFormat() const {
-        return swapchain_.getFormat();
+        return window_ ? swapchain_.getFormat() : pipeline_.getColorFormat();
     }
 
     GpuHandles VisualEngine::gpuHandles() const {
@@ -159,7 +171,7 @@ namespace york::render {
             .graphicsQueueFamily = device_.findGraphicsQueueFamilyIndex(),
             .graphicsQueue = *device_.getQueue(),
             .swapchainImageCount = swapchain_.getImageCount(),
-            .windowColorFormat = swapchain_.getFormat(),
+            .windowColorFormat = getWindowColorFormat(),
             .getInstanceProcAddr = getVulkanProcAddr(),
         };
     }

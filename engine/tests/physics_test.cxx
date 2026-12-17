@@ -34,6 +34,42 @@ namespace {
         return makeRigidBody(description, PFrame{.position = position});
     }
 
+    void testStaticBroadphase() {
+        detail::StaticBroadphase tree;
+        std::vector<RigidBody> storage;
+        for (int i = 0; i < 240; ++i)
+            storage.push_back(makeBody(Shapes::Box{1.5f, 0.5f, 1.5f},
+                i < 200 ? BodyMode::Static : i < 230 ? BodyMode::Dynamic : BodyMode::Kinematic,
+                {static_cast<float>(i % 20), 0.0f, static_cast<float>((i / 20) % 10)}));
+        std::vector<RigidBody *> bodies;
+        std::vector<detail::Aabb> boxes(storage.size());
+        std::vector<std::span<const detail::Aabb>> colliderBounds;
+        for (std::size_t i = 0; i < storage.size(); ++i) {
+            bodies.push_back(&storage[i]);
+            colliderBounds.emplace_back(&boxes[i], 1);
+        }
+        const auto update = [&] {
+            for (std::size_t i = 0; i < storage.size(); ++i)
+                boxes[i] = detail::bounds(storage[i].colliders[0], storage[i].worldPose);
+        };
+        for (int scene = 0; scene < 6; ++scene) {
+            if (scene == 2) storage[22].worldPose.position += glm::vec3{7, 0, 4};
+            if (scene == 3) storage[22].mode = BodyMode::Kinematic;
+            if (scene == 4) storage[239].mode = BodyMode::Static;
+            if (scene == 5) std::swap(storage[7], storage[238]);
+            update();
+            tree.refresh(bodies, colliderBounds);
+            check(tree.active(), "static BVH fixture must reach its real query path");
+            for (int substep = 0; substep < 4; ++substep) {
+                storage[213].worldPose.position.x += 0.65f;
+                update();
+                const auto expected = detail::candidatePairs(bodies, false, false, colliderBounds);
+                check(!expected.empty() && tree.pairs(colliderBounds) == expected,
+                      "static BVH must match every overlapping pair in existing order");
+            }
+        }
+    }
+
     void testWorkerCompletion() {
         detail::Workers workers{4};
         std::vector<unsigned> visited(51);
@@ -597,6 +633,7 @@ namespace {
 
 int main() {
     try {
+        testStaticBroadphase();
         testWorkerCompletion();
         testCollisionPairs();
         testSelfCollisionFilter();

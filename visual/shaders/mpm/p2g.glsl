@@ -9,8 +9,9 @@
 // Cauchy stress per particle:
 //   -p I                Tait equation of state, gamma 7, p >= -tensile strength
 //                       (a liquid's tension only where it is resolved)
-//   2 mu_eff dev(D)     Herschel-Bulkley viscosity on D = sym(C), clamped to
-//                       the explicit viscous limit rho h^2 / (6 dt) * safety
+//   2 mu_eff D_v        Herschel-Bulkley viscosity, clamped to the explicit
+//                       limit rho h^2 / (6 dt) * safety. D_v is dev(sym(C))
+//                       except where unresolved Newtonian jets lose tension.
 //   2 G E               elastic deviatoric strain (yield-limited in g2p)
 //   CSS surface stress  sigma (|g| I - g g^T / |g|), g the colour gradient
 //                       g2p measured (Lafaurie et al. 1994)
@@ -63,7 +64,8 @@ void scatter(bool live, vec4 xm, vec4 vj, mat3 C, uint material, vec4 e0, vec4 e
         // round a lone drop or a one-particle thread, where tension pulling
         // on a few particles is the tensile instability (clumping that throws
         // them apart; honey's 200 Pa did). A gel keeps its full strength.
-        float cohesion = mat.b.w > 0.0 ? 1.0 : smoothstep(0.55, 0.95, g.w);
+        bool ruptured = mat.elastic.x > 1.0 && e1.z != 0.0;
+        float cohesion = mat.b.w > 0.0 && !ruptured ? 1.0 : smoothstep(0.55, 0.95, g.w);
         pressure = max(pressure, -mat.b.y * cohesion);
 
         mat3 D = 0.5 * (C + transpose(C));
@@ -78,12 +80,25 @@ void scatter(bool live, vec4 xm, vec4 vj, mat3 C, uint material, vec4 e0, vec4 e
         float density = mat.a.x / J;
         mu = min(mu, P.h.tuning.x * density * h * h / (6.0 * p.dt));
 
-        mat3 sigma = -pressure * mat3(1.0) + 2.0 * mu * Ddev;
-        if (mat.b.w > 0.0) {
+        // In a sub-cell Newtonian jet the cohesion clamp removes the
+        // tensile pressure that would balance the lateral stress from dev(D)
+        // during axial extension. Recover the full rate tensor as that
+        // pressure support disappears. Keep the bulk and solid laws intact
+        // and leave the shear-rate viscosity calculation unchanged.
+        float unresolved = (mat.b.w <= 0.0 && mat.a.w <= 0.0 && mat.a.z == 1.0)
+            ? (1.0 - cohesion) : 0.0;
+        mat3 viscousRate = Ddev + (unresolved * trace / 3.0) * mat3(1.0);
+        mat3 sigma = -pressure * mat3(1.0) + 2.0 * mu * viscousRate;
+        if (mat.b.w > 0.0 && !ruptured) {
             mat3 E = mat3(e0.x, e0.w, e1.x,
                           e0.w, e0.y, e1.y,
                           e1.x, e1.y, e0.z);
-            sigma += 2.0 * mat.b.w * E;
+            if (mat.elastic.x > 1.0) {
+                float traceE = E[0][0] + E[1][1] + E[2][2];
+                sigma += (mat.b.w / J) * (E - (traceE / 3.0) * mat3(1.0));
+            } else {
+                sigma += 2.0 * mat.b.w * E;
+            }
         }
         float gl = length(g.xyz);
         if (mat.b.z > 0.0 && gl > 1.0e-6)

@@ -114,8 +114,9 @@ namespace york::fluid {
         };
         static_assert(sizeof(GpuSprayDrop) == 32);
         struct GpuMaterial {
-            glm::vec4 a, b;
+            glm::vec4 a, b, elastic;
         };
+        static_assert(sizeof(GpuMaterial) == 48);
         struct GpuCollider {
             glm::vec4 position, rotation, extents, velocity, angular;
             glm::uvec4 meta;
@@ -203,7 +204,7 @@ namespace york::fluid {
     Material Material::gelatin() {
         return Material{.density = 1050.0f, .viscosity = 2.0f, .flowIndex = 1.0f, .yieldStress = 800.0f,
                         .bulkModulus = 50000.0f, .tensileStrength = 2000.0f, .surfaceTension = 0.05f,
-                        .shearModulus = 4000.0f};
+                        .shearModulus = 4000.0f, .fractureStretch = 2.2f};
     }
 
     std::vector<compute::KernelSpec> MpmSolver::kernels() {
@@ -379,15 +380,24 @@ namespace york::fluid {
         const float speed = std::max(lastMaxSpeed_, pendingSpeed_) + glm::length(params.gravity) * params.dt;
         float wave = 0.0f;
         float limit = std::numeric_limits<float>::max();
+        float elasticWave = 0.0f;
         for (const Material &m : materials_) {
             const float rho = std::max(m.density, 1.0f);
-            wave = std::max(wave, std::sqrt(std::max(m.bulkModulus + 4.0f / 3.0f * m.shearModulus, 0.0f) / rho));
+            const float materialWave = std::sqrt(std::max(m.bulkModulus + 4.0f / 3.0f * m.shearModulus, 0.0f) / rho);
+            wave = std::max(wave, materialWave);
+            if (m.shearModulus > 0.0f)
+                elasticWave = std::max(elasticWave, materialWave);
             if (m.viscosity > 0.0f && m.flowIndex == 1.0f)
                 limit = std::min(limit, settings_.viscousSafety * rho * h * h / (6.0f * m.viscosity));
             if (m.surfaceTension > 0.0f)
                 limit = std::min(limit, std::sqrt(rho * h * h * h / (2.0f * std::numbers::pi_v<float> * m.surfaceTension)));
         }
         limit = std::min(limit, settings_.cfl * h / std::max(speed + wave, 1.0e-3f));
+        // The rest wave speed alone is at the measured stability edge for
+        // gelatin. Compression hardens the Tait law and stretching hardens
+        // the elastic law, so leave additional margin on the solid path.
+        if (elasticWave > 0.0f)
+            limit = std::min(limit, 0.4f * h / std::max(speed + elasticWave, 1.0e-3f));
         const auto steps = static_cast<uint32_t>(std::ceil(params.dt / limit - 1.0e-4f));
         return std::clamp(steps, 1u, settings_.maxSubsteps);
     }
@@ -430,6 +440,7 @@ namespace york::fluid {
                                           std::clamp(m.flowIndex, 0.1f, 2.0f), std::max(m.yieldStress, 0.0f)};
             gpuMaterials[i].b = glm::vec4{std::max(m.bulkModulus, 0.0f), std::max(m.tensileStrength, 0.0f),
                                           std::max(m.surfaceTension, 0.0f), std::max(m.shearModulus, 0.0f)};
+            gpuMaterials[i].elastic = glm::vec4{m.fractureStretch, 0.0f, 0.0f, 0.0f};
         }
         std::memcpy(bytes, gpuMaterials.data(), sizeof gpuMaterials);
         bytes += sizeof gpuMaterials;
@@ -724,6 +735,7 @@ namespace york::fluid {
             report.colliderImpulses.push_back(ColliderImpulse{
                 glm::vec3{static_cast<float>(v[0]), static_cast<float>(v[1]), static_cast<float>(v[2])} / kImpulseScale,
                 glm::vec3{static_cast<float>(v[4]), static_cast<float>(v[5]), static_cast<float>(v[6])} / kImpulseScale,
+                v[3] != 0,
             });
         }
         const uint32_t kept = std::min(impacts, settings_.maxImpacts);

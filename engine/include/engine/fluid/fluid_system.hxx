@@ -42,7 +42,7 @@ namespace york::engine {
     // What the solver reports back, one to two frames later, becomes each
     // Fluid's Impacted events (`hit` resolved from the collider struck), its
     // particle count, MeshPart stains (Fluid.Stains) and wall runs. Reaction
-    // impulses on bodies are read back but not applied yet.
+    // impulses are applied to locally dynamic bodies when their report arrives.
     //
     // Liquid that settles thinner than a particle leaves the solver. On
     // fixed surfaces facing up it goes, on the GPU, into the surface layer
@@ -135,6 +135,8 @@ namespace york::engine {
             TerrainInstance *terrain{};
             bool moving{false};
             bool layer{false}; // its films facing up go to the surface layer (on the GPU)
+            bool reacts{false};
+            glm::vec3 centerToCollider{0.0f}; // world axes at submission
         };
         struct Sent {
             uint64_t sequence{0};

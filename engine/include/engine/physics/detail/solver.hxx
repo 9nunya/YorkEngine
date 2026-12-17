@@ -18,10 +18,24 @@ namespace york::engine::physics::detail {
 
     // Scratch shared across a tick's substeps. Static colliders (including
     // the terrain patches) cannot change until the next tick.
+    struct SolverMassFrame {
+        glm::mat3 inertia;
+        glm::vec3 center;
+    };
+
     struct SubstepCache {
+        // Prepared once after integration/CCD; the velocity solve only changes velocities.
+        std::vector<SolverMassFrame> massFrames;
+        std::vector<unsigned char> massFrameReady;
+        std::vector<std::vector<Contact>> collisionBatches;
+
         std::vector<Aabb> boxes;
         std::vector<std::span<const Aabb>> byBody;
         std::vector<RigidBody *> pointers;
+        // Body index and offset into boxes for the only bounds that can change
+        // between the tick's substeps.
+        std::vector<std::pair<std::size_t, std::size_t>> movingBounds;
+        StaticBroadphase staticBroadphase;
         std::vector<std::uint64_t> suppressed;
         bool filtersDirty{true};
 

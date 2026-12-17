@@ -39,6 +39,37 @@ namespace york::engine::physics::detail {
                    std::span<const std::span<const Aabb>> colliderBounds = {});
     [[nodiscard]] bool simdBroadphaseAvailable() noexcept;
 
+    // Static-world acceleration for the repeated solver query. Refresh from the
+    // current ordered bounds at tick boundaries: no stale transforms or body IDs.
+    // An unchanged snapshot reuses the tree. Live intervals changing within
+    // substeps only rebuild the moving sweep.
+    class StaticBroadphase {
+    public:
+        void refresh(std::span<RigidBody *const> bodies,
+                     std::span<const std::span<const Aabb>> colliderBounds);
+        [[nodiscard]] bool active() const noexcept { return !nodes_.empty(); }
+        [[nodiscard]] std::vector<std::pair<std::size_t, std::size_t>>
+        pairs(std::span<const std::span<const Aabb>> colliderBounds);
+    private:
+        struct Proxy {
+            Aabb box;
+            std::size_t index;
+        };
+        struct Node {
+            Aabb box;
+            std::size_t begin, end;
+            std::size_t left{}, right{};
+        };
+        std::size_t build(std::size_t begin, std::size_t end);
+        void query(std::size_t node, const Proxy &moving,
+                   std::vector<std::pair<std::size_t, std::size_t>> &out) const;
+        std::vector<Proxy> fixed_;
+        std::vector<Proxy> snapshot_;
+        std::vector<Proxy> moving_;
+        std::vector<Proxy> partitions_;
+        std::vector<Node> nodes_;
+    };
+
     struct ShapeContact {
         glm::vec3 normal{};
         float penetration{};

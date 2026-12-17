@@ -419,7 +419,8 @@ namespace york::engine {
             collider.toLayer = !entry.moving && !stainable;
             const glm::vec3 nearest = glm::clamp(centre, entry.minimum, entry.maximum);
             candidates.push_back({glm::length(nearest - centre), collider,
-                                  Owner{entry.body, nullptr, entry.moving, collider.absorbs && collider.toLayer}});
+                                  Owner{entry.body, nullptr, entry.moving, collider.absorbs && collider.toLayer,
+                                        entry.dynamic, collider.position - entry.centerOfMass}});
         }
         // The nearest first, as many as the solver takes.
         std::ranges::stable_sort(candidates, {}, &Candidate::distance);
@@ -620,8 +621,22 @@ namespace york::engine {
         }
         const auto found = std::ranges::find(sent_, result.sequence, &Sent::sequence);
         if (found == sent_.end()) return;
-        const Sent sent = *found;
+        const Sent sent = std::move(*found);
         sent_.erase(sent_.begin(), found + 1);
+
+        // Readback is delayed; collider indices only identify owners from the
+        // submitted frame. Translate the reported torque to that frame's body
+        // centre of mass, then apply the world-space change in momentum once.
+        if (!report.massOverflow && report.lostBlocks == 0) {
+            const std::size_t count = std::min(sent.owners.size(), report.colliderImpulses.size());
+            for (std::size_t slot = 0; slot < count; ++slot) {
+                const Owner &owner = sent.owners[slot];
+                const auto &reaction = report.colliderImpulses[slot];
+                if (!owner.reacts || reaction.invalid) continue;
+                simulation_.applyReactionImpulse(owner.body, reaction.linear,
+                    reaction.angular + glm::cross(owner.centerToCollider, reaction.linear));
+            }
+        }
 
         // Counts: the report's, plus what went in after the frame it answers.
         for (uint32_t slot = 0; slot < kSlots; ++slot) {

@@ -65,6 +65,8 @@ namespace york::engine::physics {
             glm::vec3 linearVelocity{0.0f};
             glm::vec3 angularVelocity{0.0f};
             bool moving{false};
+            bool dynamic{false};
+            glm::vec3 centerOfMass{0.0f};
         };
         // The deepest penetration of the sphere into any gathered collider.
         [[nodiscard]] std::optional<Contact> deepest(glm::vec3 center, float radius) const;
@@ -169,6 +171,10 @@ namespace york::engine::physics {
         void setAngularVelocity(BodyHandle handle, glm::vec3 velocity);
         void setKinematicTarget(BodyHandle handle, PFrame target);
         void applyImpulse(BodyHandle handle, glm::vec3 impulse, glm::vec3 worldPoint);
+        // Delayed solver feedback in world axes; angular momentum is about the
+        // centre of mass, not a point-force approximation. Ignores stale and
+        // no-longer-dynamic handles.
+        void applyReactionImpulse(BodyHandle handle, glm::vec3 linear, glm::vec3 angular);
         // Force persists for one fixed tick and is applied at the world-space point.
         void applyForce(BodyHandle handle, glm::vec3 force, glm::vec3 worldPoint);
         // Returns at most one hit per collider; distance is measured in world units.

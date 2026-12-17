@@ -33,6 +33,7 @@ namespace york::input {
         glfwSetScrollCallback(window_, scrollCallback);
         glfwSetCharCallback(window_, charCallback);
         glfwSetWindowFocusCallback(window_, windowFocusCallback);
+        rebaseCursor();
     }
 
     WindowMkbInput::~WindowMkbInput() {
@@ -41,6 +42,7 @@ namespace york::input {
     }
 
     void WindowMkbInput::beginFrame() {
+        applyCursorMode();
         pressedKeys_.clear();
         pressedMouseButtons_.clear();
         typedText_.clear();
@@ -64,42 +66,51 @@ namespace york::input {
         return scroll;
     }
 
-    void WindowMkbInput::applyCursorMode() {
-        // Both lock flavors use GLFW's disabled cursor: it hides the cursor,
-        // delivers unbounded deltas (raw when supported), and puts the real
-        // cursor back where it was once the mode ends.
-        const bool disabled = isMouseLocked_ || lockedInPlace_;
-        if (glfwRawMouseMotionSupported())
-            glfwSetInputMode(window_,
-                GLFW_RAW_MOUSE_MOTION, disabled ? GLFW_TRUE : GLFW_FALSE);
-        glfwSetInputMode(window_,
-            GLFW_CURSOR, disabled ? GLFW_CURSOR_DISABLED : GLFW_CURSOR_NORMAL);
-
-        // Re-anchor the cursor tracking so toggling the lock never emits a
-        // huge delta from a stale position.
-        hasMousePosition_ = false;
+    void WindowMkbInput::rebaseCursor() {
+        double x = 0.0;
+        double y = 0.0;
+        glfwGetCursorPos(window_, &x, &y);
+        lastCursorPosition_ = {static_cast<float>(x), static_cast<float>(y)};
+        mousePosition_ = appliedMode_ == CursorMode::InPlace ? lockAnchor_ : lastCursorPosition_;
+        hasMousePosition_ = windowFocused_;
         mouseDeltaAccumulator_ = {};
     }
 
-    void WindowMkbInput::setMouseLocked(const bool lock) {
-        lockedInPlace_ = false;
-        isMouseLocked_ = lock;
-        applyCursorMode();
-    }
-
-    void WindowMkbInput::setMouseLockedInPlace(const bool lock) {
-        if (lock == lockedInPlace_)
+    void WindowMkbInput::applyCursorMode() {
+        const CursorMode next = requestedMode_.load();
+        if (next == appliedMode_)
             return;
-        if (lock) {
+        if (next == CursorMode::InPlace) {
             double x = 0.0;
             double y = 0.0;
             glfwGetCursorPos(window_, &x, &y);
             lockAnchor_ = {static_cast<float>(x), static_cast<float>(y)};
-            mousePosition_ = lockAnchor_;
-            isMouseLocked_ = false;
         }
-        lockedInPlace_ = lock;
-        applyCursorMode();
+        const bool wasDisabled = appliedMode_ != CursorMode::Free;
+        const bool disabled = next != CursorMode::Free;
+        appliedMode_ = next;
+        if (disabled != wasDisabled) {
+            // In Win32 GLFW releases/restores the cursor on the thread that
+            // owns the HWND. Leave disabled mode before clearing raw motion so
+            // GLFW tears down the previous capture/registration together.
+            glfwSetInputMode(window_, GLFW_CURSOR, disabled ? GLFW_CURSOR_DISABLED : GLFW_CURSOR_NORMAL);
+            if (glfwRawMouseMotionSupported())
+                glfwSetInputMode(window_, GLFW_RAW_MOUSE_MOTION, disabled ? GLFW_TRUE : GLFW_FALSE);
+        }
+        rebaseCursor();
+    }
+
+    void WindowMkbInput::setMouseLocked(const bool lock) {
+        requestedMode_.store(lock ? CursorMode::Center : CursorMode::Free);
+    }
+
+    void WindowMkbInput::setMouseLockedInPlace(const bool lock) {
+        if (lock) {
+            requestedMode_.store(CursorMode::InPlace);
+        } else {
+            CursorMode expected = CursorMode::InPlace;
+            requestedMode_.compare_exchange_strong(expected, CursorMode::Free);
+        }
     }
 
     void WindowMkbInput::keyCallback(
@@ -151,11 +162,11 @@ namespace york::input {
             return;
 
         const glm::vec2 position{static_cast<float>(x), static_cast<float>(y)};
-        if (self->hasMousePosition_)
+        if (self->windowFocused_ && self->hasMousePosition_)
             self->mouseDeltaAccumulator_ += position - self->lastCursorPosition_;
         self->lastCursorPosition_ = position;
-        self->mousePosition_ = self->lockedInPlace_ ? self->lockAnchor_ : position;
-        self->hasMousePosition_ = true;
+        self->mousePosition_ = self->appliedMode_ == CursorMode::InPlace ? self->lockAnchor_ : position;
+        self->hasMousePosition_ = self->windowFocused_;
     }
 
     void WindowMkbInput::scrollCallback(
@@ -188,8 +199,8 @@ namespace york::input {
             self->mouseDeltaAccumulator_ = {};
             self->scrollAccumulator_ = {};
         }
-        // Re-anchor so the first cursor event after a focus change emits no
-        // delta from a stale position.
-        self->hasMousePosition_ = false;
+        // On regain GLFW reports the virtual position in disabled mode.
+        // Establish the baseline before the first real movement arrives.
+        self->rebaseCursor();
     }
 }

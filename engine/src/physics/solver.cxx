@@ -63,17 +63,30 @@ namespace york::engine::physics::detail {
             }
         }
 
-        std::vector<PreparedContact> prepareContacts(const std::vector<Contact> &contactsFound) {
+        const SolverMassFrame &massFrame(const RigidBody &body, SubstepCache &scratch) {
+            auto &frame = scratch.massFrames[body.solverIndex];
+            auto &ready = scratch.massFrameReady[body.solverIndex];
+            if (!ready) {
+                frame = {worldInverseInertia(body), worldCenterOfMass(body)};
+                ready = 1;
+            }
+            return frame;
+        }
+
+        std::vector<PreparedContact> prepareContacts(const std::vector<Contact> &contactsFound,
+                                                      SubstepCache &scratch) {
             std::vector<PreparedContact> prepared;
             prepared.reserve(contactsFound.size());
             for (const Contact &contact : contactsFound) {
                 PreparedContact item{};
-                item.offsetA = contact.point - worldCenterOfMass(*contact.a);
-                item.offsetB = contact.point - worldCenterOfMass(*contact.b);
+                const auto &a = massFrame(*contact.a, scratch);
+                const auto &b = massFrame(*contact.b, scratch);
+                item.offsetA = contact.point - a.center;
+                item.offsetB = contact.point - b.center;
                 const glm::mat3 crossA = crossMatrix(item.offsetA);
                 const glm::mat3 crossB = crossMatrix(item.offsetB);
-                item.angularImpulseA = worldInverseInertia(*contact.a) * crossA;
-                item.angularImpulseB = worldInverseInertia(*contact.b) * crossB;
+                item.angularImpulseA = a.inertia * crossA;
+                item.angularImpulseB = b.inertia * crossB;
                 // K maps an impulse to the resulting relative point velocity.
                 item.effectiveMass = glm::mat3{contact.a->inverseMass + contact.b->inverseMass} -
                                      crossA * item.angularImpulseA - crossB * item.angularImpulseB;
@@ -213,30 +226,40 @@ namespace york::engine::physics::detail {
                                           const SuppressedPairs &suppressed, Workers &workers,
                                           bool useSimd, const CacheIndex &cache, SubstepCache &scratch) {
             auto &pointers = scratch.pointers;
-            pointers.clear();
-            pointers.reserve(bodies.size());
             const bool firstStep = scratch.byBody.empty();
             if (firstStep) {
+                pointers.clear();
+                pointers.reserve(bodies.size());
+                scratch.movingBounds.clear();
                 std::size_t count = 0;
                 for (const auto &entry : bodies) count += entry.body->colliders.size();
                 scratch.boxes.resize(count);
                 scratch.byBody.resize(bodies.size());
-            }
-            // One bound per collider feeds both the sweep and all the
-            // narrowphase pairs, including the compound terrain body.
-            std::size_t offset = 0;
-            for (const SolverBody &entry : bodies) {
-                const auto &body = *entry.body;
-                auto slice = std::span{scratch.boxes}.subspan(offset, body.colliders.size());
-                if (firstStep || body.mode != BodyMode::Static) {
+                std::size_t offset = 0;
+                for (const auto &entry : bodies) {
+                    const auto &body = *entry.body;
+                    const auto index = pointers.size();
+                    auto slice = std::span{scratch.boxes}.subspan(offset, body.colliders.size());
                     for (std::size_t i = 0; i < slice.size(); ++i)
                         slice[i] = bounds(body.colliders[i], body.worldPose);
-                    scratch.byBody[pointers.size()] = slice;
+                    scratch.byBody[index] = slice;
+                    if (body.mode != BodyMode::Static && !slice.empty())
+                        scratch.movingBounds.emplace_back(index, offset);
+                    offset += slice.size();
+                    pointers.push_back(entry.body);
                 }
-                offset += slice.size();
-                pointers.push_back(entry.body);
+                scratch.staticBroadphase.refresh(pointers, scratch.byBody);
+            } else {
+                for (auto [index, offset] : scratch.movingBounds) {
+                    const auto &body = *pointers[index];
+                    auto slice = std::span{scratch.boxes}.subspan(offset, body.colliders.size());
+                    for (std::size_t i = 0; i < slice.size(); ++i)
+                        slice[i] = bounds(body.colliders[i], body.worldPose);
+                }
             }
-            const auto candidates = candidatePairs(pointers, useSimd, false, scratch.byBody);
+            const auto candidates = scratch.staticBroadphase.active()
+                ? scratch.staticBroadphase.pairs(scratch.byBody)
+                : candidatePairs(pointers, useSimd, false, scratch.byBody);
             diagnostics.candidatePairs += candidates.size();
             const auto processPair = [&](std::size_t index, std::vector<Contact> &output) {
                 const auto [first, second] = candidates[index];
@@ -268,13 +291,32 @@ namespace york::engine::physics::detail {
                 for (std::size_t index = 0; index < candidates.size(); ++index)
                     processPair(index, result);
             } else {
-                std::vector<std::vector<Contact>> perPair(candidates.size());
-                workers.parallelFor(candidates.size(), [&](std::size_t begin, std::size_t end) {
-                    for (std::size_t index = begin; index < end; ++index)
-                        processPair(index, perPair[index]);
+                // A bounded number of contiguous batches instead of one heap
+                // vector per pair. Each task writes only its own reusable
+                // buffer. Merge by batch index to retain serial contact order.
+                const std::size_t size = candidates.size();
+                const std::size_t maxBatches = static_cast<std::size_t>(workers.count()) * 8;
+                const std::size_t grain = std::max<std::size_t>(4, (size + maxBatches - 1) / maxBatches);
+                const std::size_t batchCount = (size + grain - 1) / grain;
+                auto &batches = scratch.collisionBatches;
+                if (batches.size() < batchCount)
+                    batches.resize(batchCount);
+                workers.parallelFor(batchCount, [&](std::size_t begin, std::size_t end) {
+                    for (std::size_t batch = begin; batch < end; ++batch) {
+                        auto &output = batches[batch];
+                        output.clear();
+                        const auto first = batch * grain;
+                        const auto last = std::min(first + grain, size);
+                        for (auto index = first; index < last; ++index)
+                            processPair(index, output);
+                    }
                 });
-                for (auto &pair : perPair)
-                    result.insert(result.end(), pair.begin(), pair.end());
+                std::size_t count = 0;
+                for (std::size_t batch = 0; batch < batchCount; ++batch)
+                    count += batches[batch].size();
+                result.reserve(count);
+                for (std::size_t batch = 0; batch < batchCount; ++batch)
+                    result.insert(result.end(), batches[batch].begin(), batches[batch].end());
             }
             return result;
         }
@@ -312,14 +354,15 @@ namespace york::engine::physics::detail {
             }
         }
 
-        std::vector<float> restitutionTargets(const std::vector<Contact> &contactsFound) {
+        std::vector<float> restitutionTargets(const std::vector<Contact> &contactsFound,
+                                              const std::vector<PreparedContact> &prepared) {
             std::vector<float> targets;
             targets.reserve(contactsFound.size());
-            for (const Contact &contact : contactsFound) {
-                const glm::vec3 offsetA = contact.point - worldCenterOfMass(*contact.a);
-                const glm::vec3 offsetB = contact.point - worldCenterOfMass(*contact.b);
-                const glm::vec3 relative = velocityAtOffset(*contact.b, offsetB) -
-                                           velocityAtOffset(*contact.a, offsetA);
+            for (std::size_t index = 0; index < contactsFound.size(); ++index) {
+                const Contact &contact = contactsFound[index];
+                const auto &offsets = prepared[index];
+                const glm::vec3 relative = velocityAtOffset(*contact.b, offsets.offsetB) -
+                                           velocityAtOffset(*contact.a, offsets.offsetA);
                 const float normalVelocity = glm::dot(relative, contact.normal);
                 targets.push_back(normalVelocity < -1.0f ? -contact.restitution * normalVelocity : 0.0f);
             }
@@ -720,8 +763,10 @@ namespace york::engine::physics::detail {
         });
         dormant.assign(activeEnd, contactsFound.end());
         contactsFound.erase(activeEnd, contactsFound.end());
-        const std::vector<float> targets = restitutionTargets(contactsFound);
-        const std::vector<PreparedContact> prepared = prepareContacts(contactsFound);
+        scratch.massFrames.resize(bodies.size());
+        scratch.massFrameReady.assign(bodies.size(), 0);
+        const std::vector<PreparedContact> prepared = prepareContacts(contactsFound, scratch);
+        const std::vector<float> targets = restitutionTargets(contactsFound, prepared);
         if (!contactsFound.empty()) warmStart(contactsFound, cache, cacheIndex, prepared);
         for (SolverConstraint *constraint : constraints) {
             constraint->linearImpulse = glm::vec3{0.0f};
@@ -730,6 +775,9 @@ namespace york::engine::physics::detail {
             constraint->swingImpulse = 0.0f;
             constraint->motorImpulse = 0.0f;
             constraint->forceApplied = false;
+            // Pre-fill shared endpoints on the calling thread before any island jobs.
+            massFrame(*constraint->a, scratch);
+            massFrame(*constraint->b, scratch);
         }
         // Preserve first-iteration ordering, including one-shot motor
         // and spring impulses. Only joints with rows need later iterations.
@@ -737,8 +785,11 @@ namespace york::engine::physics::detail {
                                     const std::vector<std::size_t> *indices) {
             std::vector<SolverConstraint *> iterative;
             iterative.reserve(group.size());
+            const auto &frames = std::as_const(scratch.massFrames);
             for (SolverConstraint *joint : group) {
-                prepareConstraint(*joint, deltaTime);
+                const auto &a = frames[joint->a->solverIndex];
+                const auto &b = frames[joint->b->solverIndex];
+                prepareConstraint(*joint, deltaTime, a.inertia, b.inertia, a.center, b.center);
                 if (joint->rowCount != 0) iterative.push_back(joint);
             }
             for (unsigned iteration = 0; iteration < iterations; ++iteration) {

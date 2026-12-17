@@ -75,7 +75,9 @@ namespace york::engine::physics::detail {
     };
 
     // Once per substep, after integration and before the first iteration.
-    void prepareConstraint(SolverConstraint &constraint, float deltaTime);
+    void prepareConstraint(SolverConstraint &constraint, float deltaTime,
+                           const glm::mat3 &inertiaA, const glm::mat3 &inertiaB,
+                           glm::vec3 centerA, glm::vec3 centerB);
     void solveConstraint(SolverConstraint &constraint, float deltaTime);
 }
 

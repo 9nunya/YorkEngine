@@ -62,6 +62,9 @@ namespace york::render {
         // This frame only: wipe the atlas first, then lay these impacts.
         bool stainClear{false};
         std::span<const StainImpact> stainImpacts;
+        // Publisher promises stable mesh/bounds and no new skinning or stain
+        // residency until it changes spatialRevision.
+        bool stableSpatialBounds{false};
     };
 
     // Many copies of one mesh in one draw (trees, grass). Opaque and
@@ -394,6 +397,12 @@ namespace york::render {
         // The 2D UI, drawn last over the scene and its vignettes. Its texture
         // uploads are taken even when the frame is skipped.
         const types::UiDrawData *ui{};
+        // Only this prefix belongs to a persistent publisher. Any suffix
+        // (for example freshly selected terrain) remains uncached. Zero
+        // revision opts out. A revision identifies one immutable set of
+        // stable bounds and item slots, not a render-frame sequence number.
+        std::size_t indexedScenePrefix{};
+        std::uint64_t spatialRevision{};
     };
 }
 
