@@ -479,12 +479,13 @@ namespace york::engine::physics::reference {
                 if (makeFace(points, indices[0], indices[1], indices[2], face))
                     faces.push_back(face);
             }
+            constexpr std::size_t kMaxFaces = 256;   // as in convex.cxx: without it, a torn surface hangs
             for (int iteration = 0; iteration < 64 && !faces.empty(); ++iteration) {
                 const auto closest = std::min_element(faces.begin(), faces.end(),
                     [](const Face &left, const Face &right) { return left.distance < right.distance; });
                 const Face face = *closest;
                 const SupportPoint next = minkowskiSupport(a, poseA, b, poseB, face.normal);
-                if (glm::dot(next.difference, face.normal) - face.distance < 1e-4f) {
+                if (glm::dot(next.difference, face.normal) - face.distance < 1e-4f || faces.size() > kMaxFaces) {
                     contact = faceContact(points, face);
                     return true;
                 }

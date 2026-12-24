@@ -1063,6 +1063,9 @@ int main(int argc, char **argv) {
         testSimulationQueries(seed);
         testConvexContacts(seed);
     }
+    // Seeds whose hulls once made the penetration search grow without end.
+    if (argc == 1)
+        for (const std::uint32_t seed : {102u, 112u}) testConvexContacts(seed);
     testFarRigsAreRejected();
     testEventListeners();
     testEventLiveConnections();

@@ -203,12 +203,16 @@ namespace york::engine::physics::detail {
                 if (makeFace(points, indices[0], indices[1], indices[2], face))
                     faces.push_back(face);
             }
+            // 68 points close with at most 132 faces. More means rounding tore the
+            // surface, after which every step can multiply the faces until the
+            // game hangs. The shapes do overlap: settle for the closest face.
+            constexpr std::size_t kMaxFaces = 256;
             for (int iteration = 0; iteration < 64 && !faces.empty(); ++iteration) {
                 const auto closest = std::min_element(faces.begin(), faces.end(),
                     [](const Face &left, const Face &right) { return left.distance < right.distance; });
                 const Face face = *closest;
                 const SupportPoint next = minkowskiSupport(a, poseA, b, poseB, face.normal);
-                if (glm::dot(next.difference, face.normal) - face.distance < 1e-4f) {
+                if (glm::dot(next.difference, face.normal) - face.distance < 1e-4f || faces.size() > kMaxFaces) {
                     contact = faceContact(points, face);
                     return true;
                 }
