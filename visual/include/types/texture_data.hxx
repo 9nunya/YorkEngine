@@ -3,6 +3,7 @@
 
 #include <array>
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <string>
 #include <vector>
@@ -42,12 +43,17 @@ namespace york::types {
         float rotation{};
     };
 
+    struct TextureMips;
+
     struct ImageData {
         std::string name;
         std::string mimeType;
         uint32_t width{};
         uint32_t height{};
         std::vector<uint8_t> rgbaPixels;
+        // Smaller copies made ahead of the upload, by TextureMipKind
+        // (texture_mips.hxx). Null: the upload makes them itself.
+        std::array<std::shared_ptr<const TextureMips>, 3> mips{};
     };
 
     struct SamplerData {

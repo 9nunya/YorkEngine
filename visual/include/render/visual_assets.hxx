@@ -40,6 +40,12 @@ namespace york::render {
 
         void initialize();
         [[nodiscard]] SceneAssetHandles loadSceneData(const types::VisualAssetBundle &data);
+        // Uploads the bundle's meshes and textures ahead of loadSceneData, which
+        // then finds them done: about `budgetMilliseconds` of them a call (at
+        // least one), so a large bundle costs many frames a little each. True
+        // once there is nothing left to do ahead.
+        [[nodiscard]] bool prepareSceneData(const std::shared_ptr<const types::VisualAssetBundle> &data,
+                                            double budgetMilliseconds);
         void clear();
         // The caller guarantees no frame in flight still draws it.
         void releaseMesh(MeshId id) { meshes_.erase(id); }
@@ -61,6 +67,20 @@ namespace york::render {
             { return *fallbackDescriptorSet_; }
 
     private:
+        using ImageKey = std::tuple<uint32_t, types::TextureColorSpace, bool>;
+        // A bundle on its way in: what prepareSceneData has made of it so far.
+        struct Ahead {
+            struct ReadyMesh {
+                std::unique_ptr<types::Mesh> mesh;
+                const types::MeshLodBuild *lods{};   // the levels it was made with
+            };
+            std::shared_ptr<const types::VisualAssetBundle> data;
+            std::vector<ReadyMesh> meshes;
+            std::vector<ImageKey> wanted;
+            std::map<ImageKey, std::unique_ptr<TextureImage>> images;
+            std::size_t nextImage{};
+        };
+
         struct MaterialResource {
             types::SceneMaterialData data;
             vk::raii::DeviceMemory parameterMemory{nullptr};
@@ -78,12 +98,13 @@ namespace york::render {
             uint32_t imageIndex,
             types::TextureColorSpace colorSpace,
             bool normalMap,
-            std::map<std::tuple<uint32_t, types::TextureColorSpace, bool>, size_t> &cache);
+            std::map<ImageKey, size_t> &cache,
+            Ahead &ahead);
 
         Device &device_;
         const RenderPipeline &pipeline_;
         bool initialized_{false};
-        std::map<MeshId, types::Mesh> meshes_;
+        std::map<MeshId, std::unique_ptr<types::Mesh>> meshes_;
         std::vector<std::unique_ptr<TextureImage>> images_;
         std::vector<vk::raii::Sampler> samplers_;
         std::vector<vk::raii::DescriptorPool> descriptorPools_;
@@ -91,6 +112,7 @@ namespace york::render {
         vk::raii::DeviceMemory fallbackParameterMemory_{nullptr};
         vk::raii::Buffer fallbackParameterBuffer_{nullptr};
         vk::raii::DescriptorSet fallbackDescriptorSet_{nullptr};
+        std::map<const types::VisualAssetBundle *, Ahead> ahead_;
         // What each load created beyond meshes and materials.
         struct BundleResources {
             std::vector<size_t> images;

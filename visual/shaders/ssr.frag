@@ -13,6 +13,7 @@ layout(location = 0) out vec4 outColor;
 layout(set = 0, binding = 0) uniform sampler2D sceneColor;
 
 #include "ssr_common.glsl"
+#include "finite.glsl"
 
 const int kMaxSteps = 24;
 
@@ -150,7 +151,7 @@ void main() {
                 float a = float(k) * 2.3999632 + spin;
                 // Reflections off flat ground stretch up the screen.
                 vec2 offset = vec2(cos(a) * 0.5 * reflection.projection.x / reflection.projection.y, sin(a)) * r;
-                vec3 tap = max(textureLod(sceneColor, hitUv + offset, 0.0).rgb, vec3(0.0));
+                vec3 tap = finiteRadiance(textureLod(sceneColor, hitUv + offset, 0.0).rgb);
                 hit += tap * min(1.0, 12.0 / max(max(tap.r, tap.g), max(tap.b, 1.0e-4)));
             }
             hit /= float(taps);

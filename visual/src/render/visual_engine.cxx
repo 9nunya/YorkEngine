@@ -91,6 +91,7 @@ namespace york::render {
     void VisualEngine::renderFrame(const RenderFrame &frame) {
         if (!initialized_)
             throw std::logic_error("initialize VisualEngine before rendering");
+        device_.collectUploads();
         // Before anything below can skip the frame, so no liquid is lost.
         if (frame.liquid != nullptr)
             renderer_.applyLiquid(*frame.liquid);

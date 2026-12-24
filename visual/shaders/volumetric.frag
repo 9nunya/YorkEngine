@@ -9,6 +9,7 @@ layout(location = 0) out vec4 outFog;
 #include "frame_uniforms.glsl"
 #include "sky_map.glsl"
 #include "screen.glsl"
+#include "finite.glsl"
 
 layout(set = 0, binding = 1) uniform sampler2D shadowMap;
 layout(set = 0, binding = 2) uniform sampler2D skyMap;
@@ -213,6 +214,8 @@ void main() {
     }
     // The air beyond the fog's own scattering: dimmed by the fog in front.
     vec4 current = vec4(scattered + air.rgb * transmittance, transmittance * air.a);
+    if (!isFinite(current))
+        current = vec4(0.0, 0.0, 0.0, 1.0);
 
     // Temporal blend: reproject this pixel's surface (or a far point for the
     // sky) into last frame's fog and fold a little of this frame's march in.
@@ -229,7 +232,8 @@ void main() {
         float disagree = distance(history.rgb, current.rgb) / (1.0 + max(history.g, current.g))
                        + abs(history.a - current.a);
         float weight = disagree > 0.3 ? 1.0 : 0.15;
-        outFog = mix(history, current, weight);
+        // A bad value in the history would otherwise stay, and creep outward.
+        outFog = isFinite(history) ? mix(history, current, weight) : current;
     } else {
         outFog = current;
     }

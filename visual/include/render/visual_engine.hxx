@@ -48,6 +48,10 @@ namespace york::render {
         void setShaderProvider(std::function<std::optional<std::vector<uint32_t>>(std::string_view)> provider);
         void initialize();
         [[nodiscard]] SceneAssetHandles loadSceneData(const types::VisualAssetBundle &data);
+        // See VisualAssets::prepareSceneData. Under the same lock as loadSceneData.
+        [[nodiscard]] bool prepareSceneData(const std::shared_ptr<const types::VisualAssetBundle> &data,
+                                            double budgetMilliseconds)
+            { return !initialized_ || assets_.prepareSceneData(data, budgetMilliseconds); }
         // Frees meshes once no frame in flight can still draw them (a few
         // renderFrame calls later). Their ids must not be drawn again.
         void releaseMeshes(std::span<const MeshId> meshes);

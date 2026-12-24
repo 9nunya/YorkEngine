@@ -17,6 +17,7 @@ layout(set = 0, binding = 1) uniform sampler2D shadowMap;
 layout(set = 0, binding = 2) uniform sampler2D skyMap;
 
 #include "lighting.glsl"
+#include "finite.glsl"
 #include "light_probes.glsl"
 
 // Set for draws that can have no holes (RenderPipeline::getSolidPipeline).
@@ -684,12 +685,14 @@ void main() {
     }
     vec3 color = ambient + directLighting + emissive;
     // Linear HDR radiance; exposure and tonemapping happen in the post pass.
-    fragColor = vec4(max(color, vec3(0.0)), baseColor.a);
-    ambientColor = vec4(max(ambient, vec3(0.0)), 1.0);
+    fragColor = vec4(finiteRadiance(color), baseColor.a);
+    ambientColor = vec4(finiteRadiance(ambient), 1.0);
     // The surface as screen-space reflections see it: rg the world normal
     // (octahedral), b the occlusion its sky light was dimmed by in 15 steps
     // plus its roughness (times 0.96, so it never reaches the next step), a
     // the share of a reflected ray's light it sends to the eye.
     surfaceOut = vec4(octEncode(N), floor(clamp(occlusion, 0.0, 1.0) * 15.0 + 0.5) + clamp(roughness, 0.0, 1.0) * 0.96,
                       reflectionShare);
+    if (!isFinite(surfaceOut))
+        surfaceOut = vec4(0.0);
 }

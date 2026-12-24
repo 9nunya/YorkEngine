@@ -9,6 +9,7 @@ namespace york::engine {
         switch (kind) {
         case AssetKind::Model: return "Model";
         case AssetKind::Motion: return "Motion";
+        case AssetKind::Image: return "Image";
         }
         return "Model";
     }
@@ -55,6 +56,7 @@ namespace york::engine {
             Entry &entry = entries_[id];
             entry.info = {.id = id, .kind = job.kind, .state = AssetState::Queued, .sourceBytes = job.sourceBytes};
             entry.decode = std::move(job.decode);
+            entry.prepare = std::move(job.prepare);
             entry.finalize = std::move(job.finalize);
             queue_.push_back(id);
         }
@@ -81,6 +83,7 @@ namespace york::engine {
         entry.info = {.id = std::move(id), .kind = kind, .state = AssetState::Ready,
                       .sourceBytes = sourceBytes, .memory = memory};
         entry.decode = nullptr;
+        entry.prepare = nullptr;
         entry.finalize = nullptr;
     }
 
@@ -192,6 +195,7 @@ namespace york::engine {
         std::size_t ran = 0;
         for (;;) {
             std::string id;
+            std::function<bool(double)> prepare;
             std::function<AssetMemory()> finalize;
             {
                 const std::scoped_lock lock{mutex_};
@@ -202,11 +206,19 @@ namespace york::engine {
                 const auto found = entries_.find(id);
                 if (found == entries_.end() || found->second.info.state != AssetState::Decoded)
                     continue;
+                prepare = found->second.prepare;
                 finalize = found->second.finalize;
             }
             AssetMemory memory;
             std::string error;
             try {
+                const double spent = std::chrono::duration<double, std::milli>(Clock::now() - started).count();
+                if (prepare && !prepare(std::max(0.0, budgetMilliseconds - spent))) {
+                    // More of it next time, before anything else.
+                    const std::scoped_lock lock{mutex_};
+                    decoded_.push_front(id);
+                    return ran;
+                }
                 if (finalize)
                     memory = finalize();
             } catch (const std::exception &failure) {

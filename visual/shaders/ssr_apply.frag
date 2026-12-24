@@ -15,6 +15,7 @@ layout(set = 0, binding = 0) uniform sampler2D hits;
 
 #include "ssr_common.glsl"
 #include "sky_map.glsl"
+#include "finite.glsl"
 
 void main() {
     outColor = vec4(0.0);
@@ -40,7 +41,7 @@ void main() {
         vec2 corner = vec2(k & 1, k >> 1);
         vec2 uv = (clamp(base + corner, vec2(0.0), halfSize - 1.0) + 0.5) / halfSize;
         vec4 tap = textureLod(hits, uv, 0.0);
-        if (tap.a < 0.0)
+        if (!isFinite(tap) || tap.a < 0.0)
             continue;
         // The pixel ssr.frag stood on for this one.
         vec2 there = (floor(uv / reflection.params.xy + 1.0e-3) + 0.5) * reflection.params.xy;
@@ -69,5 +70,6 @@ void main() {
     vec3 sky = textureLod(skyMap, skyMapUv(worldRay),
                           reflectionRoughness(surface) * max(maxMip - 1.0, 0.0)).rgb;
     float skyShare = floor(surface.b) / 15.0 * reflection.params.w;
-    outColor = vec4(strength * (found.rgb - found.a * sky * skyShare), 0.0);
+    vec4 change = vec4(strength * (found.rgb - found.a * sky * skyShare), 0.0);
+    outColor = isFinite(change) ? change : vec4(0.0);
 }

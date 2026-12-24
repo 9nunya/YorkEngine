@@ -1,6 +1,8 @@
 #ifndef YORK_DEVICE_HXX
 #define YORK_DEVICE_HXX
 
+#include <deque>
+
 #include "vulkan_prelude.hxx"
 #include "platform/window.hxx"
 
@@ -67,6 +69,23 @@ namespace york::render {
         [[nodiscard]] inline vk::raii::CommandPool &getTransientCommandPool()
             { return transientTransferPool_; }
 
+        // A copy into a device-local resource, recorded for the graphics queue,
+        // with the staging memory it reads.
+        struct Upload {
+            vk::raii::DeviceMemory memory{nullptr};
+            vk::raii::Buffer buffer{nullptr};
+            vk::raii::CommandPool pool{nullptr};
+            vk::raii::CommandBuffer commands{nullptr};
+            vk::raii::Fence fence{nullptr};
+            vk::DeviceSize bytes{};
+        };
+        // Submits it and returns at once; the staging memory is kept until the
+        // GPU has read it. The commands must end in a barrier for whoever uses
+        // the resource next. Same thread rules as the graphics queue.
+        void submitUpload(Upload upload);
+        // Frees what finished uploads were holding. Once a frame.
+        void collectUploads();
+
         // Initializes vulkan instance
         void initialize();
 
@@ -97,6 +116,8 @@ namespace york::render {
         vk::raii::Queue queue_ = nullptr;
         vk::raii::Queue transferQueue_ = nullptr;
         vk::raii::CommandPool transientTransferPool_ = nullptr;
+        std::deque<Upload> uploads_;   // submitted, oldest first
+        vk::DeviceSize uploadBytes_{};
         const platform::Window *window_{nullptr};
         Capabilities capabilities_;
         bool initialized_{};

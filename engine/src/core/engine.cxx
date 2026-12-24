@@ -32,6 +32,7 @@
 #include "assets/gltf_importer.hxx"
 #include "assets/obj_importer.hxx"
 #include "types/mesh_lod.hxx"
+#include "types/texture_mips.hxx"
 #include "engine/animation/animation_document.hxx"
 #include "engine/assets/process_memory.hxx"
 #include "engine/audio/audio_assets.hxx"
@@ -223,6 +224,11 @@ namespace york::engine {
             return extension == ".gltf" || extension == ".glb" || extension == ".obj" || extension == ".yorkanim";
         }
 
+        bool isPictureExtension(std::string extension) {
+            std::ranges::transform(extension, extension.begin(), [](const unsigned char c) { return static_cast<char>(std::tolower(c)); });
+            return extension == ".png" || extension == ".jpg" || extension == ".jpeg" || extension == ".tga" || extension == ".bmp";
+        }
+
         // Every 8-4-4-4-12 hexadecimal ID in `text` (what an asset ID looks like in a scene or script).
         void collectAssetIds(const std::string_view text, std::set<std::string, std::less<>> &out) {
             constexpr std::size_t length = 36;
@@ -308,7 +314,7 @@ namespace york::engine {
         loading_ = &addService<LoadingService>();
         loading_->enter(LoadingService::Phase::Starting, "Starting the engine");
         assetService_ = &addService<AssetService>(assetManager_, AssetService::Hooks{
-            .request = [this](std::string_view id) { return requestAsset(id); },
+            .request = [this](std::string_view id) { return requestAsset(id, true); },
             .unload = [this](std::string_view id) { return unloadAsset(id); },
             .residentBytes = [] { return processResidentBytes(); },
         });
@@ -420,7 +426,8 @@ namespace york::engine {
             });
         // Lays out every ScreenGui under the World; never touches the GPU.
         // Before the shell, which draws through it.
-        if (!headless_) addService<UiService>(world_);
+        if (!headless_)
+            addService<UiService>(world_).setDecodedImages([this](std::string_view id) { return takePicture(id); });
         if (config.shellUi && !headless_) {
             auto &shell = addService<ShellService>(*getService<UiService>(), debugLog_, network_);
             shell.setQuitHandler([this] { requestQuit(); });
@@ -1093,6 +1100,8 @@ namespace york::engine {
         if (const auto found = woundSheets_.find(key); found != woundSheets_.end())
             return found->second;
         const auto image = [this](const std::string &assetId) {
+            if (const auto ready = takePicture(assetId))
+                return std::move(*ready);
             std::string bytes;
             if (pack_) {
                 const std::string *data = pack_->find(std::string{pack::kImagePrefix} + assetId);
@@ -1261,7 +1270,17 @@ namespace york::engine {
         return bundle;
     }
 
-    bool Engine::requestAsset(const std::string_view assetId) {
+    std::shared_ptr<types::ImageData> Engine::takePicture(const std::string_view assetId) {
+        const std::scoped_lock lock{preparedMutex_};
+        const auto found = pictures_.find(assetId);
+        if (found == pictures_.end())
+            return nullptr;
+        auto picture = std::move(found->second);
+        pictures_.erase(found);
+        return picture;
+    }
+
+    bool Engine::requestAsset(const std::string_view assetId, const bool pictures) {
         if (assetId.empty() || assetId.starts_with("builtin:"))
             return false;
         const std::string id{assetId};
@@ -1288,11 +1307,14 @@ namespace york::engine {
         // Where the bytes come from: the game pack, or a source file the project's database names.
         std::filesystem::path source;
         bool packedMotion = false;
+        const std::string *packedPicture = nullptr;
         if (pack_) {
             if (pack_->find(std::string{pack::kMotionPrefix} + id) != nullptr) {
                 packedMotion = true;
             } else if (const std::string *cooked = pack_->find(std::string{pack::kMeshPrefix} + id)) {
                 job.sourceBytes = cooked->size();
+            } else if (pictures && (packedPicture = pack_->find(std::string{pack::kImagePrefix} + id)) != nullptr) {
+                job.sourceBytes = packedPicture->size();
             } else {
                 return false;
             }
@@ -1310,7 +1332,35 @@ namespace york::engine {
             job.sourceBytes = std::filesystem::file_size(source, ignored);
         }
 
-        if (packedMotion || (!pack_ && source.extension() == ".yorkmotion")) {
+        if (packedPicture != nullptr || (pictures && !pack_ && isPictureExtension(source.extension().string()))) {
+            job.kind = AssetKind::Image;
+            const auto *ui = getService<UiService>();
+            if (ui == nullptr || ui->hasImage(id)) {
+                // Nothing draws here, or it has been drawn.
+                assetManager_.adopt(id, AssetKind::Image, {}, job.sourceBytes);
+                return true;
+            }
+            job.decode = [this, id, source, packedPicture] {
+                std::vector<std::uint8_t> bytes;
+                if (packedPicture != nullptr) {
+                    bytes.assign(packedPicture->begin(), packedPicture->end());
+                } else {
+                    std::ifstream file{source, std::ios::binary};
+                    if (!file)
+                        throw std::runtime_error("cannot read image: " + source.generic_string());
+                    bytes.assign(std::istreambuf_iterator<char>{file}, {});
+                }
+                auto picture = std::make_shared<types::ImageData>(assets::decodeImage(id, {}, bytes));
+                const std::scoped_lock lock{preparedMutex_};
+                pictures_[id] = std::move(picture);
+            };
+            job.finalize = [this, id]() -> AssetMemory {
+                const std::scoped_lock lock{preparedMutex_};
+                const auto found = pictures_.find(id);
+                // What it takes once it is drawn.
+                return {.gpuBytes = found != pictures_.end() ? found->second->rgbaPixels.size() : 0};
+            };
+        } else if (packedMotion || (!pack_ && source.extension() == ".yorkmotion")) {
             job.kind = AssetKind::Motion;
             if (packedMotion)
                 job.sourceBytes = pack_->find(std::string{pack::kMotionPrefix} + id)->size();
@@ -1355,8 +1405,23 @@ namespace york::engine {
                 for (types::MeshData &mesh : bundle->meshes)
                     if (mesh.generateLods && !mesh.vertices.empty())
                         mesh.lodBuild = std::make_shared<const types::MeshLodBuild>(types::buildMeshLods(mesh));
+                // So is averaging a texture down into its mips.
+                types::prepareTextureMips(*bundle);
                 const std::scoped_lock lock{preparedMutex_};
                 prepared_[id] = std::make_shared<types::VisualAssetBundle>(std::move(*bundle));
+            };
+            job.prepare = [this, id](const double budgetMilliseconds) {
+                std::shared_ptr<const types::VisualAssetBundle> bundle;
+                {
+                    const std::scoped_lock lock{preparedMutex_};
+                    if (const auto found = prepared_.find(id); found != prepared_.end())
+                        bundle = found->second;
+                }
+                // Gone: something needed it at once and has uploaded it already.
+                if (!bundle || !visualEngine_)
+                    return true;
+                std::scoped_lock lock(gpuMutex_);
+                return visualEngine_->prepareSceneData(bundle, budgetMilliseconds);
             };
             job.finalize = [this, id]() -> AssetMemory {
                 std::scoped_lock lock(gpuMutex_);
@@ -1520,6 +1585,10 @@ namespace york::engine {
             const std::scoped_lock cache{assetCacheMutex_};
             motionDatabases_.erase(std::string{assetId});
             return assetManager_.forget(assetId);
+        }
+        if (info->kind == AssetKind::Image) {
+            // One that has been drawn stays with the UI.
+            return takePicture(assetId) != nullptr && assetManager_.forget(assetId);
         }
         // Still on screen, or shared with the landscape's copies: not ours to free.
         for (Instance *instance : world_.descendants())

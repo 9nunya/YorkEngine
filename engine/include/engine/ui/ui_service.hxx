@@ -20,6 +20,7 @@
 #include "engine/ui/gui_object.hxx"
 #include "engine/ui/layout.hxx"
 #include "engine/ui/ui_painter.hxx"
+#include "types/texture_data.hxx"
 #include "types/ui_draw.hxx"
 
 namespace york::engine {
@@ -56,6 +57,12 @@ namespace york::engine {
 
         [[nodiscard]] ui::FontLibrary &fonts() noexcept { return fonts_; }
         void setAssetProvider(AssetBytes provider);
+        // Pictures decoded ahead (Engine::requestAsset): asked before the bytes are read and
+        // decoded here. Hands over the only copy, or null.
+        using DecodedImages = std::function<std::shared_ptr<types::ImageData>(std::string_view assetId)>;
+        void setDecodedImages(DecodedImages provider) { decoded_ = std::move(provider); }
+        // Whether a picture has been read already.
+        [[nodiscard]] bool hasImage(const std::string_view assetId) const { return images_.contains(assetId); }
         // A tree of ScreenGuis the engine owns outside the World (the shell's own interfaces).
         // They draw above the game's and are not visible to scripts.
         void addExternalRoot(Instance &root);
@@ -161,6 +168,7 @@ namespace york::engine {
         ui::FontLibrary fonts_;
         ui::GlyphAtlas atlas_;
         AssetBytes assets_;
+        DecodedImages decoded_;
         glm::vec2 surfaceSize_{};
         float contentScale_{1.0f};
         double time_{};

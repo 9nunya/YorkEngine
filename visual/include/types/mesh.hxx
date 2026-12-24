@@ -39,6 +39,10 @@ namespace york::types {
         [[nodiscard]] inline glm::vec3 boundsMin() const { return boundsMin_; }
         [[nodiscard]] inline glm::vec3 boundsMax() const { return boundsMax_; }
 
+        // For a mesh made before its materials had their place: moves every
+        // primitive's material index on by `offset`.
+        void offsetMaterials(uint32_t offset);
+
     private:
         Mesh(MeshLodBuild build, const MeshData &data, render::Device &device, uint32_t materialIndexOffset);
 

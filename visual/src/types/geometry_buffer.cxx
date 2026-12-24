@@ -25,7 +25,8 @@ namespace york::types {
             render::Device &device,
             const void *data,
             const vk::DeviceSize size,
-            const vk::BufferUsageFlagBits usage) {
+            const vk::BufferUsageFlagBits usage,
+            const vk::AccessFlagBits read) {
             auto staging = util::vulkan::createBuffer(
                 device,
                 size,
@@ -42,6 +43,38 @@ namespace york::types {
                 usage | vk::BufferUsageFlagBits::eTransferDst,
                 vk::MemoryPropertyFlagBits::eDeviceLocal);
 
+            const uint32_t family = device.findGraphicsQueueFamilyIndex();
+            if (device.findTransferQueueFamilyIndex() == family) {
+                vk::raii::CommandPool pool = device.getDevice().createCommandPool(
+                    {.flags = vk::CommandPoolCreateFlagBits::eTransient, .queueFamilyIndex = family});
+                vk::raii::CommandBuffer commands = std::move(device.getDevice().allocateCommandBuffers(
+                    {.commandPool = *pool, .level = vk::CommandBufferLevel::ePrimary, .commandBufferCount = 1}).front());
+                commands.begin({.flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit});
+                commands.copyBuffer(*staging.buffer, *allocation.buffer, vk::BufferCopy{0, 0, size});
+                commands.pipelineBarrier(
+                    vk::PipelineStageFlagBits::eTransfer, vk::PipelineStageFlagBits::eVertexInput, {}, nullptr,
+                    vk::BufferMemoryBarrier{
+                        .srcAccessMask = vk::AccessFlagBits::eTransferWrite,
+                        .dstAccessMask = read,
+                        .srcQueueFamilyIndex = vk::QueueFamilyIgnored,
+                        .dstQueueFamilyIndex = vk::QueueFamilyIgnored,
+                        .buffer = *allocation.buffer,
+                        .offset = 0,
+                        .size = vk::WholeSize,
+                    }, nullptr);
+                commands.end();
+                device.submitUpload({
+                    .memory = std::move(staging.memory),
+                    .buffer = std::move(staging.buffer),
+                    .pool = std::move(pool),
+                    .commands = std::move(commands),
+                    .bytes = size,
+                });
+                return allocation;
+            }
+
+            // A queue of its own does the copy: nothing there orders it before
+            // the draws, so wait for it (that queue has no frames to wait out).
             const vk::CommandBufferAllocateInfo allocateInfo{
                 .commandPool = device.getTransientCommandPool(),
                 .level = vk::CommandBufferLevel::ePrimary,
@@ -73,7 +106,8 @@ namespace york::types {
     void GeometryBuffer::createVertexBuffer(const std::vector<Vertex> &vertices) {
         const auto bufferSize = sizeof(Vertex) * vertices.size();
         auto allocation = uploadBuffer(
-            device_, vertices.data(), bufferSize, vk::BufferUsageFlagBits::eVertexBuffer);
+            device_, vertices.data(), bufferSize, vk::BufferUsageFlagBits::eVertexBuffer,
+            vk::AccessFlagBits::eVertexAttributeRead);
         vertexBufferMemory_ = std::move(allocation.memory);
         vertexBuffer_ = std::move(allocation.buffer);
     }
@@ -81,7 +115,8 @@ namespace york::types {
     void GeometryBuffer::createIndexBuffer(const std::vector<uint32_t> &indices) {
         const auto bufferSize = sizeof(uint32_t) * indices.size();
         auto allocation = uploadBuffer(
-            device_, indices.data(), bufferSize, vk::BufferUsageFlagBits::eIndexBuffer);
+            device_, indices.data(), bufferSize, vk::BufferUsageFlagBits::eIndexBuffer,
+            vk::AccessFlagBits::eIndexRead);
         indexBufferMemory_ = std::move(allocation.memory);
         indexBuffer_ = std::move(allocation.buffer);
     }

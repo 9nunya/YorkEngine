@@ -15,7 +15,7 @@
 #include <vector>
 
 namespace york::engine {
-    enum class AssetKind : std::uint8_t { Model, Motion };
+    enum class AssetKind : std::uint8_t { Model, Motion, Image };
     enum class AssetState : std::uint8_t {
         Unloaded,   // never asked for, or unloaded again
         Queued,     // waiting for a decode thread
@@ -63,6 +63,10 @@ namespace york::engine {
             std::uint64_t sourceBytes{};
             // Pool thread. CPU only: no GPU, no World, no Luau. Throws on failure.
             std::function<void()> decode;
+            // finalizeSome()'s thread, before finalize; optional. The part of the
+            // upload that can be spread over frames: does about that many
+            // milliseconds of it, and returns true once none is left.
+            std::function<bool(double budgetMilliseconds)> prepare;
             // finalizeSome()'s thread. Returns what the asset now keeps. May throw.
             std::function<AssetMemory()> finalize;
         };
@@ -91,7 +95,8 @@ namespace york::engine {
         void waitDecoded(std::string_view id);
 
         // Runs the finalize step of decoded assets until `budgetMilliseconds`
-        // is spent (always at least one if any waits). Returns how many ran.
+        // is spent (always at least one if any waits, or a part of one that
+        // is prepared in parts). Returns how many were finished.
         std::size_t finalizeSome(double budgetMilliseconds);
         [[nodiscard]] bool hasDecoded() const;
 
@@ -120,6 +125,7 @@ namespace york::engine {
         struct Entry {
             AssetInfo info;
             std::function<void()> decode;
+            std::function<bool(double)> prepare;
             std::function<AssetMemory()> finalize;
         };
 

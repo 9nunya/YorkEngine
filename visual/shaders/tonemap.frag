@@ -20,6 +20,7 @@ layout(push_constant) uniform Tonemap {
 } tonemap;
 
 #include "film_grain.glsl"
+#include "finite.glsl"
 
 vec3 toneMapAces(vec3 color) {
     const float a = 2.51;
@@ -67,7 +68,7 @@ vec3 encodeSrgb(vec3 color) {
 }
 
 void main() {
-    vec3 scene = max(min(texture(hdrScene, vUv).rgb, vec3(65000.0)), vec3(0.0));
+    vec3 scene = finiteRadiance(texture(hdrScene, vUv).rgb);
     vec3 glow = texture(bloom, vUv).rgb;
     vec3 color = mix(scene, glow, clamp(tonemap.params.y, 0.0, 1.0)) * tonemap.params.x;
     vec3 plain = toneMapAces(color);

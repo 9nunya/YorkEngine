@@ -51,6 +51,20 @@ namespace york::types {
         }
     }
 
+    void Mesh::offsetMaterials(const uint32_t offset) {
+        const auto move = [offset](std::vector<MeshPrimitiveData> &primitives) {
+            for (auto &primitive : primitives)
+                if (primitive.materialIndex) {
+                    if (*primitive.materialIndex > std::numeric_limits<uint32_t>::max() - offset)
+                        throw std::length_error("mesh material index exceeds the scene material range");
+                    *primitive.materialIndex += offset;
+                }
+        };
+        move(primitives_);
+        for (MeshLod &lod : lods_)
+            move(lod.primitives);
+    }
+
     const std::vector<MeshPrimitiveData> &Mesh::primitivesFor(
         const float scale, const float distance, const float pxPerUnitAtOne, const float maxPixelError) const {
         return selectMeshLod(primitives_, lods_, scale, distance, pxPerUnitAtOne, maxPixelError);

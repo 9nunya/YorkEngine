@@ -204,7 +204,7 @@ end
 export type AssetStatus = "Unloaded" | "Queued" | "Loading" | "Ready" | "Failed"
 export type AssetInfo = {
     Id: string,
-    Kind: "Model" | "Motion",
+    Kind: "Model" | "Motion" | "Image",
     Status: AssetStatus,
     -- What the loaded asset keeps in memory (system and GPU), and the size of its file.
     CpuBytes: number,
@@ -242,7 +242,9 @@ end
 declare extern type AssetIdSignal with
     function Connect(self, callback: (id: string, error: string?) -> ()): Connection
 end
--- Everything that loads from an asset ID: models (with their clips), and motion databases.
+-- Everything that loads from an asset ID: models (with their clips), motion databases, and the
+-- pictures the UI and SetWounds use. A picture is loaded ahead only when asked for here; one that
+-- was not is read when it is first drawn, which holds up that frame.
 -- The game's own assets start loading as soon as the window is up; MeshAsset (and the
 -- skin and bounds with it) set on an asset that is not loaded yet returns at once, and the
 -- part draws nothing until the asset arrives a few frames later.

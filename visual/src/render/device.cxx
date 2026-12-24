@@ -1,4 +1,5 @@
 #include "render/device.hxx"
+#include <limits>
 #include <iostream>
 #include <map>
 #include <vector>
@@ -40,7 +41,32 @@ namespace york::render {
         return *window_;
     }
 
-    Device::~Device() = default;
+    Device::~Device() {
+        if (initialized_ && !uploads_.empty())
+            device_.waitIdle();
+    }
+
+    void Device::submitUpload(Upload upload) {
+        // Staging is as large as what it carries: no more than this at a time.
+        constexpr vk::DeviceSize kMostInFlight = 192ull << 20;
+        collectUploads();
+        while (!uploads_.empty() && uploadBytes_ + upload.bytes > kMostInFlight) {
+            (void)device_.waitForFences(*uploads_.front().fence, true, std::numeric_limits<uint64_t>::max());
+            collectUploads();
+        }
+        upload.fence = device_.createFence({});
+        const vk::CommandBuffer commands = *upload.commands;
+        queue_.submit(vk::SubmitInfo{.commandBufferCount = 1, .pCommandBuffers = &commands}, *upload.fence);
+        uploadBytes_ += upload.bytes;
+        uploads_.push_back(std::move(upload));
+    }
+
+    void Device::collectUploads() {
+        while (!uploads_.empty() && uploads_.front().fence.getStatus() == vk::Result::eSuccess) {
+            uploadBytes_ -= uploads_.front().bytes;
+            uploads_.pop_front();
+        }
+    }
 
     std::vector<const char *> Device::getRequiredInstanceExtensions() const {
         std::vector<const char *> extensions;

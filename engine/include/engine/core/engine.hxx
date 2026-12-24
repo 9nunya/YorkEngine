@@ -205,7 +205,8 @@ namespace york::engine {
         // Queues an asset (a model, clip file or motion database by asset ID) to be read and
         // decoded on the asset threads, then uploaded on the main thread. False if the ID is
         // unknown or not something that loads this way; true if it is queued or already known.
-        bool requestAsset(std::string_view assetId);
+        // A picture is only queued with `pictures`: it is asked for by name, never prefetched.
+        bool requestAsset(std::string_view assetId, bool pictures = false);
         // Finds every asset ID a project's scenes and scripts mention and queues them all, so
         // the game's assets load while the window is already open. Call before initialize().
         void prefetchProject(const Project &project);
@@ -578,6 +579,9 @@ namespace york::engine {
         mutable std::mutex assetCacheMutex_;
         std::mutex preparedMutex_;
         std::map<std::string, std::shared_ptr<types::VisualAssetBundle>, std::less<>> prepared_;
+        // Pictures decoded ahead, until whoever draws them takes them (preparedMutex_).
+        std::map<std::string, std::shared_ptr<types::ImageData>, std::less<>> pictures_;
+        [[nodiscard]] std::shared_ptr<types::ImageData> takePicture(std::string_view assetId);
         std::mutex locatorMutex_;
         std::atomic<bool> asyncAssets_{false};
         std::optional<std::filesystem::path> projectAssetsFor_;

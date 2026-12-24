@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <chrono>
 #include <cctype>
 #include <cmath>
 #include <cstring>
@@ -244,7 +245,7 @@ namespace york::render {
                     types::TextureColorSpace::Linear, true);
         addFallback({255, 255, 255, 255}, "Fallback occlusion",
                     types::TextureColorSpace::Linear);
-        addFallback({0, 0, 0, 255}, "Fallback emissive",
+        addFallback({255, 255, 255, 255}, "Fallback emissive",
                     types::TextureColorSpace::Srgb);
 
         types::FragmentMaterialParams fallbackParams{};
@@ -300,17 +301,76 @@ namespace york::render {
         const uint32_t imageIndex,
         const types::TextureColorSpace colorSpace,
         const bool normalMap,
-        std::map<std::tuple<uint32_t, types::TextureColorSpace, bool>, size_t> &cache) {
+        std::map<ImageKey, size_t> &cache,
+        Ahead &ahead) {
         if (imageIndex >= data.images.size())
             throw std::out_of_range("material refers to an image that is not in the loaded scene");
         const auto key = std::tuple{imageIndex, colorSpace, normalMap};
         if (const auto found = cache.find(key); found != cache.end())
             return found->second;
         const size_t index = images_.size();
-        images_.push_back(std::make_unique<TextureImage>(
-            device_, data.images[imageIndex], colorSpace, normalMap));
+        if (const auto ready = ahead.images.find(key); ready != ahead.images.end()) {
+            ready->second->copySome(std::chrono::steady_clock::time_point::max());   // what is left of it
+            images_.push_back(std::move(ready->second));
+            ahead.images.erase(ready);
+        } else {
+            images_.push_back(std::make_unique<TextureImage>(
+                device_, data.images[imageIndex], colorSpace, normalMap));
+        }
         cache.emplace(key, index);
         return index;
+    }
+
+    bool VisualAssets::prepareSceneData(const std::shared_ptr<const types::VisualAssetBundle> &data,
+                                        const double budgetMilliseconds) {
+        if (!initialized_ || !data)
+            return true;
+        using Clock = std::chrono::steady_clock;
+        const auto until = Clock::now() + std::chrono::duration_cast<Clock::duration>(
+            std::chrono::duration<double, std::milli>(budgetMilliseconds));
+        const auto [entry, fresh] = ahead_.try_emplace(data.get());
+        Ahead &ahead = entry->second;
+        if (fresh) {
+            ahead.data = data;
+            const auto want = [&](const std::optional<uint32_t> texture, const types::TextureColorSpace space,
+                                  const bool normalMap) {
+                if (!texture || *texture >= data->textures.size())
+                    return;
+                const ImageKey key{data->textures[*texture].imageIndex, space, normalMap};
+                if (std::get<0>(key) < data->images.size() && std::ranges::find(ahead.wanted, key) == ahead.wanted.end())
+                    ahead.wanted.push_back(key);
+            };
+            for (const auto &material : data->materials) {
+                want(material.baseColorTextureIndex, types::TextureColorSpace::Srgb, false);
+                want(material.metallicRoughnessTextureIndex, types::TextureColorSpace::Linear, false);
+                want(material.normalMapTextureIndex, types::TextureColorSpace::Linear, true);
+                want(material.occlusionTextureIndex, types::TextureColorSpace::Linear, false);
+                want(material.emissiveTextureIndex, types::TextureColorSpace::Srgb, false);
+            }
+        }
+        try {
+            while (ahead.meshes.size() < data->meshes.size() || ahead.nextImage < ahead.wanted.size()) {
+                if (ahead.meshes.size() < data->meshes.size()) {
+                    const types::MeshData &mesh = data->meshes[ahead.meshes.size()];
+                    ahead.meshes.push_back({std::make_unique<types::Mesh>(mesh, device_), mesh.lodBuild.get()});
+                } else {
+                    const ImageKey &key = ahead.wanted[ahead.nextImage];
+                    std::unique_ptr<TextureImage> &image = ahead.images[key];
+                    if (!image)
+                        image = std::make_unique<TextureImage>(device_, data->images[std::get<0>(key)],
+                                                               std::get<1>(key), std::get<2>(key), TextureImage::InParts{});
+                    if (image->copySome(until))
+                        ++ahead.nextImage;
+                }
+                if (Clock::now() >= until)
+                    break;
+            }
+        } catch (const std::exception &) {
+            // loadSceneData meets the same fault, and says what it is.
+            std::erase_if(ahead.images, [](const auto &one) { return one.second == nullptr; });
+            return true;
+        }
+        return ahead.meshes.size() == data->meshes.size() && ahead.nextImage == ahead.wanted.size();
     }
 
     SceneAssetHandles VisualAssets::loadSceneData(const types::VisualAssetBundle &data) {
@@ -356,6 +416,19 @@ namespace york::render {
                     throw std::out_of_range("VisualAssets supports TEXCOORD_0 and TEXCOORD_1");
         }
 
+        Ahead ahead;
+        if (const auto found = ahead_.find(&data); found != ahead_.end()) {
+            ahead = std::move(found->second);
+            ahead_.erase(found);
+        }
+        // Whatever is made and not used may still be being copied to.
+        const auto dropUnused = [&] {
+            const bool unused = !ahead.images.empty() ||
+                std::ranges::any_of(ahead.meshes, [](const auto &ready) { return ready.mesh != nullptr; });
+            if (unused)
+                device_.getDevice().waitIdle();
+            ahead = {};
+        };
         const size_t meshCountBefore = meshes_.size();
         const size_t imageCountBefore = images_.size();
         const size_t samplerCountBefore = samplers_.size();
@@ -368,7 +441,7 @@ namespace york::render {
             for (const auto &sampler : data.samplers)
                 samplers_.emplace_back(createSampler(sampler));
 
-            std::map<std::tuple<uint32_t, types::TextureColorSpace, bool>, size_t> imageVariants;
+            std::map<ImageKey, size_t> imageVariants;
             const auto resolveMap = [&](const std::optional<uint32_t> textureIndex,
                                         const types::TextureColorSpace colorSpace,
                                         const bool normalMap,
@@ -377,7 +450,7 @@ namespace york::render {
                     return std::pair{*samplers_.front(), images_[fallbackImage]->view()};
                 const auto &texture = data.textures.at(*textureIndex);
                 const size_t image = createTextureVariant(
-                    data, texture.imageIndex, colorSpace, normalMap, imageVariants);
+                    data, texture.imageIndex, colorSpace, normalMap, imageVariants, ahead);
                 const size_t samplerIndex = texture.samplerIndex
                     ? samplerOffset + *texture.samplerIndex
                     : 0;
@@ -387,11 +460,17 @@ namespace york::render {
             SceneAssetHandles handles;
             handles.meshes.reserve(data.meshes.size());
             const uint32_t materialOffset = static_cast<uint32_t>(materials_.size());
-            for (const auto &meshData : data.meshes) {
+            for (size_t index = 0; index < data.meshes.size(); ++index) {
+                const auto &meshData = data.meshes[index];
+                std::unique_ptr<types::Mesh> mesh;
+                if (index < ahead.meshes.size() && ahead.meshes[index].lods == meshData.lodBuild.get()) {
+                    mesh = std::move(ahead.meshes[index].mesh);
+                    mesh->offsetMaterials(materialOffset);
+                } else {
+                    mesh = std::make_unique<types::Mesh>(meshData, device_, materialOffset);
+                }
                 const MeshId id{nextMeshId_++};
-                meshes_.emplace(std::piecewise_construct,
-                                std::forward_as_tuple(id),
-                                std::forward_as_tuple(meshData, device_, materialOffset));
+                meshes_.emplace(id, std::move(mesh));
                 handles.meshes.push_back(id);
             }
 
@@ -436,6 +515,9 @@ namespace york::render {
                         materialData.emissiveTextureIndex};
                     for (std::size_t map = 0; map < present.size(); ++map)
                         resource.variant.maps |= present[map] ? 1u << map : 0u;
+                    // A glow with no picture of its own still glows: the map bound there is white.
+                    if (params.emissiveFactor.x > 0.0f || params.emissiveFactor.y > 0.0f || params.emissiveFactor.z > 0.0f)
+                        resource.variant.maps |= 16u;
                     auto allocation = util::vulkan::createBuffer(
                         device_, sizeof(params), vk::BufferUsageFlagBits::eUniformBuffer,
                         vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent);
@@ -480,8 +562,11 @@ namespace york::render {
             for (size_t index = poolCountBefore; index < descriptorPools_.size(); ++index) created.pools.push_back(index);
             handles.bundle = nextBundle_++;
             bundles_.emplace(handles.bundle, std::move(created));
+            dropUnused();
             return handles;
         } catch (...) {
+            device_.getDevice().waitIdle();
+            dropUnused();
             materials_.resize(materialCountBefore);
             while (descriptorPools_.size() > poolCountBefore)
                 descriptorPools_.pop_back();
@@ -535,6 +620,7 @@ namespace york::render {
         device_.getDevice().waitIdle();
         materials_.clear();
         meshes_.clear();
+        ahead_.clear();
         fallbackDescriptorSet_ = nullptr;
         fallbackParameterBuffer_ = nullptr;
         fallbackParameterMemory_ = nullptr;
@@ -548,7 +634,7 @@ namespace york::render {
     }
 
     const types::Mesh &VisualAssets::mesh(const MeshId id) const {
-        return meshes_.at(id);
+        return *meshes_.at(id);
     }
 
     const types::SceneMaterialData &VisualAssets::material(const MaterialId id) const {

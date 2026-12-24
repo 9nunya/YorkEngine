@@ -9,6 +9,7 @@ layout(location = 0) in vec2 vUv;
 layout(location = 0) out vec4 outColor;
 
 #include "cinematic.glsl"
+#include "finite.glsl"
 layout(set = 0, binding = 3) uniform sampler2D velocityMap;
 
 // amounts: x mode, y history valid (0/1), z feedback (0..1), w unused
@@ -185,5 +186,6 @@ vec3 taa(vec2 uv) {
 void main() {
     int mode = int(cinematic.amounts.x + 0.5);
     vec3 result = mode == 1 ? fxaa(vUv) : mode == 2 ? taa(vUv) : textureLod(primary, vUv, 0.0).rgb;
-    outColor = vec4(result, 1.0);
+    // This picture is the next frame's history: nothing broken may enter it.
+    outColor = vec4(finiteRadiance(result), 1.0);
 }

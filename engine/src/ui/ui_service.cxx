@@ -526,15 +526,19 @@ namespace york::engine {
         auto found = images_.find(assetId);
         if (found == images_.end()) {
             ImageSlot slot;
-            if (assets_) {
+            const auto keep = [&](types::ImageData &&decoded) {
+                slot.texture = nextImageTexture_++;
+                slot.width = static_cast<int>(decoded.width);
+                slot.height = static_cast<int>(decoded.height);
+                slot.pixels = std::move(decoded.rgbaPixels);
+            };
+            if (const auto ready = decoded_ ? decoded_(assetId) : nullptr) {
+                keep(std::move(*ready));
+            } else if (assets_) {
                 if (const auto bytes = assets_(assetId)) {
                     try {
-                        types::ImageData decoded = assets::decodeImage(
-                            std::string{assetId}, {}, std::vector<std::uint8_t>{bytes->begin(), bytes->end()});
-                        slot.texture = nextImageTexture_++;
-                        slot.width = static_cast<int>(decoded.width);
-                        slot.height = static_cast<int>(decoded.height);
-                        slot.pixels = std::move(decoded.rgbaPixels);
+                        keep(assets::decodeImage(
+                            std::string{assetId}, {}, std::vector<std::uint8_t>{bytes->begin(), bytes->end()}));
                     } catch (const std::exception &) {
                         // An undecodable image draws nothing; the failure is cached below.
                     }

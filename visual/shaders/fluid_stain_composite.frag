@@ -45,7 +45,7 @@ float ggx(float NoH, float roughness) {
     float a = roughness * roughness;
     float a2 = a * a;
     float d = NoH * NoH * (a2 - 1.0) + 1.0;
-    return a2 / (kPi * d * d);
+    return a2 / max(kPi * d * d, 1.0e-6);
 }
 
 float smithG(float NoV, float NoL, float roughness) {
