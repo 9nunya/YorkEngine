@@ -10,6 +10,7 @@
 #include "compute/context.hxx"
 #include "render/device.hxx"
 #include "render/stain_atlases.hxx"
+#include "render/wound_atlases.hxx"
 #include "types/vertex.hxx"
 
 // StainAtlases on a headless device (no window): a quad whose uv0 chart
@@ -185,12 +186,105 @@ namespace {
         check(cleared.coverage(centre) == 0.0f && cleared.wetness(centre) == 0.0f, "a clear wipes the atlas");
         check(cleared.inChart(centre), "a clear keeps the chart mask");
 
+        // A stain laid dry (a bruise, old paint) keeps its whole coverage.
+        const std::array<render::StainImpact, 1> dry{{
+            {.localPoint = {hit, 0.001f}, .radius = 0.3f, .color = {0.2f, 0.1f, 0.2f}, .amount = 1.0f, .wetness = 0.0f}}};
+        draw.clear = false;
+        draw.impacts = dry;
+        context.submitAndWait([&](const vk::CommandBuffer commands) { atlases.record(commands, 1, {&draw, 1}, 17.04); });
+        const Readback laidDry = read(context, atlases, surface);
+        check(laidDry.wetStride < 4 || laidDry.wet[(centre.y * kSize + centre.x) * 4 + 1] > 250, "a dry stain keeps its residue");
+        draw.impacts = {};
+
         // Nobody draws it for longer than the eviction time: it goes.
         context.submitAndWait([&](const vk::CommandBuffer commands) { atlases.record(commands, 2, {}, 40.0); });
         check(atlases.atlasCount() == 0 && atlases.sampleSet(surface) == atlases.defaultSampleSet(),
               "an atlas not drawn for its eviction time is evicted");
         for (uint32_t frame = 0; frame < render::StainAtlases::kSlots + 1; ++frame)
             context.submitAndWait([&](const vk::CommandBuffer commands) { atlases.record(commands, frame, {}, 41.0); });
+    }
+}
+
+namespace {
+    // Reads level 0 of a kSize RGBA8 image that shaders are sampling.
+    std::vector<uint8_t> readMap(compute::Context &context, const vk::Image image) {
+        compute::Buffer staging{context.device(), vk::DeviceSize{kSize} * kSize * 4, compute::Memory::Readback};
+        context.submitAndWait([&](const vk::CommandBuffer commands) {
+            const auto &d = context.dispatcher();
+            vk::ImageMemoryBarrier barrier{
+                .srcAccessMask = vk::AccessFlagBits::eShaderRead, .dstAccessMask = vk::AccessFlagBits::eTransferRead,
+                .oldLayout = vk::ImageLayout::eShaderReadOnlyOptimal, .newLayout = vk::ImageLayout::eTransferSrcOptimal,
+                .srcQueueFamilyIndex = vk::QueueFamilyIgnored, .dstQueueFamilyIndex = vk::QueueFamilyIgnored,
+                .image = image, .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1}};
+            commands.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands, vk::PipelineStageFlagBits::eTransfer, {}, 0, nullptr,
+                                     0, nullptr, 1, &barrier, d);
+            const vk::BufferImageCopy region{.imageSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1},
+                                             .imageExtent = {kSize, kSize, 1}};
+            commands.copyImageToBuffer(image, vk::ImageLayout::eTransferSrcOptimal, staging.handle(), 1, &region, d);
+            std::swap(barrier.oldLayout, barrier.newLayout);
+            commands.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer, vk::PipelineStageFlagBits::eAllCommands, {}, 0, nullptr,
+                                     0, nullptr, 1, &barrier, d);
+        });
+        std::vector<uint8_t> out(staging.size());
+        std::memcpy(out.data(), staging.mapped(), staging.size());
+        return out;
+    }
+
+    // Two quads over the same uv0 rectangle, a metre apart: a wound on the
+    // first shows there, the right way up, in the gutter beside it, and never
+    // on the second; no wounds, no atlas.
+    void runWounds(render::Device &device) {
+        compute::Context context{device};
+        render::WoundAtlases atlases{device};
+        std::vector<types::Vertex> vertices = quadVertices();
+        const std::array<uint32_t, 6> quad{0, 1, 2, 0, 2, 3};
+        compute::Buffer vertexBuffer{device, vertices.size() * sizeof(types::Vertex), compute::Memory::Shared};
+        std::memcpy(vertexBuffer.mapped(), vertices.data(), vertices.size() * sizeof(types::Vertex));
+
+        // A sheet whose left half is red-only light and right half black flesh.
+        auto sheet = std::make_shared<render::WoundSheet>();
+        for (types::ImageData *image : {&sheet->filter, &sheet->flesh}) {
+            image->width = image->height = 16;
+            image->rgbaPixels.resize(16 * 16 * 4);
+        }
+        for (std::size_t y = 0; y < 16; ++y)
+            for (std::size_t x = 0; x < 16; ++x) {
+                const std::array<uint8_t, 4> light = x < 8 ? std::array<uint8_t, 4>{255, 0, 0, 128} : std::array<uint8_t, 4>{0, 0, 0, 0};
+                std::copy(light.begin(), light.end(), &sheet->filter.rgbaPixels[(y * 16 + x) * 4]);
+                sheet->flesh.rgbaPixels[(y * 16 + x) * 4 + 3] = x < 8 ? 0 : 255;
+            }
+        auto layer = std::make_shared<render::WoundLayer>();
+        layer->surface = 7;
+        layer->revision = 1;
+        layer->sheet = sheet;
+        layer->surfaces.resize(2);
+        layer->surfaces[0] = {.resolution = kSize,
+            .marks = {{.centre = {0.0f, 0.0f, 0.0f}, .halfSize = {3.0f, 0.5f}, .across = {1, 0, 0}, .down = {0, -1, 0}, .depth = 0.5f,
+                       .wetness = 1.0f, .relief = 0.016f}},
+            .indices = {quad.begin(), quad.end()}};
+        const render::WoundAtlases::Draw draw{.layer = layer, .vertexBuffer = vertexBuffer.handle(), .scale = glm::vec3{2.0f}};
+        check(atlases.sampleSet(7, 0) == atlases.defaultSampleSet(), "no wound atlas before it is drawn");
+        context.submitAndWait([&](const vk::CommandBuffer commands) { atlases.record(commands, 0, {&draw, 1}, 0.0); });
+        check(atlases.atlasCount() == 1 && atlases.sampleSet(7, 0) != atlases.defaultSampleSet(), "the wounded primitive has an atlas");
+        check(atlases.sampleSet(7, 1) == atlases.defaultSampleSet(), "the other primitive, over the same uvs, has none");
+        const auto [filterImage, fleshImage] = atlases.images(7, 0);
+        const auto filter = readMap(context, filterImage), flesh = readMap(context, fleshImage);
+        const auto at = [](const std::vector<uint8_t> &map, const glm::ivec2 t) { return &map[(t.y * kSize + t.x) * 4]; };
+        const uint8_t *left = at(filter, {24, 32}), *right = at(filter, {40, 32});
+        check(left[0] > 250 && left[1] < 10 && left[3] > 120 && left[3] < 136, "the left of the cell filters the light to red, flat");
+        check(right[0] < 10 && right[3] < 8 && at(flesh, {40, 32})[3] > 250, "the right is covered, deep and wet");
+        check(at(filter, {24, 20})[1] > 250 && at(filter, {24, 20})[0] > 250, "the skin beyond the cell is untouched");
+        check(at(filter, {15, 32})[1] < 10 && at(filter, {12, 32})[1] > 250, "the gutter next to the chart is filled, no further");
+        const auto set = atlases.sampleSet(7, 0);
+        context.submitAndWait([&](const vk::CommandBuffer commands) { atlases.record(commands, 1, {&draw, 1}, 1.0); });
+        check(atlases.sampleSet(7, 0) == set && readMap(context, filterImage) == filter, "nothing changes until the layer does");
+        auto healed = std::make_shared<render::WoundLayer>(*layer);
+        healed->revision = 2;
+        healed->surfaces[0].marks.clear();
+        const render::WoundAtlases::Draw after{.layer = healed, .vertexBuffer = vertexBuffer.handle(), .scale = glm::vec3{2.0f}};
+        for (uint32_t frame = 0; frame < render::WoundAtlases::kSlots + 1; ++frame)
+            context.submitAndWait([&](const vk::CommandBuffer commands) { atlases.record(commands, frame, {&after, 1}, 2.0); });
+        check(atlases.atlasCount() == 0 && atlases.sampleSet(7, 0) == atlases.defaultSampleSet(), "healed, it has none");
     }
 }
 
@@ -205,6 +299,7 @@ int main() {
     }
     try {
         run(*device);
+        runWounds(*device);
         std::cout << "stain atlas tests passed\n";
     } catch (const std::exception &error) {
         std::cerr << "FAILED: " << error.what() << '\n';

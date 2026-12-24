@@ -25,14 +25,14 @@ layout(push_constant) uniform Apply {
     vec4 params; // xy: 1 / target size
 } apply;
 
-// Metres from the camera to the surface at `uv` with depth `d` (the sky far).
-float distanceAt(vec2 uv, float d) {
-    return d < 1.0 ? distance(worldFromDepth(uv, d), ubo.cameraPosition.xyz) : 1.0e6;
+// Metres ahead of the camera to the surface with depth `d` (the sky far).
+float aheadAt(float d) {
+    return d < 1.0 ? ubo.projection[3][2] / (d + ubo.projection[2][2]) : 1.0e6;
 }
 
 void main() {
     vec2 uv = gl_FragCoord.xy * apply.params.xy;
-    float here = distanceAt(uv, textureLod(sceneDepth, uv, 0.0).r);
+    float here = aheadAt(textureLod(sceneDepth, uv, 0.0).r);
     ivec2 size = textureSize(fogLayer, 0);
     vec2 f = uv * vec2(size) - 0.5;
     ivec2 i0 = ivec2(floor(f));
@@ -49,7 +49,7 @@ void main() {
         // The depth the fog pass marched this texel to: the same nearest
         // sample at the texel's centre (volumetric.frag).
         vec2 centre = (vec2(texel) + 0.5) / vec2(size);
-        float there = distanceAt(centre, textureLod(sceneDepth, centre, 0.0).r);
+        float there = aheadAt(textureLod(sceneDepth, centre, 0.0).r);
         vec4 fog = texelFetch(fogLayer, texel, 0);
         float bilinear = (o.x == 1 ? t.x : 1.0 - t.x) * (o.y == 1 ? t.y : 1.0 - t.y);
         // Within a few percent of this pixel's distance counts as the same
@@ -73,7 +73,10 @@ void main() {
     // optical depth grows about in proportion to distance (the march stops
     // at the volumetric distance); what it scatters toward the eye grows
     // with what it takes away.
-    float reach = max(ubo.cloudExtra.w, 1.0);
+    // The march's reach is measured along the ray, not straight ahead.
+    vec2 ndc = vec2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
+    float reach = max(ubo.cloudExtra.w, 1.0) /
+                  length(vec3(ndc.x / ubo.projection[0][0], ndc.y / ubo.projection[1][1], 1.0));
     float ratio = clamp(min(here, reach) / max(min(nearestDistance, reach), 1.0e-3), 0.0, 64.0);
     float transmittance = pow(clamp(nearest.a, 1.0e-4, 1.0), ratio);
     vec3 scattered = nearest.a < 0.9999 ? nearest.rgb * (1.0 - transmittance) / (1.0 - nearest.a)

@@ -19,6 +19,7 @@
 #include "engine/core/world/world.hxx"
 #include "engine/fluid/fluid_instance.hxx"
 #include "engine/fluid/fluid_material.hxx"
+#include "engine/fluid/water_body.hxx"
 #include "engine/physics/instances/attachment.hxx"
 #include "engine/physics/instances/constraints/ball_socket_constraint.hxx"
 #include "engine/physics/instances/constraints/constraint.hxx"
@@ -316,6 +317,10 @@ namespace york::engine::reflection {
                 "CanCollide", "Physics", PropertyType::Bool,
                 [](const PhysicalInstance &i) -> PropertyValue { return i.canCollide(); },
                 [](PhysicalInstance &i, const PropertyValue &v) { i.setCanCollide(asBool(v)); }));
+            info.properties.push_back(property<PhysicalInstance>(
+                "FluidCollide", "Physics", PropertyType::Bool,
+                [](const PhysicalInstance &i) -> PropertyValue { return i.fluidCollide(); },
+                [](PhysicalInstance &i, const PropertyValue &v) { i.setFluidCollide(asBool(v)); }));
             info.properties.push_back(property<PhysicalInstance>(
                 "ContinuousCollision", "Physics", PropertyType::Bool,
                 [](const PhysicalInstance &i) -> PropertyValue { return i.continuousCollision(); },
@@ -969,6 +974,25 @@ namespace york::engine::reflection {
                 [](A &i, const PropertyValue &v) { i.setFogColor(asVector(v)); }));
             info.properties.push_back(ranged<A>("LightShafts", "Fog", &A::lightShafts, &A::setLightShafts, 0, 100, 0.05));
             info.properties.push_back(ranged<A>("FogDistance", "Fog", &A::fogDistance, &A::setFogDistance, 1, 10000, 1, "m"));
+            info.properties.push_back(ranged<A>("LampGlow", "Fog", &A::lampGlow, &A::setLampGlow, 0, 100, 0.05));
+            info.properties.push_back(ranged<A>("Wetness", "Weather", &A::wetness, &A::setWetness, 0, 1, 0.01));
+            info.properties.push_back(ranged<A>("Rain", "Weather", &A::rain, &A::setRain, 0, 1, 0.01));
+            return info;
+        }
+
+        ClassInfo lightProbesClass() {
+            using P = LightProbesInstance;
+            ClassInfo info{.name = "LightProbes", .base = "Instance", .insertCategory = "Environment",
+                           .create = factory<P>("LightProbes"), .matches = isA<P>()};
+            info.properties.push_back(property<P>(
+                "Enabled", "Probes", PropertyType::Bool,
+                [](const P &i) -> PropertyValue { return i.enabled(); },
+                [](P &i, const PropertyValue &v) { i.setEnabled(asBool(v)); }));
+            info.properties.push_back(ranged<P>("Strength", "Probes", &P::strength, &P::setStrength, 0, 10, 0.01));
+            info.properties.push_back(property<P>(
+                "Data", "Probes", PropertyType::String,
+                [](const P &i) -> PropertyValue { return i.data(); },
+                [](P &i, const PropertyValue &v) { i.setData(asString(v)); }));
             return info;
         }
 
@@ -1078,6 +1102,16 @@ namespace york::engine::reflection {
                 info.properties.push_back(ranged<E>("Shutter", "Effect", &E::shutter, &E::setShutter, 0, 1, 0.01));
                 classes.push_back(std::move(info));
             }
+            {
+                using E = FilmEffectInstance;
+                ClassInfo info = effectClass<E>("FilmEffect");
+                info.properties.push_back(ranged<E>("Strength", "Effect", &E::strength, &E::setStrength, 0, 1, 0.01));
+                info.properties.push_back(ranged<E>("Contrast", "Effect", &E::contrast, &E::setContrast, 0.5, 2, 0.01));
+                info.properties.push_back(ranged<E>("Saturation", "Effect", &E::saturation, &E::setSaturation, 0, 2, 0.01));
+                info.properties.push_back(ranged<E>("Warmth", "Effect", &E::warmth, &E::setWarmth, -1, 1, 0.01));
+                info.properties.push_back(ranged<E>("Grain", "Effect", &E::grain, &E::setGrain, 0, 1, 0.01));
+                classes.push_back(std::move(info));
+            }
             return classes;
         }
 
@@ -1175,6 +1209,58 @@ namespace york::engine::reflection {
             info.properties.push_back(ranged<M>("IndexOfRefraction", "Look", &M::indexOfRefraction,
                                                 &M::setIndexOfRefraction, 1, 2.5, 0.01));
             info.properties.push_back(ranged<M>("Roughness", "Look", &M::roughness, &M::setRoughness, 0, 1, 0.01));
+            return info;
+        }
+
+        ClassInfo waterBodyClass() {
+            using W = WaterBodyInstance;
+            ClassInfo info{.name = "WaterBody", .base = "Instance", .insertCategory = "Environment",
+                           .create = factory<W>("WaterBody"), .matches = isA<W>()};
+            PropertyInfo position = property<W>(
+                "Position", "Transform", PropertyType::Vector3,
+                [](const W &i) -> PropertyValue { return i.position(); },
+                [](W &i, const PropertyValue &v) { i.setPosition(asVector(v)); });
+            info.properties.push_back(std::move(position));
+            PropertyInfo size = property<W>(
+                "Size", "Transform", PropertyType::Vector3,
+                [](const W &i) -> PropertyValue { return i.size(); },
+                [](W &i, const PropertyValue &v) { i.setSize(asVector(v)); });
+            info.properties.push_back(std::move(size));
+            PropertyInfo material = property<W>(
+                "Material", "Water", PropertyType::InstanceRef,
+                [](const W &i) -> PropertyValue { return static_cast<Instance *>(i.material()); },
+                [](W &i, const PropertyValue &v) {
+                    Instance *target = asInstance(v);
+                    auto *fluidMaterial = dynamic_cast<FluidMaterialInstance *>(target);
+                    if (target != nullptr && fluidMaterial == nullptr)
+                        throw std::invalid_argument("Material must be a FluidMaterial");
+                    i.setMaterial(fluidMaterial);
+                });
+            material.referenceClass = "FluidMaterial";
+            info.properties.push_back(std::move(material));
+            PropertyInfo current = property<W>(
+                "Current", "Water", PropertyType::Vector3,
+                [](const W &i) -> PropertyValue { return i.current(); },
+                [](W &i, const PropertyValue &v) { i.setCurrent(asVector(v)); });
+            info.properties.push_back(std::move(current));
+            info.properties.push_back(ranged<W>("WindSpeed", "Waves", &W::windSpeed, &W::setWindSpeed, 0, 60, 0.5, "m/s"));
+            info.properties.push_back(ranged<W>("WindDirection", "Waves", &W::windDirection, &W::setWindDirection,
+                                                -360, 360, 1, "deg"));
+            info.properties.push_back(ranged<W>("Fetch", "Waves", &W::fetch, &W::setFetch, 100, 1000000, 100, "m"));
+            info.properties.push_back(ranged<W>("WaveScale", "Waves", &W::waveScale, &W::setWaveScale, 0, 10, 0.05));
+            info.properties.push_back(rangedInt<W>("Seed", "Waves", &W::seed, &W::setSeed, 0, 1000000));
+            info.properties.push_back(property<W>(
+                "Flow", "Flow", PropertyType::Bool,
+                [](const W &i) -> PropertyValue { return i.flow(); },
+                [](W &i, const PropertyValue &v) { i.setFlow(asBool(v)); }));
+            info.properties.push_back(property<W>(
+                "UseTerrain", "Flow", PropertyType::Bool,
+                [](const W &i) -> PropertyValue { return i.useTerrain(); },
+                [](W &i, const PropertyValue &v) { i.setUseTerrain(asBool(v)); }));
+            info.properties.push_back(ranged<W>("CellSize", "Flow", &W::cellSize, &W::setCellSize, 0.1, 100, 0.1, "m"));
+            info.properties.push_back(ranged<W>("FlowRate", "Flow", &W::flowRate, &W::setFlowRate, 0, 1000000, 1, "m^3/s"));
+            info.properties.push_back(ranged<W>("BedSlope", "Flow", &W::bedSlope, &W::setBedSlope, 0, 0.5, 0.0005));
+            info.properties.push_back(ranged<W>("Roughness", "Flow", &W::roughness, &W::setRoughness, 0, 0.2, 0.005));
             return info;
         }
 
@@ -1488,11 +1574,13 @@ namespace york::engine::reflection {
         classes_.push_back(skyClass());
         classes_.push_back(atmosphereClass());
         classes_.push_back(cloudsClass());
+        classes_.push_back(lightProbesClass());
         classes_.push_back(terrainClass());
         classes_.push_back(forestClass());
         classes_.push_back(grassClass());
         classes_.push_back(fluidMaterialClass());
         classes_.push_back(fluidClass());
+        classes_.push_back(waterBodyClass());
         for (ClassInfo &effect : effectClasses())
             classes_.push_back(std::move(effect));
         classes_.push_back(vignetteClass());
@@ -1510,6 +1598,22 @@ namespace york::engine::reflection {
         classes_.push_back(physicalClass());
         classes_.push_back(positionalClass());
         classes_.push_back(instanceClass());
+
+        for (std::size_t index = 0; index < classes_.size(); ++index)
+            classByName_.emplace(classes_[index].name, index); // the first class of a name wins
+        chainProperties_.resize(classes_.size());
+        propertyByName_.resize(classes_.size());
+        for (std::size_t index = 0; index < classes_.size(); ++index) {
+            std::vector<const ClassInfo *> chain;
+            for (const ClassInfo *info = &classes_[index]; info != nullptr;
+                 info = info->base.empty() ? nullptr : find(info->base))
+                chain.push_back(info);
+            for (auto it = chain.rbegin(); it != chain.rend(); ++it)
+                for (const PropertyInfo &property : (*it)->properties) {
+                    chainProperties_[index].push_back(&property);
+                    propertyByName_[index].emplace(property.name, &property); // first (base-most) match
+                }
+        }
     }
 
     const Registry &Registry::instance() {
@@ -1525,6 +1629,11 @@ namespace york::engine::reflection {
     }
 
     const ClassInfo *Registry::find(const std::string_view className) const {
+        if (!classByName_.empty()) {
+            const auto found = classByName_.find(className);
+            return found == classByName_.end() ? nullptr : &classes_[found->second];
+        }
+        // While the table is still being built.
         for (const ClassInfo &info : classes_)
             if (info.name == className)
                 return &info;
@@ -1537,23 +1646,17 @@ namespace york::engine::reflection {
     }
 
     std::vector<const PropertyInfo *> Registry::propertiesOf(const Instance &instance) const {
-        std::vector<const ClassInfo *> chain;
-        for (const ClassInfo *info = classOf(instance); info != nullptr;
-             info = info->base.empty() ? nullptr : find(info->base))
-            chain.push_back(info);
-
-        std::vector<const PropertyInfo *> properties;
-        for (auto it = chain.rbegin(); it != chain.rend(); ++it)
-            for (const PropertyInfo &property : (*it)->properties)
-                properties.push_back(&property);
-        return properties;
+        const ClassInfo *info = classOf(instance);
+        if (info == nullptr) return {};
+        return chainProperties_[static_cast<std::size_t>(info - classes_.data())];
     }
 
     const PropertyInfo *Registry::property(const Instance &instance, const std::string_view name) const {
-        for (const PropertyInfo *info : propertiesOf(instance))
-            if (info->name == name)
-                return info;
-        return nullptr;
+        const ClassInfo *info = classOf(instance);
+        if (info == nullptr) return nullptr;
+        const auto &lookup = propertyByName_[static_cast<std::size_t>(info - classes_.data())];
+        const auto found = lookup.find(name);
+        return found == lookup.end() ? nullptr : found->second;
     }
 
     std::unique_ptr<Instance> Registry::create(const std::string_view className) const {

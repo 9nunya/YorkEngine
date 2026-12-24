@@ -1,6 +1,7 @@
 #include "engine/scripting/detail/animation_bridge.hxx"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <map>
 #include <new>
@@ -376,12 +377,73 @@ namespace york::engine {
             return 0;
         }
 
+        // mesh:SetMorphs({ [name] = weight }?): this part's own shape.
+        int meshSetMorphs(lua_State *state) {
+            MeshPartInstance &mesh = requireSkinned(state);
+            std::vector<std::pair<std::string, float>> weights;
+            if (!lua_isnoneornil(state, 2)) {
+                luaL_checktype(state, 2, LUA_TTABLE);
+                lua_pushnil(state);
+                while (lua_next(state, 2) != 0) {
+                    if (lua_type(state, -2) != LUA_TSTRING || lua_type(state, -1) != LUA_TNUMBER)
+                        luaL_error(state, "SetMorphs takes a table of morph names to numbers");
+                    weights.emplace_back(lua_tostring(state, -2), static_cast<float>(lua_tonumber(state, -1)));
+                    lua_pop(state, 1);
+                }
+            }
+            // A table has no order of its own; float sums must not depend on it.
+            std::sort(weights.begin(), weights.end());
+            guarded(state, [&] { mesh.setMorphs(weights); });
+            return 0;
+        }
+
+        // garment:WearOn(body?): takes the body's pose from now on.
+        int meshWearOn(lua_State *state) {
+            MeshPartInstance &mesh = requireSkinned(state);
+            MeshPartInstance *body = nullptr;
+            if (!lua_isnoneornil(state, 2)) {
+                body = dynamic_cast<MeshPartInstance *>(&checkInstance(state, 2));
+                if (body == nullptr || !body->skinned())
+                    luaL_error(state, "WearOn takes a skinned MeshPart or nil");
+            }
+            guarded(state, [&] { mesh.wearOn(body); });
+            return 0;
+        }
+
+        int meshMorphNames(lua_State *state) {
+            MeshPartInstance &mesh = requireSkinned(state);
+            const auto &morphs = mesh.skin()->morphs;
+            lua_createtable(state, morphs ? static_cast<int>(morphs->size()) : 0, 0);
+            if (morphs)
+                for (std::size_t index = 0; index < morphs->size(); ++index) {
+                    lua_pushlstring(state, (*morphs)[index].name.data(), (*morphs)[index].name.size());
+                    lua_rawseti(state, -2, static_cast<int>(index) + 1);
+                }
+            return 1;
+        }
+
         int meshClosestSkinVertex(lua_State *state) {
             MeshPartInstance &mesh = requireSkinned(state);
             const float *v = luaL_checkvector(state, 2);
             const auto vertex = mesh.closestSkinVertex({v[0], v[1], v[2]});
             if (vertex) lua_pushinteger(state, static_cast<lua_Integer>(*vertex) + 1);
             else lua_pushnil(state);
+            return 1;
+        }
+
+        // mesh:GetBoneHull(joint, minWeight?): the points of the convex hull of the skin that joint
+        // carries, in the joint's own frame (a collider in the shape of the visible mesh).
+        int meshBoneHull(lua_State *state) {
+            MeshPartInstance &mesh = requireSkinned(state);
+            const uint32_t joint = checkJoint(state, mesh, 2);
+            const float minWeight = optFloat(state, 3, 0.5f);
+            std::vector<glm::vec3> points;
+            guarded(state, [&] { points = mesh.boneHullPoints(joint, minWeight); });
+            lua_createtable(state, static_cast<int>(points.size()), 0);
+            for (std::size_t index = 0; index < points.size(); ++index) {
+                lua_pushvector(state, points[index].x, points[index].y, points[index].z);
+                lua_rawseti(state, -2, static_cast<int>(index) + 1);
+            }
             return 1;
         }
 
@@ -393,8 +455,11 @@ namespace york::engine {
             return 1;
         }
 
-        // mesh:Stain(point, radius, color, amount?, wetness?): `color` is a
-        // Color3 (sRGB, as every Color3 is), laid down as linear albedo.
+        // mesh:Stain(point, radius, color, amount?, wetness?, residue?, clot?, dryRate?):
+        // `color` is a Color3 (sRGB, as every Color3 is), laid down as linear
+        // albedo. residue (0..1, default 1) is how much of the stain's coverage
+        // is left once dry (water 0), clot (0..1, default 0) how much it darkens
+        // and browns as it dries (blood), dryRate (1/s, default 0.09) how fast.
         int meshStain(lua_State *state) {
             MeshPartInstance &mesh = requireSkinned(state);
             const float *v = luaL_checkvector(state, 2);
@@ -404,7 +469,10 @@ namespace york::engine {
             const glm::vec3 linear = glm::pow(glm::clamp(srgb, 0.0f, 1.0f), glm::vec3{2.2f});
             const float amount = optFloat(state, 5, 1.0f);
             const float wetness = optFloat(state, 6, 1.0f);
-            guarded(state, [&] { mesh.stain(point, radius, linear, amount, wetness); });
+            const float residue = optFloat(state, 7, 1.0f);
+            const float clot = optFloat(state, 8, 0.0f);
+            const float dryRate = optFloat(state, 9, 0.09f);
+            guarded(state, [&] { mesh.stain(point, radius, linear, amount, wetness, residue, clot, dryRate); });
             return 0;
         }
 
@@ -488,6 +556,33 @@ namespace york::engine {
         int meshResetCloth(lua_State *state) {
             requireSkinned(state).resetCloth();
             return 0;
+        }
+
+        int meshSkinVertexPrimitive(lua_State *state) {
+            const MeshPartInstance &mesh = requireSkinned(state);
+            const auto index = luaL_checkinteger(state, 2);
+            if (index < 1) luaL_error(state, "skin vertex index must be positive");
+            lua_pushinteger(state, static_cast<lua_Integer>(mesh.skinVertexPrimitive(static_cast<uint32_t>(index - 1))) + 1);
+            return 1;
+        }
+
+        int meshSkinVertexHidden(lua_State *state) {
+            MeshPartInstance &mesh = requireSkinned(state);
+            const auto index = luaL_checkinteger(state, 2);
+            if (index < 1) luaL_error(state, "skin vertex index must be positive");
+            lua_pushboolean(state, mesh.skinVertexHidden(static_cast<uint32_t>(index - 1)));
+            return 1;
+        }
+
+        int meshRestDirection(lua_State *state) {
+            MeshPartInstance &mesh = requireSkinned(state);
+            const auto index = luaL_checkinteger(state, 2);
+            if (index < 1) luaL_error(state, "skin vertex index must be positive");
+            const float *v = luaL_checkvector(state, 3);
+            glm::vec3 rest{0.0f};
+            guarded(state, [&] { rest = mesh.restDirection(static_cast<uint32_t>(index - 1), {v[0], v[1], v[2]}); });
+            lua_pushvector(state, rest.x, rest.y, rest.z);
+            return 1;
         }
 
         int meshClearStains(lua_State *state) {
@@ -643,6 +738,94 @@ namespace york::engine {
             return 0;
         }
 
+        // mesh:SetWounds(sheet?): see YorkEngine.d.luau.
+        static int meshSetWounds(lua_State *state) {
+            auto &bridge = *static_cast<Impl *>(lua_tolightuserdata(state, lua_upvalueindex(1)));
+            MeshPartInstance &mesh = requireSkinned(state);
+            constexpr std::uint32_t kFull = 2048;
+            if (lua_isnoneornil(state, 2)) {
+                guarded(state, [&] { mesh.setWounds(nullptr, {}, std::array{kFull}); });
+                return 0;
+            }
+            luaL_checktype(state, 2, LUA_TTABLE);
+            const auto text = [&](const char *name) {
+                lua_getfield(state, 2, name);
+                if (!lua_isstring(state, -1)) luaL_error(state, "SetWounds needs %s, an image asset id", name);
+                std::string value = lua_tostring(state, -1);
+                lua_pop(state, 1);
+                return value;
+            };
+            const std::string filter = text("Filter"), flesh = text("Flesh");
+            std::vector<std::uint32_t> resolutions;
+            const auto resolution = [&] {
+                const double value = luaL_checknumber(state, -1);
+                resolutions.push_back(value >= 0.0 && value <= 65536.0 ? static_cast<std::uint32_t>(value) : 0u);
+            };
+            lua_getfield(state, 2, "Resolution");
+            if (lua_istable(state, -1))
+                for (int i = 1; i <= lua_objlen(state, -1); ++i) {
+                    lua_rawgeti(state, -1, i);
+                    resolution();
+                    lua_pop(state, 1);
+                }
+            else if (!lua_isnil(state, -1)) resolution();
+            if (resolutions.empty()) resolutions.push_back(kFull);
+            lua_pop(state, 1);
+
+            std::vector<MeshPartInstance::Wound> wounds;
+            lua_getfield(state, 2, "Wounds");
+            if (!lua_isnil(state, -1)) {
+                luaL_checktype(state, -1, LUA_TTABLE);
+                const int list = lua_gettop(state), count = lua_objlen(state, list);
+                wounds.reserve(static_cast<std::size_t>(count));
+                for (int i = 1; i <= count; ++i) {
+                    lua_rawgeti(state, list, i);
+                    luaL_checktype(state, -1, LUA_TTABLE);
+                    const int entry = lua_gettop(state);
+                    const auto number = [&](const char *name, const float fallback) {
+                        lua_getfield(state, entry, name);
+                        const float value = optFloat(state, -1, fallback);
+                        lua_pop(state, 1);
+                        return value;
+                    };
+                    MeshPartInstance::Wound wound;
+                    const float vertex = number("Vertex", 0.0f);
+                    if (vertex < 1.0f) luaL_error(state, "a wound needs its skin Vertex");
+                    wound.vertex = static_cast<std::uint32_t>(vertex) - 1;
+                    wound.size.x = number("Width", 0.0f);
+                    wound.size.y = number("Height", wound.size.x);
+                    wound.angle = number("Angle", 0.0f);
+                    wound.shift = number("Shift", 0.0f);
+                    wound.amount = number("Amount", 1.0f);
+                    wound.wetness = number("Wetness", 1.0f);
+                    wound.relief = number("Relief", 0.0f);
+                    if (const float only = number("Primitive", 0.0f); only >= 1.0f)
+                        wound.primitive = static_cast<std::uint32_t>(only) - 1;
+                    lua_getfield(state, entry, "Down");
+                    if (!lua_isnil(state, -1)) {
+                        const float *v = luaL_checkvector(state, -1);
+                        wound.down = {v[0], v[1], v[2]};
+                    }
+                    lua_pop(state, 1);
+                    lua_getfield(state, entry, "Cell");
+                    if (!lua_isnil(state, -1)) {
+                        luaL_checktype(state, -1, LUA_TTABLE);
+                        for (int k = 0; k < 4; ++k) {
+                            lua_rawgeti(state, -1, k + 1);
+                            wound.cell[k] = checkFloat(state, -1);
+                            lua_pop(state, 1);
+                        }
+                    }
+                    lua_pop(state, 2);
+                    wounds.push_back(wound);
+                }
+            }
+            lua_pop(state, 1);
+            if (!bridge.woundResolver) luaL_error(state, "SetWounds: assets are unavailable");
+            guarded(state, [&] { mesh.setWounds(bridge.woundResolver(filter, flesh), wounds, resolutions); });
+            return 0;
+        }
+
         void install() {
             scripting::detail::installSignalMetatables(state);
             if (luaL_newmetatable(state, trackMeta)) {
@@ -666,6 +849,7 @@ namespace york::engine {
         Invoke invoke;
         ClipResolver resolver;
         MotionResolver motionResolver;
+        WoundResolver woundResolver;
         // A sandbox can have many actors on the same database. Keep one
         // parsed copy per asset in this runtime; MotionMatcher still owns its
         // own cursor and pose, which is what differs between characters.
@@ -681,6 +865,7 @@ namespace york::engine {
     void AnimationBridge::install() { impl_->install(); }
     void AnimationBridge::setClipResolver(ClipResolver resolver) { impl_->resolver = std::move(resolver); }
     void AnimationBridge::setMotionResolver(MotionResolver resolver) { impl_->motionResolver = std::move(resolver); }
+    void AnimationBridge::setWoundResolver(WoundResolver resolver) { impl_->woundResolver = std::move(resolver); }
     std::vector<std::string> AnimationBridge::takeDiagnostics() { return std::exchange(impl_->diagnostics, {}); }
 
     bool AnimationBridge::pushMember(lua_State *state, Instance &instance, const std::string_view key) {
@@ -729,11 +914,22 @@ namespace york::engine {
             else if (key == "GetJointWorldPFrame") lua_pushcfunction(state, meshJointWorldPFrame, "GetJointWorldPFrame");
             else if (key == "GetJointPFrame") lua_pushcfunction(state, meshJointPFrame, "GetJointPFrame");
             else if (key == "SetJointPFrame") lua_pushcfunction(state, meshSetJointPFrame, "SetJointPFrame");
+            else if (key == "SetMorphs") lua_pushcfunction(state, meshSetMorphs, "SetMorphs");
+            else if (key == "WearOn") lua_pushcfunction(state, meshWearOn, "WearOn");
+            else if (key == "GetMorphNames") lua_pushcfunction(state, meshMorphNames, "GetMorphNames");
             else if (key == "ResetPose") lua_pushcfunction(state, meshResetPose, "ResetPose");
             else if (key == "GetClosestSkinVertex") lua_pushcfunction(state, meshClosestSkinVertex, "GetClosestSkinVertex");
+            else if (key == "GetBoneHull") lua_pushcfunction(state, meshBoneHull, "GetBoneHull");
             else if (key == "GetSkinVertexWorldPFrame") lua_pushcfunction(state, meshSkinVertexWorldPFrame, "GetSkinVertexWorldPFrame");
             else if (key == "Stain") lua_pushcfunction(state, meshStain, "Stain");
             else if (key == "ClearStains") lua_pushcfunction(state, meshClearStains, "ClearStains");
+            else if (key == "SetWounds") {
+                lua_pushlightuserdata(state, impl_.get());
+                lua_pushcclosure(state, Impl::meshSetWounds, "SetWounds", 1);
+            }
+            else if (key == "GetSkinVertexPrimitive") lua_pushcfunction(state, meshSkinVertexPrimitive, "GetSkinVertexPrimitive");
+            else if (key == "GetRestDirection") lua_pushcfunction(state, meshRestDirection, "GetRestDirection");
+            else if (key == "IsSkinVertexHidden") lua_pushcfunction(state, meshSkinVertexHidden, "IsSkinVertexHidden");
             else if (key == "HideUnder") lua_pushcfunction(state, meshHideUnder, "HideUnder");
             else if (key == "ShowHidden") lua_pushcfunction(state, meshShowHidden, "ShowHidden");
             else if (key == "SetHandCurl") lua_pushcfunction(state, meshSetHandCurl, "SetHandCurl");

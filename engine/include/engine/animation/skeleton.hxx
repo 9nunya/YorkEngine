@@ -8,12 +8,14 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include <glm/glm.hpp>
 
 #include "engine/animation/animation_clip.hxx"
 #include "types/animation_data.hxx"
+#include "types/mesh_data.hxx"
 #include "types/vertex.hxx"
 
 namespace york::engine {
@@ -36,6 +38,11 @@ namespace york::engine {
         // Model-space matrix of every joint for a local pose (one entry per
         // joint): skeletonRoot * parent chain * local.
         void modelMatrices(std::span<const JointTransform> locals, std::span<glm::mat4> out) const;
+        // One joint's model matrix from its local transform and its parent's current model
+        // matrix (null for a root): the exact product modelMatrices forms for that joint.
+        [[nodiscard]] glm::mat4 modelOf(const JointTransform &local, const glm::mat4 *parentModel) const;
+        // Joints in an order where parents come first.
+        [[nodiscard]] std::span<const uint32_t> order() const noexcept { return order_; }
         // modelMatrices times each joint's inverse bind matrix, what the
         // skinning sum multiplies bind-pose vertices with.
         void skinMatrices(std::span<const glm::mat4> model, std::span<glm::mat4> out) const;
@@ -61,7 +68,20 @@ namespace york::engine {
         // Triangle list over `vertices` (bind space), for surface queries
         // such as MeshPart HideUnder. May be empty.
         std::vector<uint32_t> indices;
+        // The mesh's primitives, ranges of `indices` (MeshPart SetWounds).
+        // Empty: one primitive over them all.
+        std::vector<types::MeshPrimitiveData> primitives;
+        // Shapes the vertices can be blended toward; null when there are none.
+        std::shared_ptr<const std::vector<types::MorphTargetData>> morphs;
     };
+
+    // `source` reshaped: each named morph target added at its weight, and the
+    // normals and tangents turned with the surface. Vertices split along a UV
+    // seam stay one smooth surface. Throws std::invalid_argument for a weight
+    // that is not finite; names the mesh has not got are skipped, so one set
+    // of weights can go to a body and to all its clothes.
+    [[nodiscard]] std::shared_ptr<const SkinnedMeshSource> morphed(
+        const SkinnedMeshSource &source, std::span<const std::pair<std::string, float>> weights);
 
     // Linear blend skinning. `out` is resized to the source's vertex count.
     // A vertex with no influence keeps its bind-pose position.

@@ -44,11 +44,16 @@ namespace york::render {
         // and fog history, and drops the history on a camera cut (a large
         // rotation) so nothing smears across the jump.
         void setViewProjection(const glm::mat4 &viewProjection);
+        // The fog is marched at 1 / `divisor` of the scene's resolution (2 or 4).
+        void setFogDivisor(uint32_t divisor) { fogDivisor_ = divisor; }
 
         // After the slot's fence: size its layers for `extent` (clouds at
         // quarter, fog at half resolution) and point it at this frame's depth.
         void prepare(uint32_t slot, vk::Extent2D extent, vk::ImageView depthView);
         // The depth buffer was remade: rewrite the slot sets next prepare.
+        // The next frame's camera has nothing to do with the last one's (a
+        // script screenshot): retrace it from nothing.
+        void invalidateHistory() noexcept { haveHistory_ = false; }
         void invalidateDepth() { for (Slot &slot : slots_) slot.depthView = vk::ImageView{}; }
 
         // Outside any rendering: the sky map and its mips, and the clouds.
@@ -83,9 +88,14 @@ namespace york::render {
             Image fog;
             vk::ImageView depthView{};
             vk::raii::DescriptorSet set{nullptr};
-            // This frame the slot must fully retrace (no usable history):
-            // the first frame, a resize, or a camera cut.
-            bool reset{true};
+            // This frame the layer must fully retrace (no usable history):
+            // the first frame, a resize, a camera cut, or the other slot
+            // not having drawn it last frame.
+            bool resetClouds{true};
+            bool resetFog{true};
+            // Drawn by the slot's last frame, so readable as history.
+            bool cloudsDrawn{false};
+            bool fogDrawn{false};
         };
 
         void createSkyMap();
@@ -133,10 +143,13 @@ namespace york::render {
         std::array<Slot, kSlots> slots_;
         float frameCounter_{};
 
+        uint32_t fogDivisor_{2};
         // Temporal reprojection state (set by setViewProjection each frame).
         glm::mat4 reprojViewProj_{1.0f};  // last frame's world->clip, pushed to the shaders.
         glm::mat4 prevViewProj_{1.0f};    // kept to become next frame's reproj matrix.
         bool haveHistory_{false};
+        // The slot this frame draws; the other one is its history.
+        uint32_t activeSlot_{0};
         bool cameraCut_{true};            // force a full retrace next frame.
 
         // Sky map amortisation: the map is only re-rendered when the sun,

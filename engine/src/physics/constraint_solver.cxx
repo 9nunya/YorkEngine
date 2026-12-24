@@ -1,4 +1,5 @@
 #include "engine/physics/detail/constraints.hxx"
+#include "engine/physics/detail/solver_options.hxx"
 
 #include <algorithm>
 #include <cmath>
@@ -52,17 +53,49 @@ namespace york::engine::physics::detail {
         }
 
         // Rows whose effective mass is degenerate would apply nothing; leave them out.
+        // The lever arms r x n and W (r x n) are computed once and feed both the
+        // effective mass and the row's response vectors (same expressions as before).
         void addRow(SolverConstraint &joint, RowKind kind, glm::vec3 axis, float target,
                     float minimum = -unlimited, float maximum = unlimited, Accumulator accumulator = Accumulator::None) {
             const bool angular = kind == RowKind::Angular || kind == RowKind::AngularAxis;
-            const float effective = angular ? angularEffectiveMass(joint, axis) : linearEffectiveMass(joint, axis);
-            if (effective < 1e-10f) return;
+            glm::vec3 leverA = axis, leverB = axis, responseA, responseB;
+            float effective;
+            bool reciprocalRow = false;
+            if (angular) {
+                effective = angularEffectiveMass(joint, axis);
+                if (effective < 1e-10f) return;
+                responseA = joint.inverseInertiaA * leverA;
+                responseB = joint.inverseInertiaB * leverB;
+            } else {
+                leverA = glm::cross(joint.offsetA, axis);
+                leverB = glm::cross(joint.offsetB, axis);
+                responseA = joint.inverseInertiaA * leverA;
+                responseB = joint.inverseInertiaB * leverB;
+                if (joint.reciprocalRows) {
+                    // D = mu_a + mu_b + j_a.q_a + j_b.q_b from the lever arms and responses just formed.
+                    effective = joint.a->inverseMass + joint.b->inverseMass + glm::dot(leverA, responseA) +
+                                glm::dot(leverB, responseB);
+                    reciprocalRow = effective >= 1e-10f;
+                    if (!reciprocalRow) ++experimentCounters().reciprocalFallbacks;
+                }
+                // The ordinary form, also whenever the reciprocal one came out unusable:
+                // only its own cutoff may leave a row out.
+                if (!reciprocalRow) {
+                    effective = joint.a->inverseMass + joint.b->inverseMass + glm::dot(axis,
+                        glm::cross(responseA, joint.offsetA) + glm::cross(responseB, joint.offsetB));
+                    if (effective < 1e-10f) return;
+                }
+            }
             Row &row = joint.rows[joint.rowCount++];
-            row = Row{axis, {}, {}, {}, {}, effective, target, minimum, maximum, kind, accumulator};
-            row.angularA = angular ? axis : glm::cross(joint.offsetA, axis);
-            row.angularB = angular ? axis : glm::cross(joint.offsetB, axis);
-            row.responseA = joint.inverseInertiaA * row.angularA;
-            row.responseB = joint.inverseInertiaB * row.angularB;
+            row = Row{axis, {}, {}, {}, {}, effective, 0.0f, target, minimum, maximum, kind, accumulator};
+            if (reciprocalRow) {
+                row.reciprocal = 1.0f / effective;
+                ++experimentCounters().reciprocalRows;
+            }
+            row.angularA = leverA;
+            row.angularB = leverB;
+            row.responseA = responseA;
+            row.responseB = responseB;
         }
 
         float &accumulated(SolverConstraint &joint, Accumulator accumulator) {
@@ -78,7 +111,8 @@ namespace york::engine::physics::detail {
             const bool angular = row.kind == RowKind::Angular || row.kind == RowKind::AngularAxis;
             float relative = glm::dot(b.angularVelocity, row.angularB) - glm::dot(a.angularVelocity, row.angularA);
             if (!angular) relative += glm::dot(b.linearVelocity - a.linearVelocity, row.axis);
-            float lambda = (row.target - relative) / row.effectiveMass;
+            float lambda = row.reciprocal != 0.0f ? (row.target - relative) * row.reciprocal
+                                                  : (row.target - relative) / row.effectiveMass;
             if (row.kind == RowKind::LinearAxis || row.kind == RowKind::AngularAxis) {
                 // Limits and motors clamp the impulse accumulated this substep.
                 float &total = accumulated(joint, row.accumulator);
@@ -112,6 +146,43 @@ namespace york::engine::physics::detail {
             joint.b->angularVelocity += joint.inverseInertiaB * glm::cross(joint.offsetB, impulse);
         }
 
+        // Solves S x = b for symmetric S from its lower triangle (mathematical row,column
+        // indexing; GLM stores columns first) by L D L^T. Rejects nonfinite, nonpositive
+        // or tiny pivots (<= 32 machine epsilons of the largest diagonal).
+        bool solveLdlt(const glm::mat3 &S, glm::vec3 b, glm::vec3 &x) {
+            const double s00 = S[0][0], s10 = S[0][1], s20 = S[0][2], s11 = S[1][1], s21 = S[1][2], s22 = S[2][2];
+            const double scale = std::max({std::abs(s00), std::abs(s11), std::abs(s22)});
+            if (!(scale > 0.0) || !std::isfinite(scale)) return false;
+            const double tiny = 32.0 * std::numeric_limits<double>::epsilon() * scale;
+            const double d0 = s00;
+            if (!(d0 > tiny)) return false;
+            const double l10 = s10 / d0, l20 = s20 / d0;
+            const double d1 = s11 - l10 * l10 * d0;
+            if (!(d1 > tiny)) return false;
+            const double l21 = (s21 - l20 * l10 * d0) / d1;
+            const double d2 = s22 - l20 * l20 * d0 - l21 * l21 * d1;
+            if (!(d2 > tiny) || !std::isfinite(d2)) return false;
+            const double y0 = b.x, y1 = b.y - l10 * y0, y2 = b.z - l20 * y0 - l21 * y1;
+            const double z0 = y0 / d0, z1 = y1 / d1, z2 = y2 / d2;
+            const double x2 = z2, x1 = z1 - l21 * x2, x0 = z0 - l10 * x1 - l20 * x2;
+            if (!std::isfinite(x0) || !std::isfinite(x1) || !std::isfinite(x2)) return false;
+            x = glm::vec3{static_cast<float>(x0), static_cast<float>(x1), static_cast<float>(x2)};
+            return true;
+        }
+
+        // (I + h c M)^-1 b: the ordinary inverse, or LDL^T when selected and sound.
+        glm::vec3 driveSolve(const SolverConstraint &joint, const glm::mat3 &mobility, float scale, glm::vec3 b) {
+            if (joint.motorLdlt) {
+                glm::vec3 x;
+                if (solveLdlt(glm::mat3{1.0f} + mobility * scale, b, x)) {
+                    ++experimentCounters().motorLdltSolves;
+                    return x;
+                }
+                ++experimentCounters().motorLdltFallbacks;
+            }
+            return glm::inverse(glm::mat3{1.0f} + mobility * scale) * b;
+        }
+
         void applyMotor(SolverConstraint &joint, float dt) {
             // The drive is a spring-damper solved implicitly: its force is the one
             // that holds after the velocity change it causes this substep. Applied
@@ -120,9 +191,21 @@ namespace york::engine::physics::detail {
             // (a hand, a foot, any limb about its own long axis) reach at ordinary
             // gains; the drive then chatters at its force and torque caps.
             const float response = joint.damping + joint.stiffness * dt;
+            // A channel is solved only when it can produce an impulse: a response
+            // (stiffness or damping) and a positive cap. An inactive channel's
+            // impulse is exactly zero, so skipping it changes no velocity. The
+            // linear solve runs first and the angular one reads its result.
+            const bool responding = joint.damping != 0.0f || joint.stiffness != 0.0f;
+            const bool linearActive = responding && joint.maxForce > 0.0f;
+            const bool angularActive = responding && joint.maxTorque > 0.0f;
+            joint.drivesSolved = static_cast<std::uint8_t>((linearActive ? 1 : 0) | (angularActive ? 2 : 0));
+            joint.linearImpulse = glm::vec3{0.0f};
+            joint.angularImpulse = glm::vec3{0.0f};
+            if (!linearActive && !angularActive) return;
             const glm::mat3 &inverseInertiaA = joint.inverseInertiaA;
             const glm::mat3 &inverseInertiaB = joint.inverseInertiaB;
             const glm::vec3 offsetA = joint.offsetA, offsetB = joint.offsetB;
+            if (linearActive) {
             const glm::vec3 desiredOffset = joint.frameA.rotation * joint.target.position;
             // The target offset rotates with attachment A, so its velocity must
             // include A's angular motion around the attachment origin.
@@ -133,8 +216,8 @@ namespace york::engine::physics::detail {
             const glm::mat3 linearMobility = glm::mat3{joint.a->inverseMass + joint.b->inverseMass} -
                                              skewA * inverseInertiaA * skewA - skewB * inverseInertiaB * skewB;
             const glm::vec3 force = clampLength(
-                glm::inverse(glm::mat3{1.0f} + linearMobility * (response * dt)) *
-                    (-joint.stiffness * (joint.error - desiredOffset) - response * velocity),
+                driveSolve(joint, linearMobility, response * dt,
+                           -joint.stiffness * (joint.error - desiredOffset) - response * velocity),
                 joint.maxForce);
             const glm::vec3 impulse = force * dt;
             joint.linearImpulse = impulse;
@@ -142,17 +225,106 @@ namespace york::engine::physics::detail {
             joint.b->linearVelocity += impulse * joint.b->inverseMass;
             joint.a->angularVelocity -= inverseInertiaA * glm::cross(offsetA, impulse);
             joint.b->angularVelocity += inverseInertiaB * glm::cross(offsetB, impulse);
+            }
+            if (!angularActive) return;
             const glm::quat target = joint.frameA.rotation * joint.target.rotation;
             const glm::vec3 rotationError = angularError(target, joint.frameB.rotation);
             const glm::vec3 relativeAngular = joint.b->angularVelocity - joint.a->angularVelocity;
             const glm::mat3 angularMobility = inverseInertiaA + inverseInertiaB;
             const glm::vec3 torque = clampLength(
-                glm::inverse(glm::mat3{1.0f} + angularMobility * (response * dt)) *
-                    (joint.stiffness * rotationError - response * relativeAngular),
+                driveSolve(joint, angularMobility, response * dt, joint.stiffness * rotationError - response * relativeAngular),
                 joint.maxTorque);
             joint.angularImpulse = torque * dt;
             joint.a->angularVelocity -= inverseInertiaA * joint.angularImpulse;
             joint.b->angularVelocity += inverseInertiaB * joint.angularImpulse;
+        }
+    }
+
+    namespace {
+        // Entry (i, j) of A = J B J^T over the socket's three translation rows.
+        float socketEntry(const SolverConstraint &joint, int i, int j) {
+            const SolverConstraint::Row &first = joint.rows[i], &second = joint.rows[j];
+            return (joint.a->inverseMass + joint.b->inverseMass) * glm::dot(first.axis, second.axis) +
+                   glm::dot(first.angularA, second.responseA) + glm::dot(first.angularB, second.responseB);
+        }
+
+        // Triangular: keep A's lower triangle and the scalar diagonals. Block: factor A as
+        // L D L^T with mathematical row,column indexing (never GLM's column-first indexing).
+        void prepareSocketBlock(SolverConstraint &joint) {
+            const double scale = std::max({std::abs(static_cast<double>(socketEntry(joint, 0, 0))),
+                                           std::abs(static_cast<double>(socketEntry(joint, 1, 1))),
+                                           std::abs(static_cast<double>(socketEntry(joint, 2, 2)))});
+            const double tiny = 32.0 * std::numeric_limits<double>::epsilon() * scale;
+            double s[3][3];
+            for (int i = 0; i < 3; ++i)
+                for (int j = 0; j < 3; ++j) s[i][j] = socketEntry(joint, i, j);
+            if (!(scale > 0.0) || !std::isfinite(scale)) {
+                ++experimentCounters().socketFallbacks;
+                return;
+            }
+            if (joint.socketStrategy == 1) {
+                for (int i = 0; i < 3; ++i) {
+                    if (!(joint.rows[i].effectiveMass > tiny)) {
+                        ++experimentCounters().socketFallbacks;
+                        return;
+                    }
+                    joint.socketDiagonal[i] = joint.rows[i].effectiveMass;
+                }
+                joint.socketFactor[0] = static_cast<float>(s[1][0]);
+                joint.socketFactor[1] = static_cast<float>(s[2][0]);
+                joint.socketFactor[2] = static_cast<float>(s[2][1]);
+            } else {
+                const double d0 = s[0][0];
+                if (!(d0 > tiny)) { ++experimentCounters().socketFallbacks; return; }
+                const double l10 = s[1][0] / d0, l20 = s[2][0] / d0;
+                const double d1 = s[1][1] - l10 * l10 * d0;
+                if (!(d1 > tiny)) { ++experimentCounters().socketFallbacks; return; }
+                const double l21 = (s[2][1] - l20 * l10 * d0) / d1;
+                const double d2 = s[2][2] - l20 * l20 * d0 - l21 * l21 * d1;
+                if (!(d2 > tiny) || !std::isfinite(d2)) { ++experimentCounters().socketFallbacks; return; }
+                joint.socketDiagonal[0] = static_cast<float>(d0);
+                joint.socketDiagonal[1] = static_cast<float>(d1);
+                joint.socketDiagonal[2] = static_cast<float>(d2);
+                joint.socketFactor[0] = static_cast<float>(l10);
+                joint.socketFactor[1] = static_cast<float>(l20);
+                joint.socketFactor[2] = static_cast<float>(l21);
+            }
+            joint.socketReady = true;
+            ++experimentCounters().socketsPrepared;
+        }
+
+        // One visit: read the velocities once, solve the 3x3, add B J^T x once.
+        void solveSocket(SolverConstraint &joint) {
+            RigidBody &a = *joint.a, &b = *joint.b;
+            float rhs[3];
+            for (int i = 0; i < 3; ++i) {
+                const SolverConstraint::Row &row = joint.rows[i];
+                const float relative = glm::dot(b.angularVelocity, row.angularB) - glm::dot(a.angularVelocity, row.angularA) +
+                                       glm::dot(b.linearVelocity - a.linearVelocity, row.axis);
+                rhs[i] = row.target - relative;
+            }
+            float x[3];
+            const float *f = joint.socketFactor, *d = joint.socketDiagonal;
+            if (joint.socketStrategy == 1) {
+                x[0] = rhs[0] / d[0];
+                x[1] = (rhs[1] - f[0] * x[0]) / d[1];
+                x[2] = (rhs[2] - f[1] * x[0] - f[2] * x[1]) / d[2];
+            } else {
+                const float y1 = rhs[1] - f[0] * rhs[0];
+                const float y2 = rhs[2] - f[1] * rhs[0] - f[2] * y1;
+                const float z0 = rhs[0] / d[0], z1 = y1 / d[1], z2 = y2 / d[2];
+                x[2] = z2;
+                x[1] = z1 - f[2] * x[2];
+                x[0] = z0 - f[0] * x[1] - f[1] * x[2];
+            }
+            for (int i = 0; i < 3; ++i) {
+                const SolverConstraint::Row &row = joint.rows[i];
+                joint.linearImpulse += row.axis * x[i];
+                a.linearVelocity -= row.axis * (x[i] * a.inverseMass);
+                b.linearVelocity += row.axis * (x[i] * b.inverseMass);
+                a.angularVelocity -= row.responseA * x[i];
+                b.angularVelocity += row.responseB * x[i];
+            }
         }
     }
 
@@ -180,22 +352,44 @@ namespace york::engine::physics::detail {
             addRow(joint, RowKind::Linear, axes[axis], -bias * glm::dot(joint.error, axes[axis]) / dt);
         }
 
+        joint.socketReady = false;
+        if (joint.kind == ConstraintKind::BallSocket && joint.socketStrategy != 0 && joint.rowCount == 3)
+            prepareSocketBlock(joint);
+
         if (joint.kind == ConstraintKind::BallSocket && joint.limitsEnabled) {
             const glm::vec3 axisA = axes[0];
             const glm::vec3 axisB = joint.frameB.rotation * glm::vec3{1, 0, 0};
             const glm::vec3 cross = glm::cross(axisA, axisB);
             const float sine = glm::length(cross);
-            const float swing = std::atan2(sine, glm::clamp(glm::dot(axisA, axisB), -1.0f, 1.0f));
-            if (swing > joint.maxSwing) {
+            const float cosine = glm::clamp(glm::dot(axisA, axisB), -1.0f, 1.0f);
+            // s cos(max) - c sin(max) = sin(swing - max): clearly negative means inside the cone.
+            const bool swingInside = joint.limitTrigReady && std::isfinite(sine) &&
+                                     sine * joint.limitTrig[1] - cosine * joint.limitTrig[0] < -1e-5f;
+            if (swingInside) ++experimentCounters().swingTestsSkipped;
+            else if (joint.limitTest) ++experimentCounters().limitTestFallbacks;
+            const float swing = swingInside ? 0.0f : std::atan2(sine, cosine);
+            if (!swingInside && swing > joint.maxSwing) {
                 // At 180 degrees the cross product is zero, but any perpendicular
                 // axis can rotate the attachment back toward the allowed cone.
                 const glm::vec3 correctionAxis = sine > 1e-6f ? cross / sine : axes[1];
                 addRow(joint, RowKind::AngularAxis, correctionAxis, -bias * (swing - joint.maxSwing) / dt,
                        -unlimited, 0.0f, Accumulator::Swing);
             }
-            const float twist = hingeAngle(joint.frameA.rotation, joint.frameB.rotation);
-            const bool lower = twist < joint.lowerLimit;
-            const bool upper = twist > joint.upperLimit;
+            bool twistInside = false;
+            if (joint.limitTrigReady) {
+                glm::quat relative = glm::conjugate(joint.frameA.rotation) * joint.frameB.rotation;
+                if (relative.w < 0.0f) relative = -relative;
+                // Above the lower bound and below the upper one, away from zero-length projections.
+                const float k = std::sqrt(relative.x * relative.x + relative.w * relative.w);
+                twistInside = std::isfinite(k) && k > 0.1f &&
+                              relative.x * joint.limitTrig[3] - relative.w * joint.limitTrig[2] > 1e-5f &&
+                              relative.x * joint.limitTrig[5] - relative.w * joint.limitTrig[4] < -1e-5f;
+                if (twistInside) ++experimentCounters().twistTestsSkipped;
+                else ++experimentCounters().limitTestFallbacks;
+            }
+            const float twist = twistInside ? 0.0f : hingeAngle(joint.frameA.rotation, joint.frameB.rotation);
+            const bool lower = !twistInside && twist < joint.lowerLimit;
+            const bool upper = !twistInside && twist > joint.upperLimit;
             if (lower || upper)
                 addRow(joint, RowKind::AngularAxis, axisA,
                        -bias * (twist - (lower ? joint.lowerLimit : joint.upperLimit)) / dt,
@@ -258,7 +452,12 @@ namespace york::engine::physics::detail {
             }
             return;
         }
-        for (std::uint8_t index = 0; index < joint.rowCount; ++index)
+        std::uint8_t index = 0;
+        if (joint.socketReady) {
+            solveSocket(joint);
+            index = 3;
+        }
+        for (; index < joint.rowCount; ++index)
             solveRow(joint, joint.rows[index]);
     }
 }

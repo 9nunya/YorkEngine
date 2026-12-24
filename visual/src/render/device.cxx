@@ -284,6 +284,8 @@ namespace york::render {
         featureChain.get<vk::PhysicalDeviceFeatures2>().features.independentBlend = capabilities_.independentBlend;
         featureChain.get<vk::PhysicalDeviceFeatures2>().features.drawIndirectFirstInstance =
             capabilities_.drawIndirectFirstInstance;
+        featureChain.get<vk::PhysicalDeviceFeatures2>().features.samplerAnisotropy =
+            capabilities_.maxSamplerAnisotropy > 1.0f;
         vk::PhysicalDeviceVulkan12Features vulkan12{};
         vulkan12.timelineSemaphore = capabilities_.timelineSemaphore;
         vulkan12.pNext = featureChain.get<vk::PhysicalDeviceVulkan13Features>().pNext;
@@ -330,6 +332,9 @@ namespace york::render {
         capabilities_.independentBlend = features.get<vk::PhysicalDeviceFeatures2>().features.independentBlend;
         capabilities_.drawIndirectFirstInstance =
             features.get<vk::PhysicalDeviceFeatures2>().features.drawIndirectFirstInstance;
+        capabilities_.maxSamplerAnisotropy = features.get<vk::PhysicalDeviceFeatures2>().features.samplerAnisotropy
+            ? physicalDevice_.getProperties().limits.maxSamplerAnisotropy
+            : 1.0f;
         LOG_INFO("compute: subgroup {} (arith {}, ballot {}, shuffle {}), shared {} B, timeline {}",
                  capabilities_.subgroupSize, capabilities_.subgroupArithmetic, capabilities_.subgroupBallot,
                  capabilities_.subgroupShuffle, capabilities_.maxComputeSharedMemory, capabilities_.timelineSemaphore);

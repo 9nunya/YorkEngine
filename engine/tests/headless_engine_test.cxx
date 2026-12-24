@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <iostream>
 #include <stdexcept>
 #include <string>
@@ -17,10 +18,35 @@ namespace {
     void check(const bool value, const std::string &message) {
         if (!value) throw std::runtime_error(message);
     }
+
+    // "Auto": what a GPU rated against an M1 Pro (0.44 ms) is given.
+    void testPresetPicking() {
+        using york::engine::GraphicsService;
+        const auto pick = [](const double passMs, const bool tiled, const bool integrated, const double width,
+                             const double height, const int refresh) {
+            return GraphicsService::presetFor({.passMs = passMs, .memory = 4'000'000'000ull,
+                                               .integrated = integrated, .tiled = tiled}, width * height, refresh);
+        };
+        const auto drawn = [](const GraphicsService::Pick &from, const double width, const double height) {
+            const double screen = width * height * 1.0e-6;
+            return from.pixelBudget > 0.0f ? std::min(screen, double{from.pixelBudget}) : screen;
+        };
+        const auto mac = pick(0.44, true, true, 1280, 720, 120);
+        check(mac.preset == "High" && drawn(mac, 1280, 720) > 0.92, "an M1 Pro runs High at a full 720p");
+        const auto big = pick(0.44, true, true, 3840, 2160, 60);
+        check(big.preset == "High" && drawn(big, 3840, 2160) < 8.0, "an M1 Pro scales 4K up");
+        // Whatever the machine, a 720p screen gets every pixel of its own.
+        for (const double passMs : {0.0, 0.05, 0.44, 1.2, 1.5, 6.0, 50.0})
+            for (const int refresh : {0, 60, 120, 240})
+                check(drawn(pick(passMs, false, true, 1280, 720, refresh), 1280, 720) > 0.92, "720p was scaled up");
+        check(pick(1.2, false, true, 1920, 1080, 60).preset == "Low", "an Iris Xe runs Low");
+        check(pick(0.1, false, false, 1920, 1080, 60).preset == "Ultra", "a fast card runs Ultra");
+    }
 }
 
 int main() {
     try {
+        testPresetPicking();
         using namespace york::engine;
         Engine engine{EngineConfig{.windowVisible = false, .headless = true, .headlessTickRate = 240.0}};
         engine.initialize();

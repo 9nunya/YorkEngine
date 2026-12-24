@@ -8,6 +8,7 @@
 #include <string>
 #include <string_view>
 #include <variant>
+#include <unordered_map>
 #include <vector>
 
 #include <glm/glm.hpp>
@@ -119,6 +120,11 @@ namespace york::engine::reflection {
     private:
         Registry();
         std::vector<ClassInfo> classes_;
+        // Built once the table is final: class by name (the first of that name), and for each
+        // class its base-first property list with a name -> first descriptor lookup.
+        std::unordered_map<std::string_view, std::size_t> classByName_;
+        std::vector<std::vector<const PropertyInfo *>> chainProperties_;
+        std::vector<std::unordered_map<std::string_view, const PropertyInfo *>> propertyByName_;
     };
 
     // Readable form for logs, Output and tests: "1.5, 0, -2", "Dynamic", ...

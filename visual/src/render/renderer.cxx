@@ -1,10 +1,14 @@
+#include "render/gpu_rating.hxx"
 #include "render/renderer.hxx"
 #include "render/gpu_markers.hxx"
 #include "platform/boot_timeline.hxx"
 #include "util/logger.hxx"
 
+#include <iostream>
 #include <algorithm>
+#include <iterator>
 #include <array>
+#include <bit>
 #include <chrono>
 #include <cmath>
 #include <cstddef>
@@ -19,6 +23,7 @@
 #include <glm/ext/matrix_clip_space.hpp>
 #include <glm/ext/matrix_transform.hpp>
 #include <glm/gtc/matrix_transform.hpp>
+#include <glm/gtc/packing.hpp>
 
 #include "render/visual_assets.hxx"
 #include "types/fragment_material_params.hxx"
@@ -74,6 +79,14 @@ namespace york::render {
 
             void record(double waitMs, double acquireMs, double uploadMs, double recordMs, double presentMs,
                         double totalMs) {
+                // Beside the engine's own line for the same frame.
+                static const double spikeMs = [] {
+                    const char *value = std::getenv("YORK_FRAME_SPIKES");
+                    return value != nullptr ? std::strtod(value, nullptr) : 0.0;
+                }();
+                if (spikeMs > 0.0 && totalMs > spikeMs)
+                    std::cerr << "[spike] renderer " << totalMs << " ms | fence " << waitMs << " acquire " << acquireMs
+                              << " upload " << uploadMs << " record " << recordMs << " submit+present " << presentMs << '\n';
                 wait_ += waitMs;
                 acquire_ += acquireMs;
                 upload_ += uploadMs;
@@ -121,7 +134,7 @@ namespace york::render {
         // Triangles submitted per frame by kind (YORK_FRAME_TIMING), to tell
         // a geometry-bound pass from a fill-bound one.
         struct TriangleCounts {
-            std::uint64_t scene{}, trees{}, grass{}, shadow{}, frames{};
+            std::uint64_t scene{}, trees{}, grass{}, shadow{}, kept{}, frames{};
         };
         TriangleCounts gTriangles;
 
@@ -154,8 +167,8 @@ namespace york::render {
                     fog_ / n, post_ / n, effects_ / n);
                 if (gTriangles.frames > 0) {
                     const double f = static_cast<double>(gTriangles.frames) * 1000.0;
-                    std::fprintf(stderr, "[frame] ktris/frame scene(terrain+parts) %.0f | trees %.0f | grass %.0f | shadow %.0f\n",
-                                 gTriangles.scene / f, gTriangles.trees / f, gTriangles.grass / f, gTriangles.shadow / f);
+                    std::fprintf(stderr, "[frame] ktris/frame scene(terrain+parts) %.0f | trees %.0f | grass %.0f | shadow %.0f | shadow kept %.0f\n",
+                                 gTriangles.scene / f, gTriangles.trees / f, gTriangles.grass / f, gTriangles.shadow / f, gTriangles.kept / f);
                     gTriangles = {};
                 }
                 preparation_ = shadow_ = sky_ = opaque_ = fog_ = post_ = effects_ = 0.0;
@@ -184,6 +197,13 @@ namespace york::render {
             gpu_markers::destroy();
     }
 
+    namespace {
+        // The atlas a primitive's stains are in: one per surface and material.
+        uint64_t stainKey(const uint64_t surface, const types::MeshPrimitiveData &primitive) {
+            return surface | static_cast<uint64_t>((primitive.materialIndex.value_or(0xfffeu) + 1u) & 0xffffu) << 48;
+        }
+    }
+
     void Renderer::initialize() {
         namespace boot = platform::boot;
         createShadowResources();
@@ -191,6 +211,7 @@ namespace york::render {
         // Before the frame sets are written: they bind its sky map.
         static_assert(Atmosphere::kSlots >= maxFramesInFlight);
         atmosphere_ = std::make_unique<Atmosphere>(device_, pipeline_);
+        atmosphere_->setFogDivisor(lite_ ? 4 : 2);
         boot::mark("  passes: atmosphere");
         static_assert(PostProcess::kSlots >= maxFramesInFlight);
         postProcess_ = std::make_unique<PostProcess>(device_, pipeline_);
@@ -201,6 +222,10 @@ namespace york::render {
         stainAtlases_ = std::make_unique<StainAtlases>(
             device_, [this](const std::string_view name) { return pipeline_.shaderModule(name); });
         boot::mark("  passes: stain atlases");
+        static_assert(WoundAtlases::kSlots >= maxFramesInFlight);
+        woundAtlases_ = std::make_unique<WoundAtlases>(
+            device_, [this](const std::string_view name) { return pipeline_.shaderModule(name); });
+        boot::mark("  passes: wound atlases");
         static_assert(ScreenEffects::kSlots >= maxFramesInFlight);
         screenEffects_ = std::make_unique<ScreenEffects>(device_, pipeline_);
         boot::mark("  passes: screen effects");
@@ -299,6 +324,29 @@ namespace york::render {
         cascadeDue_.fill(true);
     }
 
+    void Renderer::setLite(const bool lite) {
+        lite_ = lite;
+        if (atmosphere_)
+            atmosphere_->setFogDivisor(lite ? 4 : 2);
+    }
+
+    void Renderer::setLampShadowSize(const uint32_t size) {
+        if (size == lampAtlasSize_ || size == 0)
+            return;
+        lampAtlasSize_ = size;
+        if (!lampLive_)
+            return;   // before initialize()
+        device_.getDevice().waitIdle();
+        createLampShadowResources();
+        const vk::DescriptorImageInfo lampInfo{
+            .sampler = *lampLive_->sampler(), .imageView = lampLive_->view(),
+            .imageLayout = vk::ImageLayout::eShaderReadOnlyOptimal};
+        for (const auto &set : descriptorSets_)
+            device_.getDevice().updateDescriptorSets(vk::WriteDescriptorSet{
+                .dstSet = *set, .dstBinding = 4, .dstArrayElement = 0, .descriptorCount = 1,
+                .descriptorType = vk::DescriptorType::eCombinedImageSampler, .pImageInfo = &lampInfo}, {});
+    }
+
     vk::Extent2D Renderer::sceneExtentFor(const vk::Extent2D outputExtent) const {
         if (renderScale_ >= 0.999f || outputExtent.width == 0 || outputExtent.height == 0)
             return outputExtent;
@@ -359,10 +407,10 @@ namespace york::render {
                 .type = vk::DescriptorType::eUniformBuffer,
                 .descriptorCount = mfTimesUbCount
             },
-            // bindings 1-3 of set 0: shadow, sky and liquid stain map, per frame slot.
+            // bindings 1-5 of set 0: shadow, sky, liquid stain and lamp shadow map and probes, per frame slot.
             vk::DescriptorPoolSize{
                 .type = vk::DescriptorType::eCombinedImageSampler,
-                .descriptorCount = 3 * maxFramesInFlight
+                .descriptorCount = 5 * maxFramesInFlight
             },
         };
         const vk::DescriptorPoolCreateInfo poolInfo{
@@ -426,6 +474,21 @@ namespace york::render {
             };
             device_.getDevice().updateDescriptorSets(write, {});
         }
+
+        // binding 5: the light probes, a single dark one until some arrive.
+        createProbeTexture({1, 1, 1});
+
+        // binding 4: the lamps' shadow atlas (fixed size, never reallocated).
+        createLampShadowResources();
+        const vk::DescriptorImageInfo lampInfo{
+            .sampler = *lampLive_->sampler(),
+            .imageView = lampLive_->view(),
+            .imageLayout = vk::ImageLayout::eShaderReadOnlyOptimal,
+        };
+        for (const auto &set : descriptorSets_)
+            device_.getDevice().updateDescriptorSets(vk::WriteDescriptorSet{
+                .dstSet = *set, .dstBinding = 4, .dstArrayElement = 0, .descriptorCount = 1,
+                .descriptorType = vk::DescriptorType::eCombinedImageSampler, .pImageInfo = &lampInfo}, {});
 
         // binding 3: this slot's liquid stain map (fixed size, never reallocated).
         createStainMapResources();
@@ -612,9 +675,9 @@ namespace york::render {
         frameUniforms.cameraPosition = glm::vec4{glm::vec3{glm::inverse(frame.camera.view)[3]}, 1.0f};
         frameUniforms.ambientColor = glm::vec4{frame.ambientColor, 1.0f};
         frameUniforms.counts.x = static_cast<uint32_t>(frame.lights.size());
-        frameUniforms.counts.z = pipeline_.getColorFormat() == vk::Format::eB8G8R8A8Srgb ||
-                                 pipeline_.getColorFormat() == vk::Format::eR8G8B8A8Srgb
-            ? 1u : 0u;
+        // Below this irradiance (float bits) a light adds a fraction of one
+        // step of the final picture's 256, so standard.frag skips it.
+        frameUniforms.counts.z = std::bit_cast<uint32_t>(0.002f / std::max(postProcess_->exposure(), 1.0e-4f));
 
         const auto normalizeOr = [](const glm::vec3 value, const glm::vec3 fallback) {
             return glm::length(value) > 1.0e-6f ? glm::normalize(value) : fallback;
@@ -635,7 +698,34 @@ namespace york::render {
                 light.innerConeCos, light.outerConeCos, light.castsShadows ? 1.0f : 0.0f, 0.0f};
             if (!shadowLightIndex && light.type == types::LightType::Directional && light.castsShadows)
                 shadowLightIndex = index;
+
+            LampTile &lamp = lampTiles_[index];
+            lamp.used = light.type != types::LightType::Directional && light.castsShadows && light.intensity > 0.0f;
+            if (!lamp.used)
+                continue;
+            // One tile along the lamp's axis: the whole cone of a spot, and
+            // the 150 degrees a point light shines most of its light into
+            // (down, unless it is turned). Beyond it a point casts none.
+            const float halfAngle = light.type == types::LightType::Spot
+                ? std::clamp(std::acos(std::clamp(light.outerConeCos, -1.0f, 1.0f)) + glm::radians(1.0f),
+                             glm::radians(5.0f), glm::radians(77.0f))
+                : glm::radians(75.0f);
+            // Past the lamp's own glass and housing.
+            constexpr float kLampNear = 0.25f;
+            const float lampFar = std::max(light.range > 0.0f ? light.range : 60.0f, 1.0f);
+            const glm::vec3 up = std::abs(direction.y) > 0.99f ? glm::vec3{1.0f, 0.0f, 0.0f}
+                                                                : glm::vec3{0.0f, 1.0f, 0.0f};
+            const glm::mat4 projection = glm::perspectiveRH_ZO(2.0f * halfAngle, 1.0f, kLampNear, lampFar);
+            lamp.viewProj = projection * glm::lookAtRH(light.position, light.position + direction, up);
+            const float tileTexels = static_cast<float>(lampLive_->extent().width / kLampTilesAcross);
+            constexpr float kLampWidth = 0.16f;
+            lamp.params = {projection[2][2], projection[3][2], 2.0f * std::tan(halfAngle) / tileTexels, kLampWidth};
+            frameUniforms.lampViewProj[index] = lamp.viewProj;
+            frameUniforms.lampParams[index] = lamp.params;
+            gpuLight.spotAndShadow.w = static_cast<float>(index + 1);
         }
+        for (size_t index = frame.lights.size(); index < lampTiles_.size(); ++index)
+            lampTiles_[index].used = false;
 
         if (shadowLightIndex) {
             const types::Light &keyLight = frame.lights[*shadowLightIndex];
@@ -657,6 +747,12 @@ namespace york::render {
             constexpr std::array<float, 4> kCascadeShare{0.05f, 0.15f, 0.4f, 1.0f};
             const float nearPlane = std::max(0.01f, distance - shadowRadius * 1.5f);
             const float farPlane = distance + shadowRadius * 1.5f;
+            const bool kept = frame.spatialRevision != 0 && frame.instanced.empty();
+            if (kept != cascadeKept_ || frame.spatialRevision != cascadeSceneRevision_)
+                for (CascadeCache &cache : cascadeCache_)
+                    cache.valid = false;
+            cascadeKept_ = kept;
+            cascadeSceneRevision_ = frame.spatialRevision;
             for (std::size_t cascade = 0; cascade < 4; ++cascade) {
                 const float radius = std::max(shadowRadius * kCascadeShare[cascade], 2.0f);
                 // Centred a little ahead of the camera (most of what is seen)
@@ -680,9 +776,11 @@ namespace york::render {
                                       (cascade == 1 ? frameNumber_ % 2 == 1
                                        : cascade == 2 ? frameNumber_ % 2 == 0 : frameNumber_ % 4 == 3);
                 const bool stale = !cache.valid || cache.radius != radius ||
-                                   glm::dot(cache.direction, direction) < 0.9999995f ||
+                                   // A tenth of a degree, a quarter for what is only seen from afar.
+                                   glm::dot(cache.direction, direction) < (cascade < 2 ? 0.9999985f : 0.99999f) ||
                                    glm::distance(cache.centre, centre) > radius * 0.2f;
-                if (periodic || stale) {
+                cascadeFixedDue_[cascade] = cascadeFixedDue_[cascade] || stale;
+                if (stale || (periodic && !kept)) {
                     const glm::vec3 eye = centre + direction * distance;
                     const glm::mat4 lightView = glm::lookAtRH(eye, centre, up);
                     cache = {.viewProj = glm::orthoRH_ZO(-radius, radius, -radius, radius, nearPlane, farPlane) * lightView,
@@ -728,7 +826,17 @@ namespace york::render {
         frameUniforms.cloudExtra = glm::vec4{sky.cloudOffset, sky.enabled && sky.clouds ? 1.0f : 0.0f,
                                              std::max(sky.volumetricDistance, 1.0f)};
         frameUniforms.wind = glm::vec4{sky.wind, std::max(sky.gustiness, 0.0f)};
-        frameUniforms.cloudColor = glm::vec4{glm::max(sky.cloudColor, glm::vec3{0.0f}), 0.0f};
+        frameUniforms.cloudColor = glm::vec4{glm::max(sky.cloudColor, glm::vec3{0.0f}),
+                                             std::max(sky.lampGlow, 0.0f)};
+
+        if (sky.probes != nullptr && !sky.probes->lamps.empty() && sky.probeStrength > 0.0f) {
+            // Nothing is recorded yet, so the set may still be rewritten;
+            // recordLightProbes fills it before the scene reads it.
+            if (probes_.size != sky.probes->size)
+                createProbeTexture(sky.probes->size);
+            frameUniforms.probeOrigin = glm::vec4{sky.probes->origin, sky.probeStrength};
+            frameUniforms.probeSize = glm::vec4{glm::vec3{sky.probes->size}, 1.0f / std::max(sky.probes->spacing, 0.01f)};
+        }
 
         const WeatherFrameData &weather = frame.weather;
         // The liquid stain map lies over the surface layer's level 1.
@@ -742,8 +850,9 @@ namespace york::render {
                 stained = true;
             }
         }
-        frameUniforms.weather = glm::vec4{std::clamp(weather.wetness, 0.0f, 1.0f), std::clamp(weather.rain, 0.0f, 1.0f),
-                                          weather.time, stained ? 1.0f : 0.0f};
+        frameUniforms.weather = glm::vec4{std::clamp(std::max(weather.wetness, sky.wetness), 0.0f, 1.0f),
+                                          std::clamp(std::max(weather.rain, sky.rain), 0.0f, 1.0f),
+                                          sky.enabled ? sky.time : weather.time, stained ? 1.0f : 0.0f};
 
         // Grass colours and trampling, from whichever grass batch carries
         // them (every grass batch of a frame names the same data).
@@ -813,7 +922,10 @@ namespace york::render {
         gpu_markers::mark(commandBuffer, "fluidPrep");
         // The light-space shadow pass runs first: its depth image is sampled
         // by the scene pass, wherever that one draws.
+        findMovers(assets, frame);
         recordShadowPass(commandBuffer, frameIndex, assets, frame);
+        recordLampShadows(commandBuffer, frameIndex, assets, frame);
+        recordLightProbes(commandBuffer, frame);
         writeGpuStage(commandBuffer, frameIndex, AfterShadow);
         gpu_markers::mark(commandBuffer, "shadow");
 
@@ -849,6 +961,16 @@ namespace york::render {
             recordOverlayPass(commandBuffer, frameIndex, imageView, extent);
         } else {
             const auto extent = swapchain_.getExtent();
+            if (gpuTimingEnabled_) {
+                // Says what size the scene really rendered at, once per change.
+                static vk::Extent2D loggedScene, loggedOutput;
+                const vk::Extent2D scene = sceneExtentFor(extent);
+                if (scene != loggedScene || extent != loggedOutput) {
+                    std::printf("[extent] scene %ux%u output %ux%u\n", scene.width, scene.height, extent.width, extent.height);
+                    loggedScene = scene;
+                    loggedOutput = extent;
+                }
+            }
             recordScenePass(commandBuffer, frameIndex, swapchain_.getImages()[imageIndex], swapchain_.getImageViews()[imageIndex],
                             sceneExtentFor(extent), extent, *depthBuffer_, assets, frame,
                             swapchain_.supportsTransferSource());
@@ -888,6 +1010,7 @@ namespace york::render {
         // PostProcess exposes and tonemaps it into `colorImage` afterwards.
         // This slot's fence has signalled, so its images may be rebuilt.
         postProcess_->prepare(frameIndex, extent, frame.post, depthBuffer.view(), depthBuffer.image(), outputExtent);
+        atmosphere_->setViewProjection(frame.camera.projection * frame.camera.view);
         atmosphere_->prepare(frameIndex, extent, depthBuffer.view());
         const vk::DescriptorSet frameSet = *descriptorSets_[frameIndex];
         // The sky map (image lighting for everything below) and the clouds.
@@ -984,9 +1107,10 @@ namespace york::render {
             0,
             sets,
             {});
-        // Set 2 (stains): instanced geometry has none; each item binds its own.
+        // Sets 2 and 3 (stains, wounds): instanced geometry has none; each item
+        // binds its own.
         commandBuffer.bindDescriptorSets(vk::PipelineBindPoint::eGraphics, *pipeline_.getPipelineLayout(), 2,
-                                         std::array{stainAtlases_->defaultSampleSet()}, {});
+                                         std::array{stainAtlases_->defaultSampleSet(), woundAtlases_->defaultSampleSet()}, {});
 
         // Negative-height viewport keeps +Y up in clip space, the same for the
         // window and for offscreen targets.
@@ -1005,7 +1129,9 @@ namespace york::render {
         drawInstanced(commandBuffer, frameIndex, assets, frame, *pipeline_.getPipelineLayout(), false);
         gpu_markers::mark(commandBuffer, "opaque: foliage");
         drawSceneObjects(commandBuffer, frameIndex, assets, frame, *pipeline_.getPipelineLayout(),
-                         true, false, false, pipeline_);
+                         true, false, false, pipeline_, glm::mat4{1.0f}, Casters::All, Surfaces::Solid);
+        drawSceneObjects(commandBuffer, frameIndex, assets, frame, *pipeline_.getPipelineLayout(),
+                         true, false, false, pipeline_, glm::mat4{1.0f}, Casters::All, Surfaces::Cutout);
         gpu_markers::mark(commandBuffer, "opaque: objects");
         // The sky lands only where no opaque geometry wrote depth.
         if (frame.sky.enabled)
@@ -1023,6 +1149,7 @@ namespace york::render {
                               vk::AccessFlagBits::eDepthStencilAttachmentWrite,
                               vk::PipelineStageFlagBits::eEarlyFragmentTests | vk::PipelineStageFlagBits::eFragmentShader,
                               vk::AccessFlagBits::eDepthStencilAttachmentRead | vk::AccessFlagBits::eShaderRead);
+        recordVelocity(commandBuffer, frameIndex, assets, frame, depthBuffer, extent);
         // Occluded sky light comes off the opaque scene before the fog lands.
         postProcess_->recordAmbientOcclusion(commandBuffer, frameIndex, frame);
         gpu_markers::mark(commandBuffer, "gtao");
@@ -1058,13 +1185,21 @@ namespace york::render {
         commandBuffer.beginRendering(renderingInfo);
         commandBuffer.setViewport(0, viewport);
         commandBuffer.setScissor(0, scissor);
+        // See-through things that lie against something solid (grime on a
+        // wall, glass in a window, a fighter's lashes) go under the haze with
+        // it: drawn after, they stood out of it at full strength. The rest may
+        // hang in front of a far background whose haze is not theirs.
+        commandBuffer.bindDescriptorSets(vk::PipelineBindPoint::eGraphics, *pipeline_.getPipelineLayout(), 0,
+                                         sets, {});
+        drawSceneObjects(commandBuffer, frameIndex, assets, frame, *pipeline_.getPipelineLayout(),
+                         true, true, false, pipeline_, glm::mat4{1.0f}, Casters::Fixed);
         atmosphere_->recordFogApply(commandBuffer, frameIndex, frameSet, extent, frame.sky);
         // The atmosphere's pipeline layout differs; bind the frame set for the
         // scene programs again.
         commandBuffer.bindDescriptorSets(vk::PipelineBindPoint::eGraphics, *pipeline_.getPipelineLayout(), 0,
                                          sets, {});
         drawSceneObjects(commandBuffer, frameIndex, assets, frame, *pipeline_.getPipelineLayout(),
-                         true, true, false, pipeline_);
+                         true, true, false, pipeline_, glm::mat4{1.0f}, Casters::Moving);
         commandBuffer.endRendering();
         writeGpuStage(commandBuffer, frameIndex, AfterFog);
         gpu_markers::mark(commandBuffer, "fogApply+transparent");
@@ -1173,6 +1308,8 @@ namespace york::render {
 
     void Renderer::invalidateTemporalHistory() noexcept {
         if (postProcess_) postProcess_->invalidateHistory();
+        if (atmosphere_) atmosphere_->invalidateHistory();
+        previousPartsViewProj_.reset();
     }
 
     CapturedImage Renderer::captureViewport() {
@@ -1526,7 +1663,7 @@ namespace york::render {
         // instances have none.
         if (!shadowPass && !frame.instanced.empty())
             commandBuffer.bindDescriptorSets(vk::PipelineBindPoint::eGraphics, pipelineLayout, 2,
-                                             std::array{stainAtlases_->defaultSampleSet()}, {});
+                                             std::array{stainAtlases_->defaultSampleSet(), woundAtlases_->defaultSampleSet()}, {});
         // Grass draws come in runs of one kind over many tiles: only the
         // first instance differs, so mesh, material and push constants are
         // bound once per run.
@@ -1704,15 +1841,17 @@ namespace york::render {
             const auto at = offsets.find(item);
             return at != offsets.end() ? at->second : kNoDeformation;
         }
-        const auto &offsets = deformedRings_[slot].offsets;
+        const auto &offsets = skinned().offsets;
         return item < offsets.size() ? offsets[item] : kNoDeformation;
     }
 
     void Renderer::uploadDeformedVertices(const uint32_t frameIndex, const RenderFrame &frame) {
-        DeformedVertexRing &ring = deformedRings_[frameIndex];
+        ringNow_ = (ringNow_ + 1) % deformedRings_.size();
+        DeformedVertexRing &ring = deformedRings_[ringNow_];
         const bool indexed = !sceneVisibility_.nodes.empty();
         auto &sparse = indexedDeformedOffsets_[frameIndex];
         sparse.clear();
+        ring.cutAway.clear();
         if (!indexed)
             ring.offsets.assign(frame.items.size(), kNoDeformation);
         const auto count = nonSpatialCount(frame.items.size());
@@ -1733,6 +1872,9 @@ namespace york::render {
             if (!item.visible || item.deformedVertices.empty())
                 continue;
             std::memcpy(bytes + offset, item.deformedVertices.data(), item.deformedVertices.size_bytes());
+            // HideUnder marks the skin it cuts away with a negative alpha.
+            if (std::ranges::any_of(item.deformedVertices, [](const types::Vertex &v) { return v.color.a < 0.0f; }))
+                ring.cutAway.push_back(offset);
             if (indexed) sparse.emplace(index, offset);
             else ring.offsets[index] = offset;
             offset += item.deformedVertices.size_bytes();
@@ -1741,12 +1883,22 @@ namespace york::render {
 
     void Renderer::recordStains(vk::raii::CommandBuffer &commandBuffer, const uint32_t frameIndex,
                                 const VisualAssets &assets, const RenderFrame &frame) {
-        const DeformedVertexRing &ring = deformedRings_[frameIndex];
+        const DeformedVertexRing &ring = skinned();
         std::vector<StainAtlases::Draw> draws;
+        std::vector<WoundAtlases::Draw> wounded;
+        // One list per draw; the draws' spans point into them.
+        std::vector<std::vector<types::MeshPrimitiveData>> parts;
         const auto count = nonSpatialCount(frame.items.size());
         for (std::size_t i = 0; i < count; ++i) {
             const auto index = nonSpatialIndex(i);
             const RenderItem &item = frame.items[index];
+            if (item.wounds && item.visible) {
+                const glm::mat4 &world = item.worldTransform;
+                wounded.push_back({.layer = item.wounds,
+                                   .vertexBuffer = assets.mesh(item.mesh).geometry().getVertexBuffer(),
+                                   .scale = {glm::length(glm::vec3{world[0]}), glm::length(glm::vec3{world[1]}),
+                                             glm::length(glm::vec3{world[2]})}});
+            }
             if (item.stainSurface == 0 || item.stainResolution == 0)
                 continue;
             StainAtlases::Draw draw{
@@ -1767,14 +1919,28 @@ namespace york::render {
                 draw.vertexBuffer = deformed ? *ring.buffer : mesh.geometry().getVertexBuffer();
                 draw.vertexOffset = deformed ? offset : 0;
                 draw.indexBuffer = mesh.geometry().getIndexBuffer();
-                draw.primitives = mesh.primitives();
                 const glm::mat4 &world = item.worldTransform;
                 draw.scale = {glm::length(glm::vec3{world[0]}), glm::length(glm::vec3{world[1]}),
                               glm::length(glm::vec3{world[2]})};
             }
-            draws.push_back(draw);
+            // Every material has a uv0 space of its own: each gets its own
+            // atlas, or a stain on one would show on the others too.
+            const auto &all = assets.mesh(item.mesh).primitives();
+            for (auto primitive = all.begin(); primitive != all.end(); ++primitive) {
+                const uint64_t key = stainKey(item.stainSurface, *primitive);
+                const auto same = [&](const types::MeshPrimitiveData &other) { return stainKey(item.stainSurface, other) == key; };
+                if (std::any_of(all.begin(), primitive, same))
+                    continue;
+                draw.surface = key;
+                if (item.visible) {
+                    std::ranges::copy_if(all, std::back_inserter(parts.emplace_back()), same);
+                    draw.primitives = parts.back();
+                }
+                draws.push_back(draw);
+            }
         }
         const double now = std::chrono::duration<double>(std::chrono::steady_clock::now() - stainClock_).count();
+        woundAtlases_->record(*commandBuffer, frameIndex, wounded, now);
         stainAtlases_->record(*commandBuffer, frameIndex, draws, now);
     }
 
@@ -1887,6 +2053,63 @@ namespace york::render {
         for (std::size_t i = prefix; i < frameItems; ++i) out.push_back(i);
     }
 
+    namespace {
+        // Scenery whose lamp shadow can be kept from frame to frame. Without
+        // a spatial revision nothing says when it moves, so nothing is kept.
+        bool castsFixedShadow(const RenderFrame &frame, const RenderItem &item) {
+            return frame.spatialRevision != 0 && item.stableSpatialBounds && item.deformedVertices.empty();
+        }
+
+        // What moves, as a world sphere. A skinned item's vertices are this
+        // frame's own: a few hundred bound it well enough with some slack.
+        glm::vec4 movingSphere(const VisualAssets &assets, const RenderItem &item) {
+            glm::vec3 lo{0.0f}, hi{0.0f};
+            float slack = 0.0f;
+            if (const auto &vertices = item.deformedVertices; !vertices.empty()) {
+                lo = hi = vertices.front().position;
+                const std::size_t step = std::clamp<std::size_t>(vertices.size() / 256, 1, 32);
+                for (std::size_t v = 0; v < vertices.size(); v += step) {
+                    lo = glm::min(lo, vertices[v].position);
+                    hi = glm::max(hi, vertices[v].position);
+                }
+                slack = 0.1f;
+            } else {
+                const auto &mesh = assets.mesh(item.mesh);
+                lo = mesh.boundsMin();
+                hi = mesh.boundsMax();
+            }
+            const glm::mat4 &world = item.worldTransform;
+            const float scale = std::max({glm::length(glm::vec3{world[0]}), glm::length(glm::vec3{world[1]}),
+                                          glm::length(glm::vec3{world[2]})});
+            return {glm::vec3{world * glm::vec4{(lo + hi) * 0.5f, 1.0f}}, 0.5f * glm::length(hi - lo) * scale + slack};
+        }
+
+        // Bit per frame light that cannot reach anything in `sphere`, by its
+        // range or its cone. standard.frag then does not even look at it.
+        uint32_t lightsOutOfReach(const RenderFrame &frame, const glm::vec4 &sphere) {
+            uint32_t none = 0;
+            const glm::vec3 centre{sphere};
+            for (std::size_t i = 0; i < std::min<std::size_t>(frame.lights.size(), types::kMaxFrameLights); ++i) {
+                const types::Light &light = frame.lights[i];
+                if (light.type == types::LightType::Directional)
+                    continue;
+                const glm::vec3 to = centre - light.position;
+                const float distance = glm::length(to);
+                bool reaches = light.intensity > 0.0f && (light.range <= 0.0f || distance < light.range + sphere.w);
+                if (reaches && light.type == types::LightType::Spot && distance > sphere.w &&
+                    glm::length(light.spotDirection) > 1.0e-6f) {
+                    // Outside the cone by more than the sphere's own angle.
+                    const float angle = std::acos(std::clamp(
+                        glm::dot(to / distance, glm::normalize(light.spotDirection)), -1.0f, 1.0f));
+                    reaches = angle - std::asin(std::min(sphere.w / distance, 1.0f)) <
+                              std::acos(std::clamp(light.outerConeCos, -1.0f, 1.0f)) + 0.01f;
+                }
+                none |= reaches ? 0u : 1u << i;
+            }
+            return none;
+        }
+    }
+
     void Renderer::drawSceneObjects(vk::raii::CommandBuffer &commandBuffer,
                                     const uint32_t frameIndex,
                                     const VisualAssets &assets,
@@ -1896,16 +2119,17 @@ namespace york::render {
                                     const bool transparentPass,
                                     const bool shadowPass,
                                     const RenderPipeline &pipeline,
-                                    const glm::mat4 &shadowViewProj) const {
-        const DeformedVertexRing &ring = deformedRings_[frameIndex];
+                                    const glm::mat4 &shadowViewProj, const Casters casters,
+                                    const Surfaces surfaces, const float shadowTexel) const {
+        const DeformedVertexRing &ring = skinned();
         // Mesh LOD: how many pixels one unit spans at one unit from the
         // camera, and where the camera is. Shadow cascades use the main
         // camera's levels too, so a shadow never outdetails its caster.
-        static const float lodPixelError = [] {
+        static const float forcedError = [] {
             const char *env = std::getenv("YORK_LOD_PIXEL_ERROR");
-            const float value = env != nullptr ? std::strtof(env, nullptr) : 0.0f;
-            return value > 0.0f ? value : 1.5f;
+            return env != nullptr ? std::strtof(env, nullptr) : 0.0f;
         }();
+        const float lodPixelError = forcedError > 0.0f ? forcedError : lodPixelError_;
         const glm::vec3 cameraPosition{glm::inverse(frame.camera.view)[3]};
         const float viewportHeight = viewportExtent_ && viewportExtent_->height > 0
             ? static_cast<float>(viewportExtent_->height)
@@ -1924,6 +2148,7 @@ namespace york::render {
         vk::Pipeline boundPipeline{};
         vk::DescriptorSet boundMaterial{};
         vk::DescriptorSet boundStain{};
+        vk::DescriptorSet boundWound{};
         const std::vector<std::size_t> *visible = nullptr;
         if (!sceneVisibility_.nodes.empty()) {
             if (shadowPass) {
@@ -1937,12 +2162,47 @@ namespace york::render {
                 visible = &sceneVisibility_.camera;
             }
         }
+        // Nearest first, so what they cover is thrown out by its depth before
+        // it is shaded. A tile-based GPU does that in any order. In steps of
+        // two metres, for the order to hold still while the camera moves.
+        static const bool nearFirst = [this] {
+            const char *forced = std::getenv("YORK_NEAR_FIRST");
+            return forced != nullptr ? forced[0] != '0' : !describeGpu(device_).tiled;
+        }();
+        if (nearFirst && !shadowPass && !transparentPass && surfaces == Surfaces::Solid) {
+            nearFirst_.clear();
+            const auto count = visible ? visible->size() : frame.items.size();
+            for (std::size_t i = 0; i < count; ++i) {
+                const std::size_t index = visible ? (*visible)[i] : i;
+                const RenderItem &item = frame.items[index];
+                const auto &mesh = assets.mesh(item.mesh);
+                // To the nearest point of its box, in its own space: a long
+                // wall is as near as its near end.
+                const glm::mat4 &world = item.worldTransform;
+                const glm::vec3 local{glm::inverse(world) * glm::vec4{cameraPosition, 1.0f}};
+                const glm::vec3 nearest = item.deformedVertices.empty()
+                    ? glm::vec3{world * glm::vec4{glm::clamp(local, mesh.boundsMin(), mesh.boundsMax()), 1.0f}}
+                    : glm::vec3{movingSphere(assets, item)};
+                const float step = std::min(glm::distance(nearest, cameraPosition) * 0.5f, 60000.0f);
+                nearFirst_.emplace_back(step >= 0.0f ? static_cast<uint32_t>(step) : 0u, index);
+            }
+            std::ranges::sort(nearFirst_);
+            nearFirstItems_.clear();
+            for (const auto &[step, index] : nearFirst_)
+                nearFirstItems_.push_back(index);
+            visible = &nearFirstItems_;
+        }
         const auto candidateCount = visible ? visible->size() : frame.items.size();
         for (std::size_t index = 0; index < candidateCount; ++index) {
             const auto itemIndex = visible ? (*visible)[index] : index;
             const RenderItem &item = frame.items[itemIndex];
             if (!item.visible)
                 continue;
+            if (casters != Casters::All) {
+                const bool fixed = castsFixedShadow(frame, item) || (transparentPass && !item.deformedVertices.empty());
+                if ((casters == Casters::Fixed) != fixed)
+                    continue;
+            }
 
             const auto &mesh = assets.mesh(item.mesh);
             const auto &geometry = mesh.geometry();
@@ -1950,20 +2210,25 @@ namespace york::render {
             // indices still apply because the vertex order is the same.
             const auto deformation = deformedOffset(frameIndex, itemIndex);
             const bool deformed = deformation != kNoDeformation;
+            const bool cutAway = deformed && std::ranges::find(ring.cutAway, deformation) != ring.cutAway.end();
 
             // World bounding sphere, shared by the frustum cull and the LOD
-            // pick. A skinned item may deform past its rest bounds, so it is
-            // never culled; an item with no bounds (degenerate mesh) is kept.
+            // pick. A skinned item's comes from its deformed vertices; an
+            // item with no bounds (degenerate mesh) is kept.
             const glm::mat4 &worldMatrix = item.worldTransform;
             const glm::vec3 boundsSize = mesh.boundsMax() - mesh.boundsMin();
             const bool hasBounds = boundsSize.x > 0.0f || boundsSize.y > 0.0f || boundsSize.z > 0.0f;
             const float boundScale = std::max({glm::length(glm::vec3(worldMatrix[0])),
                                                glm::length(glm::vec3(worldMatrix[1])),
                                                glm::length(glm::vec3(worldMatrix[2]))});
-            const glm::vec3 boundCenter =
-                glm::vec3(worldMatrix * glm::vec4((mesh.boundsMin() + mesh.boundsMax()) * 0.5f, 1.0f));
-            const float boundRadius = 0.5f * glm::length(boundsSize) * boundScale;
-            if (!deformed && hasBounds && !sphereInClip(cullViewProj, glm::vec4{boundCenter, boundRadius}))
+            const glm::vec4 bound = !item.deformedVertices.empty()
+                ? movingSphere(assets, item)
+                : glm::vec4{glm::vec3(worldMatrix * glm::vec4((mesh.boundsMin() + mesh.boundsMax()) * 0.5f, 1.0f)),
+                            0.5f * glm::length(boundsSize) * boundScale};
+            const glm::vec3 boundCenter{bound};
+            const float boundRadius = bound.w;
+            const bool bounded = hasBounds || !item.deformedVertices.empty();
+            if (bounded && !sphereInClip(cullViewProj, bound))
                 continue;
 
             const vk::Buffer vertexBuffer = deformed ? *ring.buffer : geometry.getVertexBuffer();
@@ -1986,7 +2251,12 @@ namespace york::render {
                     glm::vec4 color;
                     glm::vec4 params;
                 } constants{item.worldTransform, item.color,
-                            {item.roughnessOverride, item.stainAbsorbency, 0.0f, 0.0f}};
+                            {item.roughnessOverride, item.stainAbsorbency,
+                             // Bit 0 open water, then the lights it need not ask.
+                             static_cast<float>((item.waterSurface ? 1u : 0u) |
+                                                (bounded ? lightsOutOfReach(frame, bound) << 1 : 0u)),
+                             // Scenery that stays put: rain may lie on it.
+                             item.stableSpatialBounds ? 1.0f : 0.0f}};
                 commandBuffer.pushConstants(
                     pipelineLayout,
                     vk::ShaderStageFlagBits::eVertex | vk::ShaderStageFlagBits::eFragment,
@@ -1997,13 +2267,20 @@ namespace york::render {
 
             // A deformed (skinned) item always draws its full-detail indices.
             const std::vector<types::MeshPrimitiveData> *primitives = &mesh.primitives();
-            if (!deformed && hasBounds && !mesh.lods().empty()) {
+            // A kept shadow outlives the camera position it was drawn from:
+            // full detail.
+            if (!deformed && hasBounds && !mesh.lods().empty() && casters != Casters::Fixed) {
                 // Nearest point of the object, so a big mesh you stand beside
                 // keeps its detail.
                 const float distance = std::max(0.1f, glm::length(boundCenter - cameraPosition) - boundRadius);
                 primitives = &mesh.primitivesFor(boundScale, distance, pxPerUnitAtOne, lodPixelError);
+            } else if (!deformed && hasBounds && shadowTexel > 0.0f) {
+                // Unless the shadow map could not show the difference anyway.
+                primitives = &mesh.primitivesFor(boundScale, 1.0f, 1.0f, shadowTexel * 0.5f);
             }
+            const auto *simple = shadowPass && deformed ? mesh.shadowPrimitives() : nullptr;
             for (const auto &primitive : *primitives) {
+                const types::MeshPrimitiveData *range = &primitive;
                 if (bindMaterials) {
                     const std::optional<MaterialId> materialId = item.materialOverride
                         ? item.materialOverride
@@ -2019,20 +2296,51 @@ namespace york::render {
                     const vk::DescriptorSet materialSet = materialId
                         ? assets.materialDescriptorSet(*materialId)
                         : assets.fallbackDescriptorSet();
-                    const vk::Pipeline wantedPipeline = shadowPass ? *pipeline.getShadowPipeline()
-                        : isTransparent ? *pipeline.getTransparentPipeline()
-                                        : *pipeline.getPipeline();
+                    const bool solid = (!cutAway || shadowPass) && (!materialId ||
+                        assets.material(*materialId).alphaMode == types::MaterialAlphaMode::Opaque);
+                    if (surfaces != Surfaces::All && solid != (surfaces == Surfaces::Solid))
+                        continue;
+                    vk::DescriptorSet woundSet, stainSet;
+                    if (!shadowPass) {
+                        // Deformed items draw the full-detail primitives, in the
+                        // order the layer's surfaces have.
+                        const auto order = static_cast<uint32_t>(&primitive - primitives->data());
+                        woundSet = item.wounds
+                            ? woundAtlases_->sampleSet(item.wounds->surface, order) : woundAtlases_->defaultSampleSet();
+                        stainSet = item.stainSurface == 0 ? stainAtlases_->defaultSampleSet()
+                            : stainAtlases_->sampleSet(stainKey(item.stainSurface, primitive));
+                    }
+                    const auto materialPipeline = [&] {
+                        RenderPipeline::SolidVariant variant = materialId
+                            ? assets.materialVariant(*materialId)
+                            : RenderPipeline::SolidVariant{.maps = 0, .relief = false};
+                        variant.marked = woundSet != woundAtlases_->defaultSampleSet() ||
+                                         stainSet != stainAtlases_->defaultSampleSet();
+                        variant.lite = lite_;
+                        variant.cut = !solid && !isTransparent;
+                        variant.blended = isTransparent;
+                        return pipeline.getMaterialPipeline(variant);
+                    };
+                    const vk::Pipeline wantedPipeline = shadowPass
+                        ? solid ? *pipeline.getSolidShadowPipeline() : *pipeline.getShadowPipeline()
+                        : materialPipeline();
                     if (wantedPipeline != boundPipeline) {
                         commandBuffer.bindPipeline(vk::PipelineBindPoint::eGraphics, wantedPipeline);
                         boundPipeline = wantedPipeline;
                     }
-                    if (materialSet != boundMaterial) {
+                    if (shadowPass && solid && simple != nullptr)
+                        range = &(*simple)[static_cast<std::size_t>(&primitive - primitives->data())];
+                    if (materialSet != boundMaterial && !(shadowPass && solid)) {
                         commandBuffer.bindDescriptorSets(
                             vk::PipelineBindPoint::eGraphics, pipelineLayout, 1, std::array{materialSet}, {});
                         boundMaterial = materialSet;
                     }
                     if (!shadowPass) {
-                        const vk::DescriptorSet stainSet = stainAtlases_->sampleSet(item.stainSurface);
+                        if (woundSet != boundWound) {
+                            commandBuffer.bindDescriptorSets(
+                                vk::PipelineBindPoint::eGraphics, pipelineLayout, 3, std::array{woundSet}, {});
+                            boundWound = woundSet;
+                        }
                         if (stainSet != boundStain) {
                             commandBuffer.bindDescriptorSets(
                                 vk::PipelineBindPoint::eGraphics, pipelineLayout, 2, std::array{stainSet}, {});
@@ -2048,13 +2356,433 @@ namespace york::render {
                 }
 
                 commandBuffer.drawIndexed(
-                    primitive.indexCount,
+                    range->indexCount,
                     1,
-                    primitive.firstIndex,
+                    range->firstIndex,
                     0,
                     0);
-                (shadowPass ? gTriangles.shadow : gTriangles.scene) += primitive.indexCount / 3;
+                (!shadowPass ? gTriangles.scene : casters == Casters::Fixed ? gTriangles.kept : gTriangles.shadow) +=
+                    range->indexCount / 3;
             }
+        }
+    }
+
+    void Renderer::recordVelocity(vk::raii::CommandBuffer &commandBuffer, const uint32_t frameIndex,
+                                  const VisualAssets &assets, const RenderFrame &frame,
+                                  const DepthBuffer &depthBuffer, const vk::Extent2D extent) {
+        postProcess_->setPartsMoved(false);
+        if (frame.post.motionBlur <= 0.0f && frame.post.antiAliasing != AntiAliasing::TAA) {
+            previousPartsViewProj_.reset();
+            return;
+        }
+        transitionImageLayout(commandBuffer, postProcess_->velocityImage(frameIndex), vk::ImageAspectFlagBits::eColor,
+                              vk::ImageLayout::eUndefined, vk::ImageLayout::eColorAttachmentOptimal,
+                              vk::PipelineStageFlagBits::eFragmentShader, vk::AccessFlagBits::eNone,
+                              vk::PipelineStageFlagBits::eColorAttachmentOutput,
+                              vk::AccessFlagBits::eColorAttachmentWrite);
+        // Far above any real motion: nothing moved here but the camera.
+        constexpr float kStill = 1000.0f;
+        const vk::RenderingAttachmentInfo colour{
+            .imageView = postProcess_->velocityView(frameIndex),
+            .imageLayout = vk::ImageLayout::eColorAttachmentOptimal,
+            .loadOp = vk::AttachmentLoadOp::eClear, .storeOp = vk::AttachmentStoreOp::eStore,
+            .clearValue = {.color = {.float32 = std::array<float, 4>{kStill, kStill, 0.0f, 0.0f}}}};
+        const vk::RenderingAttachmentInfo depth{
+            .imageView = depthBuffer.view(), .imageLayout = vk::ImageLayout::eDepthStencilReadOnlyOptimal,
+            .loadOp = vk::AttachmentLoadOp::eLoad, .storeOp = vk::AttachmentStoreOp::eNone};
+        commandBuffer.beginRendering(vk::RenderingInfo{
+            .renderArea = {{0, 0}, extent}, .layerCount = 1, .colorAttachmentCount = 1,
+            .pColorAttachments = &colour, .pDepthAttachment = &depth});
+        commandBuffer.bindPipeline(vk::PipelineBindPoint::eGraphics, *pipeline_.getVelocityPipeline());
+        commandBuffer.bindDescriptorSets(vk::PipelineBindPoint::eGraphics, *pipeline_.getVelocityPipelineLayout(), 0,
+                                         *descriptorSets_[frameIndex], {});
+        commandBuffer.setViewport(0, vk::Viewport(0.0f, static_cast<float>(extent.height),
+                                                  static_cast<float>(extent.width),
+                                                  -static_cast<float>(extent.height), 0.0f, 1.0f));
+        commandBuffer.setScissor(0, vk::Rect2D{{0, 0}, extent});
+
+        const glm::mat4 viewProj = frame.projectionUnjittered * frame.camera.view;
+        parts_.clear();
+        bool moved = false;
+        const auto count = nonSpatialCount(frame.items.size());
+        for (std::size_t i = 0; i < count; ++i) {
+            const std::size_t index = nonSpatialIndex(i);
+            const RenderItem &item = frame.items[index];
+            if (!item.visible || item.motionKey == 0)
+                continue;
+            const PartMotion now{item.worldTransform, item.mesh, deformedOffset(frameIndex, index),
+                                 item.deformedVertices.size()};
+            parts_[item.motionKey] = now;
+            const auto found = previousParts_.find(item.motionKey);
+            if (!previousPartsViewProj_ || found == previousParts_.end())
+                continue;
+            const PartMotion &before = found->second;
+            const bool deforms = now.offset != kNoDeformation;
+            if (before.mesh != now.mesh || deforms != (before.offset != kNoDeformation) ||
+                before.vertices != now.vertices || (!deforms && before.world == now.world))
+                continue;
+            const auto &mesh = assets.mesh(item.mesh);
+            const auto &geometry = mesh.geometry();
+            const vk::Buffer current = deforms ? *skinned().buffer : geometry.getVertexBuffer();
+            const vk::Buffer previous = deforms ? *skinnedBefore().buffer : geometry.getVertexBuffer();
+            commandBuffer.bindVertexBuffers(0, {current, previous},
+                                            {deforms ? now.offset : 0, deforms ? before.offset : 0});
+            commandBuffer.bindIndexBuffer(geometry.getIndexBuffer(), 0, vk::IndexType::eUint32);
+            const std::array matrices{viewProj * now.world, *previousPartsViewProj_ * before.world};
+            commandBuffer.pushConstants<glm::mat4>(*pipeline_.getVelocityPipelineLayout(),
+                                                   vk::ShaderStageFlagBits::eVertex, 0, matrices);
+            for (const auto &primitive : mesh.primitives())
+                commandBuffer.drawIndexed(primitive.indexCount, 1, primitive.firstIndex, 0, 0);
+            moved = true;
+        }
+        commandBuffer.endRendering();
+        transitionImageLayout(commandBuffer, postProcess_->velocityImage(frameIndex), vk::ImageAspectFlagBits::eColor,
+                              vk::ImageLayout::eColorAttachmentOptimal, vk::ImageLayout::eShaderReadOnlyOptimal,
+                              vk::PipelineStageFlagBits::eColorAttachmentOutput,
+                              vk::AccessFlagBits::eColorAttachmentWrite, vk::PipelineStageFlagBits::eFragmentShader,
+                              vk::AccessFlagBits::eShaderRead);
+        std::swap(previousParts_, parts_);
+        previousPartsViewProj_ = viewProj;
+        postProcess_->setPartsMoved(moved);
+    }
+
+    void Renderer::createProbeTexture(const glm::uvec3 size) {
+        // The frame before may still read the old one, and its set.
+        device_.getDevice().waitIdle();
+        probes_ = {};
+        probes_.size = size;
+        constexpr vk::Format format = vk::Format::eR16G16B16A16Sfloat;
+        probes_.image = device_.getDevice().createImage(vk::ImageCreateInfo{
+            .imageType = vk::ImageType::e3D, .format = format, .extent = {size.x, size.y, size.z * 3},
+            .mipLevels = 1, .arrayLayers = 1, .samples = vk::SampleCountFlagBits::e1,
+            .tiling = vk::ImageTiling::eOptimal,
+            .usage = vk::ImageUsageFlagBits::eSampled | vk::ImageUsageFlagBits::eTransferDst,
+            .sharingMode = vk::SharingMode::eExclusive, .initialLayout = vk::ImageLayout::eUndefined});
+        const vk::MemoryRequirements needs = probes_.image.getMemoryRequirements();
+        probes_.memory = device_.getDevice().allocateMemory(vk::MemoryAllocateInfo{
+            .allocationSize = needs.size,
+            .memoryTypeIndex = util::vulkan::findMemoryType(device_, needs.memoryTypeBits,
+                                                            vk::MemoryPropertyFlagBits::eDeviceLocal)});
+        probes_.image.bindMemory(*probes_.memory, 0);
+        probes_.view = device_.getDevice().createImageView(vk::ImageViewCreateInfo{
+            .image = *probes_.image, .viewType = vk::ImageViewType::e3D, .format = format,
+            .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1}});
+        const vk::DeviceSize bytes = vk::DeviceSize{size.x} * size.y * size.z * 3 * sizeof(uint64_t);
+        auto staging = util::vulkan::createBuffer(
+            device_, bytes * maxFramesInFlight, vk::BufferUsageFlagBits::eTransferSrc,
+            vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent);
+        probes_.stagingMemory = std::move(staging.memory);
+        probes_.staging = std::move(staging.buffer);
+        probes_.mapped = probes_.stagingMemory.mapMemory(0, bytes * maxFramesInFlight);
+        if (!*probeSampler_)
+            probeSampler_ = device_.getDevice().createSampler(vk::SamplerCreateInfo{
+                .magFilter = vk::Filter::eLinear, .minFilter = vk::Filter::eLinear,
+                .addressModeU = vk::SamplerAddressMode::eClampToEdge,
+                .addressModeV = vk::SamplerAddressMode::eClampToEdge,
+                .addressModeW = vk::SamplerAddressMode::eClampToEdge, .maxAnisotropy = 1.0f});
+        const vk::DescriptorImageInfo info{*probeSampler_, *probes_.view, vk::ImageLayout::eShaderReadOnlyOptimal};
+        for (const auto &set : descriptorSets_)
+            device_.getDevice().updateDescriptorSets(vk::WriteDescriptorSet{
+                .dstSet = *set, .dstBinding = 5, .descriptorCount = 1,
+                .descriptorType = vk::DescriptorType::eCombinedImageSampler, .pImageInfo = &info}, {});
+    }
+
+    void Renderer::recordLightProbes(vk::raii::CommandBuffer &commandBuffer, const RenderFrame &frame) {
+        const ProbeVolume *volume = frame.sky.probes.get();
+        std::vector<glm::vec3> weights;
+        if (volume != nullptr) {
+            weights.assign(volume->lamps.size(), glm::vec3{0.0f});
+            for (std::size_t i = 0; i < weights.size(); ++i)
+                for (const types::Light &light : frame.lights)
+                    if (light.type != types::LightType::Directional &&
+                        glm::distance(light.position, volume->lamps[i].position) < 0.1f) {
+                        weights[i] = light.color * light.intensity;
+                        break;
+                    }
+        }
+        if (probes_.written && frame.sky.probes == probeVolume_ && weights == probeWeights_)
+            return;
+        const std::size_t count = std::size_t{probes_.size.x} * probes_.size.y * probes_.size.z;
+        // Each frame slot has its own part: the other may still be copying.
+        const std::size_t part = count * 3 * currentFrame_;
+        auto *texels = static_cast<uint64_t *>(probes_.mapped) + part;
+        if (volume == nullptr) {
+            std::fill_n(texels, count * 3, uint64_t{0});
+        } else {
+            std::vector<std::array<glm::vec4, 3>> sum(count, {glm::vec4{0.0f}, glm::vec4{0.0f}, glm::vec4{0.0f}});
+            for (std::size_t lamp = 0; lamp < weights.size(); ++lamp) {
+                if (weights[lamp] == glm::vec3{0.0f})
+                    continue;
+                const auto &probes = volume->lamps[lamp].probes;
+                for (std::size_t i = 0; i < count; ++i)
+                    for (int c = 0; c < 3; ++c)
+                        sum[i][c] += probes[i][c] * weights[lamp][c];
+            }
+            for (std::size_t i = 0; i < count; ++i)
+                for (std::size_t c = 0; c < 3; ++c)
+                    texels[c * count + i] = glm::packHalf4x16(sum[i][c]);
+        }
+        const auto colour = vk::ImageAspectFlagBits::eColor;
+        transitionImageLayout(commandBuffer, *probes_.image, colour, vk::ImageLayout::eUndefined,
+                              vk::ImageLayout::eTransferDstOptimal, vk::PipelineStageFlagBits::eFragmentShader,
+                              vk::AccessFlagBits::eNone, vk::PipelineStageFlagBits::eTransfer,
+                              vk::AccessFlagBits::eTransferWrite);
+        commandBuffer.copyBufferToImage(*probes_.staging, *probes_.image, vk::ImageLayout::eTransferDstOptimal,
+            vk::BufferImageCopy{.bufferOffset = part * sizeof(uint64_t), .imageSubresource = {colour, 0, 0, 1},
+                                .imageExtent = {probes_.size.x, probes_.size.y, probes_.size.z * 3}});
+        transitionImageLayout(commandBuffer, *probes_.image, colour, vk::ImageLayout::eTransferDstOptimal,
+                              vk::ImageLayout::eShaderReadOnlyOptimal, vk::PipelineStageFlagBits::eTransfer,
+                              vk::AccessFlagBits::eTransferWrite, vk::PipelineStageFlagBits::eFragmentShader,
+                              vk::AccessFlagBits::eShaderRead);
+        probes_.written = true;
+        probeVolume_ = frame.sky.probes;
+        probeWeights_ = std::move(weights);
+    }
+
+    void Renderer::createLampShadowResources() {
+        lampFixed_ = std::make_unique<ShadowMap>(device_, pipeline_.getDepthFormat(), lampAtlasSize_);
+        lampLive_ = std::make_unique<ShadowMap>(device_, pipeline_.getDepthFormat(), lampAtlasSize_);
+        lampAtlasReady_ = false;
+    }
+
+    void Renderer::findMovers(const VisualAssets &assets, const RenderFrame &frame) {
+        movers_.clear();
+        const auto count = nonSpatialCount(frame.items.size());
+        for (std::size_t i = 0; i < count; ++i) {
+            const RenderItem &item = frame.items[nonSpatialIndex(i)];
+            if (!item.visible || castsFixedShadow(frame, item))
+                continue;
+            movers_.push_back(movingSphere(assets, item));
+        }
+    }
+
+    void Renderer::recordKeptCascades(vk::raii::CommandBuffer &commandBuffer, const uint32_t frameIndex,
+                                      const VisualAssets &assets, const RenderFrame &frame) {
+        constexpr vk::ImageAspectFlags aspect = vk::ImageAspectFlagBits::eDepth;
+        constexpr auto readLayout = vk::ImageLayout::eShaderReadOnlyOptimal;
+        constexpr auto drawLayout = vk::ImageLayout::eDepthStencilAttachmentOptimal;
+        constexpr auto sourceLayout = vk::ImageLayout::eTransferSrcOptimal;
+        constexpr auto fragment = vk::PipelineStageFlagBits::eFragmentShader;
+        constexpr auto transfer = vk::PipelineStageFlagBits::eTransfer;
+        const vk::PipelineStageFlags tests =
+            vk::PipelineStageFlagBits::eEarlyFragmentTests | vk::PipelineStageFlagBits::eLateFragmentTests;
+        const vk::AccessFlags depthAccess =
+            vk::AccessFlagBits::eDepthStencilAttachmentRead | vk::AccessFlagBits::eDepthStencilAttachmentWrite;
+        if (cascadeFixed_ == nullptr || cascadeFixed_->extent() != shadowMap_->extent()) {
+            device_.getDevice().waitIdle();
+            cascadeFixed_ = std::make_unique<ShadowMap>(device_, pipeline_.getDepthFormat(), shadowMap_->extent().width);
+            transitionImageLayout(commandBuffer, cascadeFixed_->image(), aspect, vk::ImageLayout::eUndefined, sourceLayout,
+                                  vk::PipelineStageFlagBits::eTopOfPipe, vk::AccessFlagBits::eNone,
+                                  transfer, vk::AccessFlagBits::eTransferRead);
+        }
+        const uint32_t half = shadowMap_->extent().width / 2;
+        const auto quadrant = [half](const uint32_t cascade) {
+            return vk::Rect2D{{static_cast<int32_t>((cascade % 2) * half), static_cast<int32_t>((cascade / 2) * half)},
+                              {half, half}};
+        };
+        const auto draw = [&](const ShadowMap &atlas, const uint32_t cascade, const Casters casters) {
+            const vk::Rect2D rect = quadrant(cascade);
+            vk::RenderingAttachmentInfo depth;
+            depth.imageView = atlas.view();
+            depth.imageLayout = drawLayout;
+            // The render area is this quadrant only: the others stay.
+            depth.loadOp = casters == Casters::Fixed ? vk::AttachmentLoadOp::eClear : vk::AttachmentLoadOp::eLoad;
+            depth.storeOp = vk::AttachmentStoreOp::eStore;
+            depth.clearValue = {.depthStencil = {.depth = 1.0f, .stencil = 0}};
+            commandBuffer.beginRendering(vk::RenderingInfo{.renderArea = rect, .layerCount = 1, .pDepthAttachment = &depth});
+            commandBuffer.bindPipeline(vk::PipelineBindPoint::eGraphics, pipeline_.getShadowPipeline());
+            commandBuffer.bindDescriptorSets(vk::PipelineBindPoint::eGraphics, *pipeline_.getShadowPipelineLayout(), 0,
+                                             *descriptorSets_[frameIndex], {});
+            const auto edge = static_cast<float>(half);
+            commandBuffer.setViewport(0, vk::Viewport(static_cast<float>(rect.offset.x),
+                                                      static_cast<float>(rect.offset.y) + edge, edge, -edge, 0.0f, 1.0f));
+            commandBuffer.setScissor(0, rect);
+            drawSceneObjects(commandBuffer, frameIndex, assets, frame, *pipeline_.getShadowPipelineLayout(), true, false,
+                             true, pipeline_, cascadeViewProj_[cascade], casters, Surfaces::All,
+                             cascadeCache_[cascade].params.x);
+            if (casters == Casters::Moving && cascade < 2) {
+                const auto light = std::ranges::find_if(frame.lights, [](const types::Light &candidate) {
+                    return candidate.type == types::LightType::Directional && candidate.castsShadows;
+                });
+                const glm::vec3 toward = glm::length(light->directionToLight) > 1.0e-6f
+                    ? glm::normalize(light->directionToLight) : glm::vec3{0.0f, 1.0f, 0.0f};
+                fluidRenderer_->recordShadows(commandBuffer, frameIndex, frame, *descriptorSets_[frameIndex],
+                                              cascadeViewProj_[cascade], toward);
+            }
+            commandBuffer.endRendering();
+        };
+
+        std::vector<vk::ImageCopy> regions;
+        bool anyFixed = false;
+        for (uint32_t cascade = 0; cascade < 4; ++cascade) {
+            anyFixed |= cascadeFixedDue_[cascade];
+            if (!cascadeDue_[cascade])
+                continue;
+            const vk::Rect2D rect = quadrant(cascade);
+            const vk::Offset3D at{rect.offset.x, rect.offset.y, 0};
+            regions.push_back({.srcSubresource = {aspect, 0, 0, 1}, .srcOffset = at,
+                               .dstSubresource = {aspect, 0, 0, 1}, .dstOffset = at, .extent = {half, half, 1}});
+        }
+        if (regions.empty())
+            return;
+        if (anyFixed) {
+            transitionImageLayout(commandBuffer, cascadeFixed_->image(), aspect, sourceLayout, drawLayout, transfer,
+                                  vk::AccessFlagBits::eNone, tests, depthAccess);
+            for (uint32_t cascade = 0; cascade < 4; ++cascade)
+                if (std::exchange(cascadeFixedDue_[cascade], false))
+                    draw(*cascadeFixed_, cascade, Casters::Fixed);
+            transitionImageLayout(commandBuffer, cascadeFixed_->image(), aspect, drawLayout, sourceLayout, tests,
+                                  vk::AccessFlagBits::eDepthStencilAttachmentWrite, transfer,
+                                  vk::AccessFlagBits::eTransferRead);
+        }
+        transitionImageLayout(commandBuffer, shadowMap_->image(), aspect,
+                              shadowReadLayoutValid_ ? readLayout : vk::ImageLayout::eUndefined,
+                              vk::ImageLayout::eTransferDstOptimal, fragment, vk::AccessFlagBits::eNone, transfer,
+                              vk::AccessFlagBits::eTransferWrite);
+        commandBuffer.copyImage(cascadeFixed_->image(), sourceLayout, shadowMap_->image(),
+                                vk::ImageLayout::eTransferDstOptimal, regions);
+        transitionImageLayout(commandBuffer, shadowMap_->image(), aspect, vk::ImageLayout::eTransferDstOptimal,
+                              drawLayout, transfer, vk::AccessFlagBits::eTransferWrite, tests, depthAccess);
+        for (uint32_t cascade = 0; cascade < 4; ++cascade)
+            if (cascadeDue_[cascade] && (cascade < 2 || std::ranges::any_of(movers_, [&](const glm::vec4 &sphere) {
+                    return sphereInClip(cascadeViewProj_[cascade], sphere);
+                })))
+                draw(*shadowMap_, cascade, Casters::Moving);
+        transitionImageLayout(commandBuffer, shadowMap_->image(), aspect, drawLayout, readLayout, tests,
+                              vk::AccessFlagBits::eDepthStencilAttachmentWrite, fragment, vk::AccessFlagBits::eShaderRead);
+        shadowReadLayoutValid_ = true;
+    }
+
+    void Renderer::recordLampShadows(vk::raii::CommandBuffer &commandBuffer, const uint32_t frameIndex,
+                                     const VisualAssets &assets, const RenderFrame &frame) {
+        constexpr vk::ImageAspectFlags aspect = vk::ImageAspectFlagBits::eDepth;
+        constexpr auto readLayout = vk::ImageLayout::eShaderReadOnlyOptimal;
+        constexpr auto drawLayout = vk::ImageLayout::eDepthStencilAttachmentOptimal;
+        constexpr auto fragment = vk::PipelineStageFlagBits::eFragmentShader;
+        constexpr auto transfer = vk::PipelineStageFlagBits::eTransfer;
+        const vk::PipelineStageFlags tests =
+            vk::PipelineStageFlagBits::eEarlyFragmentTests | vk::PipelineStageFlagBits::eLateFragmentTests;
+        const vk::AccessFlags depthAccess =
+            vk::AccessFlagBits::eDepthStencilAttachmentRead | vk::AccessFlagBits::eDepthStencilAttachmentWrite;
+        if (!lampAtlasReady_) {
+            // Both start out readable; no tile is read before it is drawn.
+            for (const auto *atlas : {lampFixed_.get(), lampLive_.get()})
+                transitionImageLayout(commandBuffer, atlas->image(), aspect, vk::ImageLayout::eUndefined, readLayout,
+                                      vk::PipelineStageFlagBits::eTopOfPipe, vk::AccessFlagBits::eNone,
+                                      fragment, vk::AccessFlagBits::eShaderRead);
+            for (LampTile &tile : lampTiles_)
+                tile.fixedValid = tile.moved = false;
+            lampAtlasReady_ = true;
+        }
+        if (frame.spatialRevision != lampSceneRevision_) {
+            lampSceneRevision_ = frame.spatialRevision;
+            for (LampTile &tile : lampTiles_)
+                tile.fixedValid = false;
+        }
+
+        std::array<bool, types::kMaxFrameLights> drawFixed{}, copy{}, drawMoving{};
+        bool anyFixed = false, anyCopy = false, anyMoving = false;
+        for (std::size_t i = 0; i < lampTiles_.size(); ++i) {
+            LampTile &tile = lampTiles_[i];
+            if (!tile.used)
+                continue;
+            drawFixed[i] = !tile.fixedValid || tile.fixedViewProj != tile.viewProj;
+            drawMoving[i] = std::ranges::any_of(movers_, [&](const glm::vec4 &sphere) {
+                return sphereInClip(tile.viewProj, sphere);
+            });
+            // The live tile is stale if its scenery changed, or if a mover
+            // is in it now or was the last time.
+            copy[i] = drawFixed[i] || drawMoving[i] || tile.moved;
+            tile.fixedValid = true;
+            tile.fixedViewProj = tile.viewProj;
+            tile.moved = drawMoving[i];
+            anyFixed |= drawFixed[i];
+            anyCopy |= copy[i];
+            anyMoving |= drawMoving[i];
+        }
+        if (!anyCopy)
+            return;
+
+        const uint32_t size = lampLive_->extent().width / kLampTilesAcross;
+        const auto tileRect = [size](const std::size_t i) {
+            return vk::Rect2D{{static_cast<int32_t>((i % kLampTilesAcross) * size),
+                               static_cast<int32_t>((i / kLampTilesAcross) * size)}, {size, size}};
+        };
+        const auto draw = [&](const ShadowMap &atlas, const auto &wanted, const Casters casters, const bool clear) {
+            vk::RenderingAttachmentInfo depthAttachment;
+            depthAttachment.imageView = atlas.view();
+            depthAttachment.imageLayout = drawLayout;
+            depthAttachment.loadOp = vk::AttachmentLoadOp::eLoad;
+            depthAttachment.storeOp = vk::AttachmentStoreOp::eStore;
+            vk::RenderingInfo renderingInfo;
+            renderingInfo.renderArea = vk::Rect2D{{0, 0}, atlas.extent()};
+            renderingInfo.layerCount = 1;
+            renderingInfo.pDepthAttachment = &depthAttachment;
+            commandBuffer.beginRendering(renderingInfo);
+            commandBuffer.bindPipeline(vk::PipelineBindPoint::eGraphics, pipeline_.getShadowPipeline());
+            const std::array sets{*descriptorSets_[frameIndex]};
+            commandBuffer.bindDescriptorSets(vk::PipelineBindPoint::eGraphics, *pipeline_.getShadowPipelineLayout(),
+                                             0, sets, {});
+            for (std::size_t i = 0; i < lampTiles_.size(); ++i) {
+                if (!wanted[i])
+                    continue;
+                const vk::Rect2D rect = tileRect(i);
+                if (clear)
+                    commandBuffer.clearAttachments(
+                        vk::ClearAttachment{.aspectMask = aspect,
+                                            .clearValue = {.depthStencil = {.depth = 1.0f, .stencil = 0}}},
+                        vk::ClearRect{.rect = rect, .baseArrayLayer = 0, .layerCount = 1});
+                const auto edge = static_cast<float>(size);
+                commandBuffer.setViewport(0, vk::Viewport(static_cast<float>(rect.offset.x),
+                                                          static_cast<float>(rect.offset.y) + edge, edge, -edge,
+                                                          0.0f, 1.0f));
+                commandBuffer.setScissor(0, rect);
+                drawSceneObjects(commandBuffer, frameIndex, assets, frame, *pipeline_.getShadowPipelineLayout(),
+                                 true, false, true, pipeline_, lampTiles_[i].viewProj, casters);
+            }
+            commandBuffer.endRendering();
+        };
+
+        if (anyFixed) {
+            transitionImageLayout(commandBuffer, lampFixed_->image(), aspect, readLayout, drawLayout,
+                                  transfer | fragment, vk::AccessFlagBits::eNone, tests, depthAccess);
+            draw(*lampFixed_, drawFixed, Casters::Fixed, true);
+            transitionImageLayout(commandBuffer, lampFixed_->image(), aspect, drawLayout, readLayout,
+                                  tests, vk::AccessFlagBits::eDepthStencilAttachmentWrite,
+                                  transfer | fragment, vk::AccessFlagBits::eShaderRead);
+        }
+        transitionImageLayout(commandBuffer, lampFixed_->image(), aspect, readLayout,
+                              vk::ImageLayout::eTransferSrcOptimal, tests | fragment,
+                              vk::AccessFlagBits::eDepthStencilAttachmentWrite, transfer,
+                              vk::AccessFlagBits::eTransferRead);
+        transitionImageLayout(commandBuffer, lampLive_->image(), aspect, readLayout,
+                              vk::ImageLayout::eTransferDstOptimal, fragment, vk::AccessFlagBits::eShaderRead,
+                              transfer, vk::AccessFlagBits::eTransferWrite);
+        std::vector<vk::ImageCopy> regions;
+        for (std::size_t i = 0; i < lampTiles_.size(); ++i) {
+            if (!copy[i])
+                continue;
+            const vk::Rect2D rect = tileRect(i);
+            const vk::Offset3D at{rect.offset.x, rect.offset.y, 0};
+            regions.push_back({.srcSubresource = {aspect, 0, 0, 1}, .srcOffset = at,
+                               .dstSubresource = {aspect, 0, 0, 1}, .dstOffset = at, .extent = {size, size, 1}});
+        }
+        commandBuffer.copyImage(lampFixed_->image(), vk::ImageLayout::eTransferSrcOptimal, lampLive_->image(),
+                                vk::ImageLayout::eTransferDstOptimal, regions);
+        transitionImageLayout(commandBuffer, lampFixed_->image(), aspect, vk::ImageLayout::eTransferSrcOptimal,
+                              readLayout, transfer, vk::AccessFlagBits::eTransferRead, transfer | fragment,
+                              vk::AccessFlagBits::eShaderRead);
+        if (anyMoving) {
+            transitionImageLayout(commandBuffer, lampLive_->image(), aspect, vk::ImageLayout::eTransferDstOptimal,
+                                  drawLayout, transfer, vk::AccessFlagBits::eTransferWrite, tests, depthAccess);
+            draw(*lampLive_, drawMoving, Casters::Moving, false);
+            transitionImageLayout(commandBuffer, lampLive_->image(), aspect, drawLayout, readLayout, tests,
+                                  vk::AccessFlagBits::eDepthStencilAttachmentWrite, fragment,
+                                  vk::AccessFlagBits::eShaderRead);
+        } else {
+            transitionImageLayout(commandBuffer, lampLive_->image(), aspect, vk::ImageLayout::eTransferDstOptimal,
+                                  readLayout, transfer, vk::AccessFlagBits::eTransferWrite, fragment,
+                                  vk::AccessFlagBits::eShaderRead);
         }
     }
 
@@ -2073,6 +2801,10 @@ namespace york::render {
         // so the first lit frame redraws the entire atlas.
         if (!anyShadowLight && shadowReadLayoutValid_)
             return;
+        if (anyShadowLight && cascadeKept_) {
+            recordKeptCascades(commandBuffer, frameIndex, assets, frame);
+            return;
+        }
 
         const vk::ImageAspectFlags depthAspect = vk::ImageAspectFlagBits::eDepth;
         // First frame starts from UNDEFINED; later frames resume from the

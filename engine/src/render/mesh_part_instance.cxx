@@ -1,6 +1,7 @@
 #include "engine/render/mesh_part_instance.hxx"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cmath>
 #include <cstdint>
@@ -32,7 +33,39 @@ namespace york::engine {
         bool primed{false};
     };
 
-    MeshPartInstance::~MeshPartInstance() = default;
+    MeshPartInstance::~MeshPartInstance() {
+        wearOn(nullptr);
+        for (MeshPartInstance *wearer : wearers_) wearer->wornOn_ = nullptr;
+    }
+
+    void MeshPartInstance::wearOn(MeshPartInstance *body) {
+        for (const MeshPartInstance *up = body; up != nullptr; up = up->wornOn_)
+            if (up == this) throw std::invalid_argument("a part cannot be worn on itself");
+        if (wornOn_ != nullptr) std::erase(wornOn_->wearers_, this);
+        wornOn_ = body;
+        wornSkeleton_ = nullptr;
+        adopted_ = 0;
+        if (body != nullptr) {
+            body->wearers_.push_back(this);
+            adoptPose();
+        }
+    }
+
+    void MeshPartInstance::adoptPose() {
+        if (wornOn_ == nullptr || !skin_ || !wornOn_->skin_) return;
+        const Skeleton &theirs = *wornOn_->skin_->skeleton;
+        if (wornSkeleton_ != &theirs || wornJoints_.size() != pose_.size()) {
+            wornJoints_.clear();
+            for (uint32_t joint = 0; joint < pose_.size(); ++joint)
+                wornJoints_.push_back(theirs.findJoint(skin_->skeleton->jointName(joint)));
+            wornSkeleton_ = &theirs;
+            adopted_ = 0;
+        }
+        if (adopted_ == wornOn_->revisionClock_) return;
+        for (uint32_t joint = 0; joint < pose_.size(); ++joint)
+            if (const auto from = wornJoints_[joint]) setJointLocal(joint, wornOn_->pose_[*from]);
+        adopted_ = wornOn_->revisionClock_;
+    }
 
     void MeshPartInstance::setMesh(const render::MeshId mesh) {
         if (mesh_.value == mesh.value)
@@ -54,6 +87,11 @@ namespace york::engine {
         if (skin == skin_)
             return;
         skin_ = std::move(skin);
+        unmorphed_.reset();
+        wornSkeleton_ = nullptr; // joints are matched up again
+        for (MeshPartInstance *wearer : wearers_) wearer->wornSkeleton_ = nullptr;
+        boneHullsBuilt_ = false;
+        boneHulls_.clear();
         pose_.clear();
         modelMatrices_.clear();
         skinMatrices_.clear();
@@ -64,11 +102,17 @@ namespace york::engine {
         hiders_.clear();
         hiddenCount_.clear();
         cloth_.reset();
+        wounds_.reset(); // they name the old mesh's vertices
+        woundGrid_.reset();
         if (skin_) {
             hiddenCount_.assign(skin_->vertices.size(), 0);
             pose_ = skin_->skeleton->restPose();
             modelMatrices_.resize(pose_.size());
             skinMatrices_.resize(pose_.size());
+            localRevision_.assign(pose_.size(), ++revisionClock_);
+            builtLocalRevision_.assign(pose_.size(), 0);
+            builtParentRevision_.assign(pose_.size(), 0);
+            modelRevision_.assign(pose_.size(), 0);
             matricesDirty_ = true;
             poseDirty_ = true;
             updateSkinning();
@@ -78,6 +122,21 @@ namespace york::engine {
         }
         SkinChanged.fire();
         VisualChanged.fire();
+    }
+
+    void MeshPartInstance::setMorphs(const std::span<const std::pair<std::string, float>> weights) {
+        if (!skin_)
+            throw std::invalid_argument("only a skinned MeshPart has morphs");
+        const std::shared_ptr<const SkinnedMeshSource> own = unmorphed_ ? unmorphed_ : skin_;
+        if (weights.empty() && !unmorphed_)
+            return;
+        auto shaped = weights.empty() ? own : morphed(*own, weights);
+        const std::vector<JointTransform> pose = pose_;
+        setSkin(std::move(shaped));
+        if (!weights.empty())
+            unmorphed_ = own;
+        for (uint32_t joint = 0; joint < pose.size(); ++joint) setJointLocal(joint, pose[joint]);
+        updateSkinning();
     }
 
     std::optional<uint32_t> MeshPartInstance::findJoint(const std::string_view name) const {
@@ -98,6 +157,7 @@ namespace york::engine {
             current.scale == local.scale)
             return;
         current = local;
+        localRevision_[joint] = ++revisionClock_;
         poseDirty_ = true;
         matricesDirty_ = true;
     }
@@ -106,6 +166,7 @@ namespace york::engine {
         if (!skin_)
             return;
         pose_ = skin_->skeleton->restPose();
+        std::fill(localRevision_.begin(), localRevision_.end(), ++revisionClock_);
         poseDirty_ = true;
         matricesDirty_ = true;
     }
@@ -113,14 +174,33 @@ namespace york::engine {
     void MeshPartInstance::updateModelMatrices() {
         if (!matricesDirty_ || !skin_)
             return;
-        skin_->skeleton->modelMatrices(pose_, modelMatrices_);
+        // Parents come first, so each joint sees its parent's current matrix.
+        for (const uint32_t joint : skin_->skeleton->order()) evaluateJoint(joint);
         matricesDirty_ = false;
+    }
+
+    // Rebuilds one joint's matrix if its local transform or its parent's matrix changed
+    // since it was built. The parent must already be current.
+    void MeshPartInstance::evaluateJoint(const uint32_t joint) {
+        const auto parent = skin_->skeleton->parent(joint);
+        const bool localChanged = builtLocalRevision_[joint] != localRevision_[joint];
+        const bool parentChanged = parent && builtParentRevision_[joint] != modelRevision_[*parent];
+        if (!localChanged && !parentChanged && modelRevision_[joint] != 0) return;
+        modelMatrices_[joint] = skin_->skeleton->modelOf(pose_[joint], parent ? &modelMatrices_[*parent] : nullptr);
+        builtLocalRevision_[joint] = localRevision_[joint];
+        if (parent) builtParentRevision_[joint] = modelRevision_[*parent];
+        modelRevision_[joint] = ++revisionClock_;
     }
 
     glm::mat4 MeshPartInstance::jointModelMatrix(const uint32_t joint) {
         if (joint >= pose_.size())
             throw std::out_of_range("joint index is outside this MeshPart's skeleton");
-        updateModelMatrices();
+        if (matricesDirty_) {
+            // Only this joint's ancestor chain (root first): other dirty joints stay pending.
+            std::vector<uint32_t> chain{joint};
+            for (auto up = skin_->skeleton->parent(joint); up; up = skin_->skeleton->parent(*up)) chain.push_back(*up);
+            for (auto at = chain.rbegin(); at != chain.rend(); ++at) evaluateJoint(*at);
+        }
         return modelMatrices_[joint];
     }
 
@@ -198,6 +278,77 @@ namespace york::engine {
         return result;
     }
 
+    std::vector<glm::vec3> MeshPartInstance::boneHullPoints(const uint32_t joint, const float minWeight) const {
+        std::vector<glm::vec3> found;
+        if (!skin_ || !skin_->skeleton) return found;
+        const glm::mat4 &toBone = skin_->skeleton->inverseBind(joint);
+        const std::size_t count = std::min(skin_->vertices.size(), skin_->influences.size());
+        for (std::size_t index = 0; index < count; ++index) {
+            const auto &influence = skin_->influences[index];
+            float weight = 0.0f;
+            for (int k = 0; k < 4; ++k)
+                if (influence.joints[k] == joint) weight += influence.weights[k];
+            if (weight < minWeight) continue;
+            found.push_back(glm::vec3{toBone * glm::vec4{skin_->vertices[index].position, 1.0f}} * size());
+        }
+        if (found.size() <= 3) return found;
+        // The extreme point along each of 26 directions (faces, corners, edges of a cube).
+        std::vector<glm::vec3> hull;
+        for (int x = -1; x <= 1; ++x)
+            for (int y = -1; y <= 1; ++y)
+                for (int z = -1; z <= 1; ++z) {
+                    if (x == 0 && y == 0 && z == 0) continue;
+                    const glm::vec3 direction = glm::normalize(glm::vec3{float(x), float(y), float(z)});
+                    const glm::vec3 *best = &found.front();
+                    float most = glm::dot(*best, direction);
+                    for (const glm::vec3 &point : found) {
+                        const float along = glm::dot(point, direction);
+                        if (along > most) { most = along; best = &point; }
+                    }
+                    if (std::find(hull.begin(), hull.end(), *best) == hull.end()) hull.push_back(*best);
+                }
+        return hull;
+    }
+
+    const std::vector<MeshPartInstance::BoneHull> &MeshPartInstance::boneHulls() const {
+        if (boneHullsBuilt_ && boneHullSize_ == size()) return boneHulls_;
+        boneHulls_.clear();
+        boneHullSize_ = size();
+        boneHullsBuilt_ = true;
+        if (!skin_ || !skin_->skeleton) return boneHulls_;
+        const std::size_t joints = skin_->skeleton->jointCount();
+        std::vector<std::vector<glm::vec3>> points(joints);
+        const std::size_t count = std::min(skin_->vertices.size(), skin_->influences.size());
+        for (std::size_t index = 0; index < count; ++index) {
+            const auto &influence = skin_->influences[index];
+            for (int k = 0; k < 4; ++k) {
+                const uint32_t joint = influence.joints[k];
+                if (influence.weights[k] < 0.5f || joint >= joints) continue;
+                points[joint].push_back(glm::vec3{skin_->skeleton->inverseBind(joint) *
+                                                  glm::vec4{skin_->vertices[index].position, 1.0f}} * size());
+            }
+        }
+        // The 26 directions of a cube's faces, edges and corners.
+        std::vector<glm::vec3> directions;
+        for (int x = -1; x <= 1; ++x)
+            for (int y = -1; y <= 1; ++y)
+                for (int z = -1; z <= 1; ++z)
+                    if (x != 0 || y != 0 || z != 0) directions.push_back(glm::normalize(glm::vec3{float(x), float(y), float(z)}));
+        for (std::size_t joint = 0; joint < joints; ++joint) {
+            if (points[joint].size() < 4) continue;
+            BoneHull hull;
+            hull.joint = static_cast<uint32_t>(joint);
+            for (const glm::vec3 &point : points[joint]) hull.radius = std::max(hull.radius, glm::length(point));
+            for (const glm::vec3 &direction : directions) {
+                float most = -std::numeric_limits<float>::max();
+                for (const glm::vec3 &point : points[joint]) most = std::max(most, glm::dot(point, direction));
+                hull.planes.emplace_back(direction, most);
+            }
+            boneHulls_.push_back(std::move(hull));
+        }
+        return boneHulls_;
+    }
+
     PFrame MeshPartInstance::skinVertexWorldPFrame(const uint32_t vertex) {
         updateSkinning();
         if (vertex >= deformed_.size()) throw std::out_of_range("skin vertex index is out of range");
@@ -213,7 +364,8 @@ namespace york::engine {
     }
 
     void MeshPartInstance::stain(const glm::vec3 worldPoint, const float radius, const glm::vec3 color,
-                                 const float amount, const float wetness) {
+                                 const float amount, const float wetness, const float residue, const float clot,
+                                 const float dryRate) {
         const auto finite = [](const glm::vec3 v) { return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z); };
         if (!finite(worldPoint) || !std::isfinite(radius) || radius <= 0.0f)
             throw std::invalid_argument("a stain needs a finite point and a positive radius");
@@ -223,6 +375,9 @@ namespace york::engine {
         if (!std::isfinite(amount) || amount < 0.0f || amount > 1.0f ||
             !std::isfinite(wetness) || wetness < 0.0f || wetness > 1.0f)
             throw std::invalid_argument("stain amount and wetness must be between 0 and 1");
+        if (!std::isfinite(residue) || residue < 0.0f || residue > 1.0f || !std::isfinite(clot) || clot < 0.0f ||
+            clot > 1.0f || !std::isfinite(dryRate) || dryRate < 0.0f || dryRate > 0.1f)
+            throw std::invalid_argument("stain residue and clot must be between 0 and 1, dry rate between 0 and 0.1");
         if (stainResolution() == 0 || pendingStains_.size() >= kMaxPendingStains)
             return;
         // Model space: the inverse of the transform the part is drawn with.
@@ -252,7 +407,8 @@ namespace york::engine {
         }
         const bool wasEmpty = pendingStains_.empty() && !stainClear_;
         pendingStains_.push_back({.localPoint = local, .radius = radius, .color = color,
-                                  .amount = amount, .wetness = wetness});
+                                  .amount = amount, .wetness = wetness, .residue = residue, .clot = clot,
+                                  .dryRate = dryRate});
         if (stainSurface_ == 0) {
             stainSurface_ = nextStainSurface.fetch_add(1);
             // The cached render item has to carry the new surface.
@@ -274,6 +430,186 @@ namespace york::engine {
         out.insert(out.end(), pendingStains_.begin(), pendingStains_.end());
         pendingStains_.clear();
         return std::exchange(stainClear_, false);
+    }
+
+    namespace {
+        // Calls with (primitive, first index, one past the last).
+        template <typename Function>
+        void eachPrimitive(const SkinnedMeshSource &skin, Function &&function) {
+            if (skin.primitives.empty())
+                return function(0u, std::size_t{0}, skin.indices.size());
+            for (uint32_t p = 0; p < skin.primitives.size(); ++p) {
+                const std::size_t first = std::min<std::size_t>(skin.primitives[p].firstIndex, skin.indices.size());
+                function(p, first, std::min<std::size_t>(first + skin.primitives[p].indexCount, skin.indices.size()));
+            }
+        }
+    }
+
+    // The resting mesh's triangles by where they are, so laying a wound looks
+    // at the few round it and not at all of them.
+    struct MeshPartInstance::WoundGrid {
+        static constexpr float kCell = 0.04f; // m
+        glm::vec3 scale, low{std::numeric_limits<float>::max()};
+        glm::ivec3 cells{1};
+        float reach{0.0f}; // the farthest a triangle goes from its first corner
+        std::vector<uint32_t> start, triangles;
+
+        WoundGrid(const SkinnedMeshSource &skin, const glm::vec3 scale_) : scale{scale_} {
+            glm::vec3 high{std::numeric_limits<float>::lowest()};
+            for (const types::Vertex &vertex : skin.vertices) {
+                low = glm::min(low, vertex.position * scale);
+                high = glm::max(high, vertex.position * scale);
+            }
+            cells = glm::clamp(glm::ivec3{(high - low) / kCell} + 1, 1, 256);
+            const std::size_t count = skin.indices.size() / 3;
+            const auto corner = [&](const std::size_t t, const int k) { return skin.vertices[skin.indices[t * 3 + k]].position * scale; };
+            start.assign(static_cast<std::size_t>(cells.x) * cells.y * cells.z + 1, 0);
+            for (std::size_t t = 0; t < count; ++t) {
+                const glm::vec3 a = corner(t, 0);
+                reach = std::max({reach, glm::distance(a, corner(t, 1)), glm::distance(a, corner(t, 2))});
+                ++start[index(cellOf(a)) + 1];
+            }
+            for (std::size_t c = 1; c < start.size(); ++c) start[c] += start[c - 1];
+            triangles.resize(count);
+            std::vector<uint32_t> next{start.begin(), start.end() - 1};
+            for (std::size_t t = 0; t < count; ++t) triangles[next[index(cellOf(corner(t, 0)))]++] = static_cast<uint32_t>(t);
+        }
+        [[nodiscard]] glm::ivec3 cellOf(const glm::vec3 point) const {
+            return glm::clamp(glm::ivec3{glm::floor((point - low) / kCell)}, glm::ivec3{0}, cells - 1);
+        }
+        [[nodiscard]] std::size_t index(const glm::ivec3 c) const {
+            return (static_cast<std::size_t>(c.z) * cells.y + c.y) * cells.x + c.x;
+        }
+        // Every triangle that may come within `radius` of `point`, and some more.
+        void near(const glm::vec3 point, const float radius, std::vector<uint32_t> &out) const {
+            const glm::ivec3 from = cellOf(point - (radius + reach)), to = cellOf(point + (radius + reach));
+            for (int z = from.z; z <= to.z; ++z)
+                for (int y = from.y; y <= to.y; ++y)
+                    for (int x = from.x; x <= to.x; ++x) {
+                        const std::size_t c = index({x, y, z});
+                        out.insert(out.end(), triangles.begin() + start[c], triangles.begin() + start[c + 1]);
+                    }
+        }
+    };
+
+    uint32_t MeshPartInstance::skinVertexPrimitive(const uint32_t vertex) const {
+        uint32_t result = 0;
+        if (skin_)
+            eachPrimitive(*skin_, [&](const uint32_t primitive, const std::size_t first, const std::size_t last) {
+                const auto begin = skin_->indices.begin();
+                if (std::find(begin + first, begin + last, vertex) != begin + last) result = primitive;
+            });
+        return result;
+    }
+
+    glm::vec3 MeshPartInstance::restDirection(const uint32_t vertex, const glm::vec3 worldDirection) {
+        updateSkinning();
+        if (!skin_ || vertex >= skin_->influences.size()) throw std::out_of_range("skin vertex index is out of range");
+        glm::mat3 turn{0.0f};
+        for (int slot = 0; slot < 4; ++slot)
+            turn += skin_->influences[vertex].weights[slot] * glm::mat3{skinMatrices_[skin_->influences[vertex].joints[slot]]};
+        const glm::vec3 local = glm::transpose(glm::mat3{worldPFrame().matrix()}) * worldDirection;
+        const glm::vec3 rest = glm::transpose(turn) * local; // a rotation, near enough
+        const float length = glm::length(rest);
+        return length > 1.0e-6f ? rest / length : glm::vec3{0.0f, -1.0f, 0.0f};
+    }
+
+    void MeshPartInstance::setWounds(std::shared_ptr<const render::WoundSheet> sheet, const std::span<const Wound> wounds,
+                                     const std::span<const uint32_t> resolutions) {
+        if (!skin_ || skin_->indices.empty()) throw std::invalid_argument("SetWounds requires a skinned mesh");
+        if (!sheet && !wounds.empty()) throw std::invalid_argument("wounds need their images");
+        if (resolutions.empty()) throw std::invalid_argument("wounds need a resolution");
+        for (const uint32_t resolution : resolutions)
+            if (resolution < 16 || resolution > 4096)
+                throw std::invalid_argument("a wound resolution must be between 16 and 4096 texels");
+        if (!sheet) {
+            if (wounds_) { wounds_.reset(); VisualChanged.fire(); }
+            return;
+        }
+        if (woundSurface_ == 0) woundSurface_ = nextStainSurface.fetch_add(1);
+        auto layer = std::make_shared<render::WoundLayer>();
+        layer->surface = woundSurface_;
+        layer->revision = wounds_ ? wounds_->revision + 1 : 1;
+        layer->sheet = std::move(sheet);
+        layer->surfaces.resize(std::max<std::size_t>(1, skin_->primitives.size()));
+
+        const glm::vec3 scale = size();
+        const std::vector<types::Vertex> &rest = skin_->vertices;
+        if (!woundGrid_ || woundGrid_->scale != scale) woundGrid_ = std::make_shared<const WoundGrid>(*skin_, scale);
+        const WoundGrid &grid = *woundGrid_;
+        std::vector<uint32_t> near;
+        for (const Wound &wound : wounds) {
+            if (wound.vertex >= rest.size()) throw std::out_of_range("skin vertex index is out of range");
+            const auto finite = [](const float v) { return std::isfinite(v); };
+            if (!finite(wound.size.x) || !finite(wound.size.y) || wound.size.x <= 0.0f || wound.size.y <= 0.0f ||
+                !finite(wound.angle) || !finite(wound.shift) || !finite(wound.amount) || !finite(wound.wetness) ||
+                !finite(wound.relief) || !finite(glm::dot(wound.down, wound.down)) || !finite(glm::dot(wound.cell, wound.cell)))
+                throw std::invalid_argument("a wound's numbers must be finite and its size positive");
+            const glm::vec3 at = rest[wound.vertex].position * scale;
+            const glm::vec3 own = glm::normalize(rest[wound.vertex].normal / scale);
+            // The way the surface faces round it, not at one vertex.
+            constexpr float kRound = 0.025f; // m
+            glm::vec3 out = own * 1.0e-3f;
+            near.clear();
+            grid.near(at, kRound, near);
+            for (const uint32_t triangle : near)
+                for (uint32_t k = 0; k < 3; ++k) {
+                    const types::Vertex &vertex = rest[skin_->indices[triangle * 3 + k]];
+                    const glm::vec3 delta = vertex.position * scale - at;
+                    const glm::vec3 normal = vertex.normal / scale;
+                    if (glm::dot(delta, delta) < kRound * kRound && glm::dot(normal, own) > 0.0f) out += glm::normalize(normal);
+                }
+            out = glm::normalize(out);
+            glm::vec3 down = wound.down - out * glm::dot(wound.down, out);
+            if (glm::dot(down, down) < 1.0e-6f)
+                down = std::abs(out.y) < 0.9f ? glm::vec3{0, -1, 0} - out * -out.y : glm::vec3{0, 0, 1} - out * out.z;
+            down = glm::angleAxis(wound.angle, out) * glm::normalize(down);
+            const render::WoundMark mark{
+                .centre = at + down * wound.shift, .halfSize = wound.size * 0.5f, .across = glm::cross(out, down), .down = down,
+                .depth = 0.015f + 0.3f * std::min(wound.size.x, wound.size.y) + 0.12f * std::max(wound.size.x, wound.size.y), .cell = wound.cell,
+                .amount = std::clamp(wound.amount, 0.0f, 1.0f), .wetness = std::clamp(wound.wetness, 0.0f, 1.0f),
+                .relief = wound.relief};
+            for (uint32_t p = 0; p < layer->surfaces.size(); ++p)
+                if (!wound.primitive || *wound.primitive == p) layer->surfaces[p].marks.push_back(mark);
+        }
+        // The triangles each surface's marks touch, and only the marks that do.
+        eachPrimitive(*skin_, [&](const uint32_t primitive, const std::size_t first, const std::size_t last) {
+            auto &surface = layer->surfaces[primitive];
+            surface.resolution = resolutions[std::min<std::size_t>(primitive, resolutions.size() - 1)];
+            if (surface.marks.empty()) return;
+            std::vector<bool> used(surface.marks.size());
+            std::vector<uint32_t> touched;
+            for (std::size_t m = 0; m < surface.marks.size(); ++m) {
+                const render::WoundMark &mark = surface.marks[m];
+                const glm::vec3 half{mark.halfSize, mark.depth};
+                const glm::mat3 frame = glm::transpose(glm::mat3{mark.across, mark.down, glm::cross(mark.down, mark.across)});
+                near.clear();
+                grid.near(mark.centre, glm::length(half), near);
+                for (const uint32_t triangle : near) {
+                    const std::size_t i = std::size_t{triangle} * 3;
+                    if (i < first || i + 2 >= last) continue;
+                    glm::vec3 low = frame * (rest[skin_->indices[i]].position * scale - mark.centre), high = low;
+                    if (glm::any(glm::greaterThan(glm::abs(low), half + grid.reach))) continue;
+                    for (std::size_t k = 1; k < 3; ++k) {
+                        const glm::vec3 q = frame * (rest[skin_->indices[i + k]].position * scale - mark.centre);
+                        low = glm::min(low, q);
+                        high = glm::max(high, q);
+                    }
+                    if (glm::all(glm::lessThan(low, half)) && glm::all(glm::greaterThan(high, -half))) {
+                        used[m] = true;
+                        touched.push_back(triangle);
+                    }
+                }
+            }
+            std::ranges::sort(touched);
+            touched.erase(std::unique(touched.begin(), touched.end()), touched.end());
+            for (const uint32_t triangle : touched)
+                surface.indices.insert(surface.indices.end(), &skin_->indices[triangle * 3], &skin_->indices[triangle * 3] + 3);
+            std::size_t m = 0;
+            std::erase_if(surface.marks, [&](const render::WoundMark &) { return !used[m++]; });
+        });
+        wounds_ = std::move(layer);
+        VisualChanged.fire();
     }
 
     uint32_t MeshPartInstance::stainResolution() const noexcept {
@@ -434,6 +770,10 @@ namespace york::engine {
             }
         }
         if (changed) refreshColors();
+    }
+
+    bool MeshPartInstance::skinVertexHidden(const uint32_t vertex) const noexcept {
+        return vertex < hiddenCount_.size() && hiddenCount_[vertex] > 0;
     }
 
     std::size_t MeshPartInstance::hiddenVertexCount() const noexcept {
@@ -752,6 +1092,7 @@ namespace york::engine {
         item.stainSurface = stainSurface_;
         item.stainResolution = stainResolution();
         item.stainAbsorbency = stainAbsorbency();
+        item.wounds = wounds_;
         return item;
     }
 }

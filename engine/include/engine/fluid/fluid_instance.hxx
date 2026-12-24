@@ -123,6 +123,9 @@ namespace york::engine {
         static constexpr int kMaxSprayPerEmit = 32768;
         int emitSpray(glm::vec3 origin, glm::vec3 velocity, float volume, float spread, float minDiameter = 0.0003f,
                       float maxDiameter = 0.003f);
+        // The volume the last emitSpray() actually made into droplets (m^3): less
+        // than asked when kMaxSprayPerEmit droplets were not enough for it.
+        [[nodiscard]] double lastSprayVolume() const noexcept { return lastSprayVolume_; }
         // Every particle, droplet and stream of it gone (next frame).
         void clear();
         // Spray droplets in flight, as last reported plus emitted since.
@@ -177,6 +180,7 @@ namespace york::engine {
         [[nodiscard]] const fluid::WallRuns &wallRuns() const noexcept { return wallRuns_; }
 
     private:
+        double lastSprayVolume_{0.0};
         void push(glm::vec3 position, glm::vec3 velocity);
 
         FluidMaterialInstance *material_{};

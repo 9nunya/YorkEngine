@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <deque>
 #include <functional>
+#include <map>
 #include <memory>
 #include <optional>
 #include <unordered_map>
@@ -16,6 +17,7 @@
 #include "engine/core/event.hxx"
 #include "engine/core/world/world.hxx"
 #include "engine/fluid/fluid_material.hxx"
+#include "engine/math/pframe.hxx"
 #include "engine/physics/simulation.hxx"
 #include "fluid/liquid_world.hxx"
 #include "render/render_frame.hxx"
@@ -29,6 +31,7 @@ namespace york::compute {
 
 namespace york::engine {
     class FluidInstance;
+    class MeshPartInstance;
     class TerrainInstance;
 
     // The liquid of a World: every Fluid in it, simulated together on the
@@ -88,6 +91,15 @@ namespace york::engine {
         // and returns its results.
         void setRenderer(StepNow stepNow);
         void setFocus(Focus focus) { focus_ = std::move(focus); }
+        // Open water (WaterSystem): where it is, for the solver to take liquid
+        // that goes under its surface, and where that liquid goes (position,
+        // volume in whole units of 1e-15 m^3: exact).
+        using WaterRegions = std::function<std::vector<::york::fluid::StepParams::Water>()>;
+        using WaterSink = std::function<void(glm::vec3 position, std::uint64_t units)>;
+        void setWater(WaterRegions regions, WaterSink sink) {
+            waterRegions_ = std::move(regions);
+            waterSink_ = std::move(sink);
+        }
         // Once a frame (Engine::step, after the physics): fires the events of
         // the reports delivered since, steps the wall runs, and in rendered
         // mode steps the liquid itself once two frames went undrawn.
@@ -137,6 +149,7 @@ namespace york::engine {
             bool layer{false}; // its films facing up go to the surface layer (on the GPU)
             bool reacts{false};
             glm::vec3 centerToCollider{0.0f}; // world axes at submission
+            MeshPartInstance *skin{};         // a skinned MeshPart's bone hull: what it stands for
         };
         struct Sent {
             uint64_t sequence{0};
@@ -175,6 +188,18 @@ namespace york::engine {
         Event<float>::Connection ticked_;
         std::vector<FluidInstance *> fluids_;
         std::vector<TerrainInstance *> terrains_;
+        // Every MeshPart; the skinned ones that take stains collide with the
+        // liquid as one convex hull per bone (gatherColliders).
+        std::vector<MeshPartInstance *> meshes_;
+        // A bone hull's last pose, for the velocity it moves its surface at.
+        struct PoseSample {
+            PFrame frame;
+            double time{0.0};
+            glm::vec3 linear{0.0f};
+            glm::vec3 angular{0.0f};
+        };
+        std::map<std::pair<const MeshPartInstance *, uint32_t>, PoseSample> poses_;
+        double simTime_{0.0};
         FluidMaterialInstance water_;
 
         std::array<FluidInstance *, ::york::fluid::MpmSolver::kMaxMaterials> slots_{};
@@ -196,6 +221,8 @@ namespace york::engine {
         std::optional<::york::fluid::SurfaceReport> lastSurface_;
 
         Focus focus_;
+        WaterRegions waterRegions_;
+        WaterSink waterSink_;
         // Per slot: the layer holds its liquid or residue (newest report).
         std::array<bool, ::york::fluid::MpmSolver::kMaxMaterials> layerHolds_{};
         // The layer holds liquid, is still drying, or was handed some since

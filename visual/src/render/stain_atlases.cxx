@@ -20,8 +20,9 @@ namespace york::render {
             glm::vec4 pointRadius;
             glm::vec4 colorAmount;
             glm::vec4 wetSeed;
+            glm::vec4 dryParams; // x residue, y clot, z dry rate (per second, as a share of 0.1)
         };
-        static_assert(sizeof(GpuImpact) == 48);
+        static_assert(sizeof(GpuImpact) == 64);
 
         // stain/uv.vert's and splat.frag's push constants.
         struct SplatPush {
@@ -34,13 +35,15 @@ namespace york::render {
         struct UpdatePush {
             float dt;
             float absorbency;
-            float dryRate;
+            float dryRate; // scale on each texel's own rate: 1 on bare skin, less on cloth
             int32_t size;
         };
         static_assert(sizeof(UpdatePush) == 16);
 
         constexpr vk::Format kColorFormat = vk::Format::eR8G8B8A8Unorm;
         constexpr vk::Format kMaskFormat = vk::Format::eR8Unorm;
+        // The dry rate (wetness per second) a texel's rate channel of 1 means.
+        constexpr float kDryRateScale = 0.1f;
         constexpr vk::ImageSubresourceRange kColorRange{vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1};
         constexpr vk::PipelineStageFlags kSampledStages =
             vk::PipelineStageFlagBits::eFragmentShader | vk::PipelineStageFlagBits::eComputeShader;
@@ -76,11 +79,10 @@ namespace york::render {
                                                      F::eColorAttachmentBlend | F::eTransferDst | F::eTransferSrc;
         if (!supports(device_, kColorFormat, atlasFeatures))
             throw std::runtime_error("RGBA8 cannot be a stain atlas on this device");
-        // R8 storage images need the extended-formats feature; RGBA8 works
-        // everywhere at four times the memory.
-        wetFormat_ = device_.capabilities().storageImageExtendedFormats && supports(device_, kMaskFormat, atlasFeatures)
-            ? vk::Format::eR8Unorm
-            : kColorFormat;
+        // The wetness image holds four channels (stain.glsl): wetness, the
+        // share of coverage left when dry, how far it clots, and how fast it
+        // dries. RGBA8 is what stores them everywhere.
+        wetFormat_ = kColorFormat;
 
         const auto sampler = [&](const vk::Filter filter) {
             return vkDevice.createSampler(vk::SamplerCreateInfo{
@@ -489,7 +491,7 @@ namespace york::render {
         const UpdatePush push{
             .dt = static_cast<float>(std::clamp(now - atlas.lastUpdate, 0.0, 0.5)),
             .absorbency = absorbency,
-            .dryRate = 0.09f - 0.06f * absorbency,
+            .dryRate = 1.0f - 0.667f * absorbency,
             .size = static_cast<int32_t>(atlas.resolution),
         };
         commands.pushConstants(*updatePipelineLayout_, vk::ShaderStageFlagBits::eCompute, 0, sizeof(push), &push, d);
@@ -497,7 +499,8 @@ namespace york::render {
         commands.dispatch(groups, groups, 1, d);
         // Wicking mixes neighbours and cannot raise the maximum. Both wet
         // formats round to UNORM8. Leave a guard below the half-texel tie.
-        const int dried = static_cast<int>(push.dryRate * push.dt * 255.0f + 0.49f);
+        // The slowest texel's loss bounds how much of the wettest one is left.
+        const int dried = static_cast<int>(atlas.slowestRate * push.dryRate * push.dt * 255.0f + 0.49f);
         atlas.gutterDirty = atlas.wetBound > 0;
         atlas.wetBound = std::max(0, atlas.wetBound - dried);
         atlas.current = to;
@@ -551,6 +554,7 @@ namespace york::render {
                 continue;
             if (draw.clear) {
                 atlas.wetBound = 0;
+                atlas.slowestRate = kDryRateScale;
                 atlas.gutterDirty = false;
                 for (uint32_t k = 0; k < 2; ++k) {
                     clearImage(commands, atlas.color[k]);
@@ -577,7 +581,11 @@ namespace york::render {
                     .pointRadius = glm::vec4{impact.localPoint * draw.scale, impact.radius},
                     .colorAmount = glm::vec4{glm::clamp(impact.color, 0.0f, 1.0f), std::clamp(impact.amount, 0.0f, 1.0f)},
                     .wetSeed = glm::vec4{std::clamp(impact.wetness, 0.0f, 1.0f), seed, 0.0f, 0.0f},
+                    .dryParams = glm::vec4{std::clamp(impact.residue, 0.0f, 1.0f), std::clamp(impact.clot, 0.0f, 1.0f),
+                                           std::clamp(impact.dryRate / kDryRateScale, 1.0f / 255.0f, 1.0f), 0.0f},
                 };
+                // The slowest a texel here dries, for when an idle atlas can be left be.
+                atlas.slowestRate = std::min(atlas.slowestRate, std::max(impact.dryRate, kDryRateScale / 255.0f));
             }
             drawSplat(commands, atlas, draw, impactSlot, used, count);
             atlas.wetBound = 255;

@@ -1,6 +1,7 @@
 #ifndef YORK_MESH_HXX
 #define YORK_MESH_HXX
 
+#include <optional>
 #include <vector>
 
 #include "types/geometry_buffer.hxx"
@@ -26,6 +27,9 @@ namespace york::types {
         // Coarser levels, finest first; level i+1 is index i. Empty when the
         // mesh is small, skinned, or would not simplify.
         [[nodiscard]] inline const std::vector<MeshLod> &lods() const { return lods_; }
+        // A skinned mesh's simpler shadow, one entry per primitive; null without one.
+        [[nodiscard]] inline const std::vector<MeshPrimitiveData> *shadowPrimitives() const
+            { return shadow_ ? &shadow_->primitives : nullptr; }
         // The primitives to draw for a view. Picks the coarsest level whose
         // simplification error stays under `maxPixelError` on screen for an
         // object `scale` times the mesh's size, `distance` away, where
@@ -40,6 +44,7 @@ namespace york::types {
 
         std::vector<MeshPrimitiveData> primitives_;
         std::vector<MeshLod> lods_;
+        std::optional<MeshLod> shadow_;
         glm::vec3 boundsMin_{};
         glm::vec3 boundsMax_{};
         GeometryBuffer geometry_;

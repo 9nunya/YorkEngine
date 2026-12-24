@@ -31,6 +31,8 @@ layout(std430, set = 0, binding = 5) readonly buffer Params {
     Collider colliders[];
 } P;
 
+#include "mpm/hull.glsl"
+
 layout(push_constant) uniform Push {
     float dt;
     uint substep;
@@ -86,7 +88,7 @@ void main() {
             continue;
         Collider collider = P.colliders[c];
         vec3 n;
-        if (colliderDistance(collider, x, n) > 0.0)
+        if (colliderSurface(collider, x, n) > 0.0)
             continue;
         vec3 before = v;
         v = boundaryVelocity(v, colliderVelocityAt(collider, x), n, collider.extents.w, collider.velocity.w);

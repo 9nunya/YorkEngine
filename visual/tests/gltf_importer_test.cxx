@@ -415,6 +415,20 @@ int main(const int argc, char *argv[]) {
             basisu.extras = R"("extensionsUsed": ["KHR_texture_basisu"])";
             expectLoad(scratch, "basisu", featureFixture(basisu), importer, sceneStride);
 
+            // Morph targets keep their names, and only the vertices they move.
+            FixtureSlots morphing = standard;
+            morphing.primitives += R"(, "targets": [{"POSITION": 0}, {}])";
+            std::string morphFixture = featureFixture(morphing);
+            const std::string meshName = R"("name": "Solo mesh",)";
+            morphFixture.insert(morphFixture.find(meshName) + meshName.size(), R"("extras": {"targetNames": ["Jaw", "Brow"]},)");
+            expectLoad(scratch, "morphs", morphFixture, importer, sceneStride);
+            const auto morphScene = importer.load(scratch / "morphs.gltf", sceneStride);
+            const auto &morphs = morphScene.meshes[0].morphs;
+            require(morphs.size() == 2 && morphs[0].name == "Jaw" && morphs[1].name == "Brow" && morphs[1].vertices.empty(),
+                    "morph target names were not read");
+            require(morphs[0].vertices == std::vector<uint32_t>{1, 2} && morphs[0].offsets[0] == morphScene.meshes[0].vertices[1].position,
+                    "morph target offsets were not read");
+
             // Skinned nodes belong to the animation slice.
             FixtureSlots skinned = standard;
             skinned.primitives =

@@ -103,8 +103,11 @@ namespace york::fluid {
             glm::vec4 scales, tuning;
             glm::vec4 spray;
             glm::uvec4 sprayCounts;
+            glm::vec4 waterInfo;
+            glm::vec4 waterRect[4];
+            glm::vec4 waterPlane[4];
         };
-        static_assert(sizeof(GpuHeader) == 192);
+        static_assert(sizeof(GpuHeader) == 336);
         // A spray drop as the kernels hold it (shaders/mpm/spray.glsl).
         struct GpuSprayDrop {
             glm::vec3 position;
@@ -160,7 +163,9 @@ namespace york::fluid {
         }
 
         vk::DeviceSize paramsBytes(const uint32_t colliders) {
-            return sizeof(GpuHeader) + kMaxSlots * sizeof(GpuMaterial) + std::max(colliders, 1u) * sizeof(GpuCollider);
+            // The colliders, then the hull planes five to an entry (hull.glsl).
+            return sizeof(GpuHeader) + kMaxSlots * sizeof(GpuMaterial) +
+                   (std::max(colliders, 1u) + MpmSolver::kMaxHullPlanes / 5u) * sizeof(GpuCollider);
         }
 
         // Compute and transfer work so far finished before a transfer writes
@@ -430,6 +435,14 @@ namespace york::fluid {
                                  std::bit_cast<float>(settings_.maxBreakups)};
         header.sprayCounts = glm::uvec4{sprayEmitted, settings_.sprayCapacity, settings_.dropsPerParticle,
                                         particleUnits()};
+        const auto waters = std::min<std::size_t>(params.waters.size(), StepParams::kMaxWaters);
+        header.waterInfo = glm::vec4{std::bit_cast<float>(static_cast<uint32_t>(waters)),
+                                     std::bit_cast<float>(params.waterMask), params.waterDepth, 0.0f};
+        for (std::size_t i = 0; i < waters; ++i) {
+            const StepParams::Water &w = params.waters[i];
+            header.waterRect[i] = glm::vec4{w.min, w.max};
+            header.waterPlane[i] = glm::vec4{w.level, w.slopeX, w.slopeZ, 0.0f};
+        }
         std::memcpy(bytes, &header, sizeof header);
         bytes += sizeof header;
 
@@ -445,15 +458,36 @@ namespace york::fluid {
         std::memcpy(bytes, gpuMaterials.data(), sizeof gpuMaterials);
         bytes += sizeof gpuMaterials;
 
+        uint32_t planes = 0;
         for (uint32_t i = 0; i < colliders; ++i) {
             const Collider &c = params.colliders[i];
             const glm::quat q = glm::normalize(c.rotation);
             float radius = -1.0f;
+            ColliderShape shape = c.shape;
+            uint32_t firstPlane = 0, planeCount = 0;
+            if (shape == ColliderShape::Hull) {
+                // Planes go after the colliders, five to a GpuCollider entry.
+                if (c.hull.empty() || planes + c.hull.size() > kMaxHullPlanes) {
+                    // Nothing to hold or no room: a ball its bounding radius
+                    // wide is the best left.
+                    shape = ColliderShape::Sphere;
+                } else {
+                    firstPlane = planes;
+                    planeCount = static_cast<uint32_t>(c.hull.size());
+                    for (const glm::vec4 &plane : c.hull) {
+                        const uint32_t k = planes++;
+                        auto *entry = reinterpret_cast<glm::vec4 *>(bytes + (settings_.maxColliders + k / 5u) *
+                                                                             sizeof(GpuCollider));
+                        entry[k % 5u] = plane;
+                    }
+                }
+            }
             switch (c.shape) {
                 case ColliderShape::Sphere: radius = std::abs(c.extents.x); break;
                 case ColliderShape::Box: radius = glm::length(c.extents); break;
                 case ColliderShape::Capsule: radius = std::abs(c.extents.x) + std::abs(c.extents.y); break;
                 case ColliderShape::Plane: break;
+                case ColliderShape::Hull: radius = std::abs(c.extents.x); break;
             }
             const GpuCollider gpu{
                 .position = glm::vec4{c.position, radius},
@@ -461,7 +495,8 @@ namespace york::fluid {
                 .extents = glm::vec4{c.extents, std::max(c.friction, 0.0f)},
                 .velocity = glm::vec4{c.velocity, std::clamp(c.stickiness, 0.0f, 1.0f)},
                 .angular = glm::vec4{c.angularVelocity, 0.0f},
-                .meta = glm::uvec4{static_cast<uint32_t>(c.shape), c.absorbs ? 1u : 0u, 0u, 0u},
+                .meta = glm::uvec4{static_cast<uint32_t>(shape), (c.absorbs ? 1u : 0u) | (c.smears ? 2u : 0u),
+                                   firstPlane, planeCount},
             };
             std::memcpy(bytes + i * sizeof(GpuCollider), &gpu, sizeof gpu);
         }

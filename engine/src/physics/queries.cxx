@@ -1,5 +1,7 @@
 #include "engine/physics/detail/queries.hxx"
 
+#include "engine/physics/detail/hull_cache.hxx"
+
 #include <algorithm>
 #include <cmath>
 #include <limits>
@@ -97,10 +99,45 @@ namespace york::engine::physics::detail {
         // Enumerate supporting planes of the point cloud and clip the ray to
         // their half-spaces. This avoids assuming a particular hull winding.
         std::optional<RayHit> rayHull(glm::vec3 origin, glm::vec3 direction,
-                                     const Shapes::ConvexHull &hull, float maxDistance) {
+                                     const Shapes::ConvexHull &hull, float maxDistance,
+                                     const CookedHull *cooked) {
             float enter = -std::numeric_limits<float>::infinity();
             float exit = std::numeric_limits<float>::infinity();
             glm::vec3 enterNormal{}, exitNormal{};
+            auto &counters = hullCounters();
+            counters.exactHullTests.fetch_add(1, std::memory_order_relaxed);
+            if (cooked != nullptr && cooked->raysReady && cooked->points.size() == hull.points.size()) {
+                // Same clip as the streaming path below over the faces it
+                // would have accepted, in the order it would have visited them.
+                for (const RayFace &face : cooked->rayFaces) {
+                    const glm::vec3 normal = face.normal;
+                    const float distanceToPlane = glm::dot(normal, face.vertex - origin);
+                    const float denominator = glm::dot(normal, direction);
+                    if (std::abs(denominator) < 1e-8f) {
+                        if (distanceToPlane < 0.0f)
+                            return std::nullopt;
+                        continue;
+                    }
+                    const float distance = distanceToPlane / denominator;
+                    if (denominator < 0.0f && distance > enter) {
+                        enter = distance;
+                        enterNormal = normal;
+                    } else if (denominator > 0.0f && distance < exit) {
+                        exit = distance;
+                        exitNormal = normal;
+                    }
+                    if (enter > exit)
+                        return std::nullopt;
+                }
+                const float distance = enter >= 0.0f ? enter : exit;
+                if (!std::isfinite(distance) || distance < 0.0f || distance > maxDistance)
+                    return std::nullopt;
+                return RayHit{distance, enter >= 0.0f ? enterNormal : exitNormal};
+            }
+            const std::uint64_t n = hull.points.size();
+            counters.fallbacks.fetch_add(1, std::memory_order_relaxed);
+            counters.tripleClassifications.fetch_add(n * (n > 0 ? n - 1 : 0) * (n > 1 ? n - 2 : 0) / 6,
+                                                     std::memory_order_relaxed);
             for (std::size_t i = 0; i < hull.points.size(); ++i) {
                 for (std::size_t j = i + 1; j < hull.points.size(); ++j) {
                     for (std::size_t k = j + 1; k < hull.points.size(); ++k) {
@@ -150,7 +187,8 @@ namespace york::engine::physics::detail {
     }
 
     std::optional<RayHit> rayCastCollider(const Collider &collider, const PFrame &bodyPose,
-                                          glm::vec3 origin, glm::vec3 direction, float maxDistance) {
+                                          glm::vec3 origin, glm::vec3 direction, float maxDistance,
+                                          const CookedHull *cooked) {
         const PFrame pose = compose(bodyPose, collider.localPose);
         const PFrame inverse = pose.inverse();
         const glm::vec3 localOrigin = inverse.transformPoint(origin);
@@ -165,7 +203,7 @@ namespace york::engine::physics::detail {
             else if constexpr (std::is_same_v<Shape, Shapes::Capsule>)
                 return rayCapsule(localOrigin, localDirection, shape, maxDistance);
             else
-                return rayHull(localOrigin, localDirection, shape, maxDistance);
+                return rayHull(localOrigin, localDirection, shape, maxDistance, cooked);
         }, collider.geometry);
         if (result)
             result->normal = pose.rotation * result->normal;

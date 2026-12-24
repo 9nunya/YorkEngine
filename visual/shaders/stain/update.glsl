@@ -1,6 +1,9 @@
 // The stain atlas update (StainAtlases), a few times a second per atlas:
 // reads the current atlas, writes the other of its ping-pong pair.
-//   - drying: wetness fades, slower on absorbent surfaces;
+//   - drying: wetness (r) fades at the texel's own rate (a, a share of
+//     0.1 per second; 0 never dries), slower on absorbent surfaces. The
+//     texel's residue (g) and clot (b) only travel with it: what a stain
+//     looks like as it dries is read from them when it is drawn (stain.glsl);
 //   - wicking: inside the charts, wetness and the (premultiplied) stain
 //     diffuse to the neighbouring texels, scaled by absorbency and wetness,
 //     so a wet sleeve spreads and a dry one keeps its edges;
@@ -19,13 +22,15 @@ layout(set = 0, binding = 4, STAIN_WET_FORMAT) uniform writeonly image2D dstWet;
 layout(push_constant) uniform Update {
     float dt;         // seconds since the last update
     float absorbency; // 0..1
-    float dryRate;    // wetness lost per second
+    float dryRate;    // scale on each texel's own rate: 1 on bare skin, less on cloth
     int size;         // texels across
 } u;
 
 // Share of the difference to the neighbourhood moved per second, fully wet
 // and fully absorbent.
 const float kWick = 6.0;
+// Wetness per second a texel's rate of 1 stands for (StainAtlases).
+const float kRateScale = 0.1;
 
 bool inChart(ivec2 p) {
     return texelFetch(chartMask, p, 0).r > 0.5;
@@ -36,12 +41,14 @@ void main() {
     if (p.x >= u.size || p.y >= u.size)
         return;
     vec4 color = texelFetch(srcColor, p, 0);
-    float wet = texelFetch(srcWet, p, 0).r;
+    vec4 own = texelFetch(srcWet, p, 0);
+    float wet = own.r;
     vec4 sumColor = vec4(0.0);
     float sumWet = 0.0;
     float count = 0.0;
     vec4 bestColor = vec4(0.0);
     float bestWet = 0.0;
+    vec3 bestDry = vec3(0.0); // residue, clot, rate of the neighbour with the most stain
     for (int dy = -1; dy <= 1; ++dy) {
         for (int dx = -1; dx <= 1; ++dx) {
             if (dx == 0 && dy == 0)
@@ -54,8 +61,10 @@ void main() {
             sumColor += c;
             sumWet += w;
             count += 1.0;
-            if (c.a > bestColor.a)
+            if (c.a > bestColor.a) {
                 bestColor = c;
+                bestDry = texelFetch(srcWet, q, 0).gba;
+            }
             bestWet = max(bestWet, w);
         }
     }
@@ -68,14 +77,18 @@ void main() {
             float wick = clamp(kWick * u.dt * mobility, 0.0, 0.5);
             color = mix(color, meanColor, wick);
             wet = mix(wet, meanWet, clamp(kWick * u.dt * u.absorbency, 0.0, 0.5));
+            // Stain that wicked into bare texels dries as what it came from.
+            if (own.a <= 0.0 && own.g <= 0.0 && bestColor.a > 0.0)
+                own.gba = bestDry;
         }
-        wet = max(wet - u.dryRate * u.dt, 0.0);
+        wet = max(wet - own.a * kRateScale * u.dryRate * u.dt, 0.0);
     } else {
         // Gutter: the strongest in-chart neighbour, already dried with it
         // next update; nothing where no chart is near.
         color = bestColor;
-        wet = max(bestWet - u.dryRate * u.dt, 0.0);
+        own.gba = bestDry;
+        wet = max(bestWet - bestDry.z * kRateScale * u.dryRate * u.dt, 0.0);
     }
     imageStore(dstColor, p, clamp(color, 0.0, 1.0));
-    imageStore(dstWet, p, vec4(wet));
+    imageStore(dstWet, p, vec4(wet, own.gba));
 }

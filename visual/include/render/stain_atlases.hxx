@@ -133,6 +133,8 @@ namespace york::render {
             // Upper bound on the wettest UNORM8 texel. One last update
             // copies the final dry colours into the chart gutter.
             int wetBound{};
+            // The slowest dry rate (wetness per second) laid on it.
+            float slowestRate{0.1f};
             bool gutterDirty{};
         };
         struct Retired {

@@ -8,6 +8,15 @@
 
 namespace york::engine::physics::detail {
     struct SolverConstraint {
+        bool reciprocalRows{}; // SolverOptions::reciprocal, set per tick at snapshot
+        bool limitTest{};              // SolverOptions::limitTest, set at snapshot
+        bool limitTrigReady{};         // limitTrig is valid for this tick
+        float limitTrig[6]{};          // sin/cos of maxSwing, lowerTwist/2, upperTwist/2
+        bool motorLdlt{};              // SolverOptions::motorLdlt, set at snapshot
+        std::uint8_t socketStrategy{}; // SolverOptions::socket (0 scalar, 1 triangular, 2 block), set at snapshot
+        bool socketReady{};            // the first three rows are solved as one block this substep
+        float socketFactor[6]{};       // triangular: A10 A20 A21 (then unused); block: l10 l20 d1 l21 d2 (d0 is rows[0])
+        float socketDiagonal[3]{};     // triangular: the scalar diagonals; block: d0 d1 d2
         RigidBody *a{};
         RigidBody *b{};
         PFrame localA{};
@@ -37,6 +46,8 @@ namespace york::engine::physics::detail {
         float accumulatedLinearImpulse{};
         float accumulatedAngularImpulse{};
         bool forceApplied{};
+        // Which drive channels were actually solved this substep: bit 0 linear, bit 1 angular.
+        std::uint8_t drivesSolved{};
         bool broken{};
 
         // Everything below is derived from body poses by prepareConstraint once
@@ -56,6 +67,7 @@ namespace york::engine::physics::detail {
             glm::vec3 responseA{};
             glm::vec3 responseB{};
             float effectiveMass{}; // inverse effective mass along the axis
+            float reciprocal{};    // 1 / effectiveMass when the reciprocal option prepared it, else 0
             float target{};
             float minimum{};
             float maximum{};

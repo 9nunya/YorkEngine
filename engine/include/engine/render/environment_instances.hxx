@@ -1,11 +1,14 @@
 #ifndef YORK_ENGINE_ENVIRONMENT_INSTANCES_HXX
 #define YORK_ENGINE_ENVIRONMENT_INSTANCES_HXX
 
+#include <memory>
 #include <string>
+#include <string_view>
 
 #include <glm/glm.hpp>
 
 #include "engine/core/instance.hxx"
+#include "render/render_frame.hxx"
 
 namespace york::engine {
     // The physically based sky, with a sun and moon placed by the time of
@@ -97,6 +100,16 @@ namespace york::engine {
         // Metres of fog that are ray marched (shadowed); beyond it is smooth.
         [[nodiscard]] float fogDistance() const noexcept { return fogDistance_; }
         void setFogDistance(float metres);
+        // How brightly the fog glows around lamps (0 off). Needs FogDensity.
+        [[nodiscard]] float lampGlow() const noexcept { return lampGlow_; }
+        void setLampGlow(float value);
+        // 0..1: how rained-on the ground under the open sky is. Damp stone
+        // darkens and shines first, then water stands in the low places.
+        [[nodiscard]] float wetness() const noexcept { return wetness_; }
+        void setWetness(float value);
+        // 0..1: how hard drops are falling into that water (its ripples).
+        [[nodiscard]] float rain() const noexcept { return rain_; }
+        void setRain(float value);
 
     private:
         float density_{1.0f};
@@ -108,7 +121,40 @@ namespace york::engine {
         glm::vec3 fogColor_{1.0f};
         float lightShafts_{1.0f};
         float fogDistance_{250.0f};
+        float lampGlow_{1.0f};
+        float wetness_{0.0f};
+        float rain_{0.0f};
     };
+
+    // Lamp light that has bounced round a closed place, baked beforehand on a
+    // grid of probes. Each lamp is baked apart and follows the Light standing
+    // where it stood, so switching or flickering that takes its bounce along.
+    class LightProbesInstance final : public Instance {
+    public:
+        explicit LightProbesInstance(std::string name = "LightProbes");
+
+        [[nodiscard]] bool enabled() const noexcept { return enabled_; }
+        void setEnabled(bool enabled) { enabled_ = enabled; }
+        [[nodiscard]] float strength() const noexcept { return strength_; }
+        void setStrength(float value);
+        // The bake, as base64 text (see decodeLightProbes); empty for none.
+        // Throws std::invalid_argument on text that is not one.
+        [[nodiscard]] const std::string &data() const noexcept { return data_; }
+        void setData(std::string text);
+        [[nodiscard]] const std::shared_ptr<const render::ProbeVolume> &volume() const noexcept { return volume_; }
+
+    private:
+        bool enabled_{true};
+        float strength_{1.0f};
+        std::string data_;
+        std::shared_ptr<const render::ProbeVolume> volume_;
+    };
+
+    // Reads a bake: "YLP1", u16 size[3], f32 origin[3], f32 spacing, u16 lamps,
+    // then per lamp f32 position[3], f32 scale and twelve i8 per probe (red's
+    // even light and lean along x, y, z, then green's, then blue's), each
+    // sign(v) * sqrt(|v| / scale) * 127. Little endian.
+    [[nodiscard]] std::shared_ptr<const render::ProbeVolume> decodeLightProbes(std::string_view base64);
 
     // A layer of volumetric clouds, drifting with the World's GlobalWind.
     class CloudsInstance final : public Instance {

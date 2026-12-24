@@ -198,6 +198,60 @@ int main() {
         for (int i = 0; i < 30; ++i) simulation.step();
         check(std::abs(dynamic->worldPosition().x - 32.0f) < 0.1f,
               "script-created weld did not constrain body motion");
+        const std::string batchResult = bridge.execute(R"(
+            local a = Instance.new("Part")
+            a.Position = Vector3.new(60, 0, 0)
+            a.Parent = game.World
+            local b = Instance.new("Part")
+            b.Position = Vector3.new(62, 1, 0)
+            b.Parent = game.World
+            local frames = game.World:GetPartFrames({a, b})
+            assert(#frames == 2 and frames[1].Position == a.PFrame.Position and frames[2].Position == b.PFrame.Position)
+            assert(not pcall(function() game.World:GetPartFrames({a, 3}) end))
+            local aa, bb = Instance.new("Attachment"), Instance.new("Attachment")
+            aa.Parent, bb.Parent = a, b
+            local m1, m2 = Instance.new("MotorConstraint"), Instance.new("MotorConstraint")
+            for _, m in {m1, m2} do
+                m.AttachmentA = aa
+                m.AttachmentB = bb
+                m.Parent = game.World
+            end
+            local target = PFrame.new(Vector3.new(0, 0, 0), Quaternion.new(0, 0, 0, 1))
+            game.World:SetMotorDrives({ {m1, 5, 1, target}, {m2, 7, 2} })
+            assert(not pcall(function() game.World:SetMotorDrives({ {m1, -1, 1} }) end))
+            assert(not pcall(function() game.World:SetMotorDrives({ {a, 1, 1} }) end))
+            assert(#game.World:GetPartFrames({}) == 0)
+        )", "batch.luau");
+        if (!batchResult.empty()) throw std::runtime_error(batchResult);
+        // As two separate calls would: a bad target still leaves the response applied, and a
+        // motor destroyed by its own response is never touched again.
+        york::engine::MotorConstraint *doomed = nullptr;
+        for (auto *entry : world.children())
+            if (auto *motor = dynamic_cast<york::engine::MotorConstraint *>(entry)) doomed = motor;
+        check(doomed != nullptr, "script-created motor is missing");
+        doomed->setName("doomed");
+        const std::string malformed = bridge.execute(R"(
+            local m = game.World:FindFirstChild("doomed")
+            assert(not pcall(function() game.World:SetMotorDrives({ {m, 11, 3, "not a frame"} }) end))
+        )", "batch_malformed.luau");
+        if (!malformed.empty()) throw std::runtime_error(malformed);
+        check(doomed->stiffness() == 11.0f && doomed->damping() == 3.0f,
+              "a malformed target undid the response before it");
+        bool destroyed = false;
+        auto destroyOnce = doomed->ConstraintChanged.connect([&] {
+            if (destroyed) return;
+            destroyed = true;
+            doomed->destroy();
+        });
+        const std::string retired = bridge.execute(R"(
+            local m = game.World:FindFirstChild("doomed")
+            local target = PFrame.new(Vector3.new(0, 0, 0), Quaternion.new(0, 0, 0, 1))
+            local ok, message = pcall(function() game.World:SetMotorDrives({ {m, 12, 3, target} }) end)
+            assert(not ok and string.find(message, "destroyed"), tostring(message))
+        )", "batch_destroyed.luau");
+        destroyOnce.disconnect();
+        if (!retired.empty()) throw std::runtime_error(retired);
+        check(destroyed, "the response listener never ran");
 
         const std::string jointSettings = bridge.execute(R"(
             local hinge = Instance.new("HingeConstraint")

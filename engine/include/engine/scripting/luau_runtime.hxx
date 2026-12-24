@@ -16,6 +16,8 @@
 
 struct lua_State;
 
+namespace york::render { struct WoundSheet; }
+
 namespace york::engine {
     class World;
     class AnimationClip;
@@ -146,6 +148,8 @@ namespace york::engine {
         // "<asset id>#<clip name or index>". May be set at any time.
         void setAnimationClips(std::function<std::shared_ptr<const AnimationClip>(std::string_view)> resolver);
         // Where MotionMatcher:LoadDatabase finds .yorkmotion asset ids.
+        // Where MeshPart:SetWounds finds its two images, by asset id.
+        void setWoundSheets(std::function<std::shared_ptr<const render::WoundSheet>(std::string_view, std::string_view)> resolver);
         void setMotionDatabases(std::function<std::shared_ptr<const MotionDatabase>(std::string_view)> resolver);
         // Asset resolvers for properties scripts set (MeshPart.MeshAsset).
         void setPropertyContext(reflection::PropertyContext context);

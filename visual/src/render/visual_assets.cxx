@@ -193,6 +193,14 @@ namespace york::render {
 
     vk::raii::Sampler VisualAssets::createSampler(const types::SamplerData &data) const {
         const float maxLod = usesMipmaps(data.minFilter) ? VK_LOD_CLAMP_NONE : 0.0f;
+        // A road seen along its length needs far more samples along it than
+        // across: without them every ground texture smears at a grazing angle.
+        // Point-sampled maps keep their hard texels.
+        constexpr float kAnisotropy = 8.0f;
+        const float anisotropy = usesMipmaps(data.minFilter) && mapFilter(data.minFilter) == vk::Filter::eLinear &&
+                                         mapFilter(data.magFilter) == vk::Filter::eLinear
+            ? std::min(kAnisotropy, device_.capabilities().maxSamplerAnisotropy)
+            : 1.0f;
         return device_.getDevice().createSampler(vk::SamplerCreateInfo{
             .magFilter = mapFilter(data.magFilter),
             .minFilter = mapFilter(data.minFilter),
@@ -201,8 +209,8 @@ namespace york::render {
             .addressModeV = mapWrap(data.wrapT),
             .addressModeW = mapWrap(data.wrapT),
             .mipLodBias = 0.0f,
-            .anisotropyEnable = false,
-            .maxAnisotropy = 1.0f,
+            .anisotropyEnable = anisotropy > 1.0f,
+            .maxAnisotropy = anisotropy,
             .compareEnable = false,
             .compareOp = vk::CompareOp::eNever,
             .minLod = 0.0f,
@@ -421,6 +429,13 @@ namespace york::render {
                     resource.data = materialData;
                     resource.descriptorSet = std::move(sets[materialIndex]);
                     const types::FragmentMaterialParams params = makeMaterialParams(materialData);
+                    resource.variant = {.kind = params.unlit, .maps = 0, .relief = params.emissiveFactor.w > 0.0f};
+                    const std::array present{
+                        materialData.baseColorTextureIndex, materialData.metallicRoughnessTextureIndex,
+                        materialData.normalMapTextureIndex, materialData.occlusionTextureIndex,
+                        materialData.emissiveTextureIndex};
+                    for (std::size_t map = 0; map < present.size(); ++map)
+                        resource.variant.maps |= present[map] ? 1u << map : 0u;
                     auto allocation = util::vulkan::createBuffer(
                         device_, sizeof(params), vk::BufferUsageFlagBits::eUniformBuffer,
                         vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent);
@@ -540,6 +555,12 @@ namespace york::render {
         if (id.value == 0 || id.value > materials_.size())
             throw std::out_of_range("material ID is not owned by VisualAssets");
         return materials_[id.value - 1].data;
+    }
+
+    const RenderPipeline::SolidVariant &VisualAssets::materialVariant(const MaterialId id) const {
+        if (id.value == 0 || id.value > materials_.size())
+            throw std::out_of_range("material ID is not owned by VisualAssets");
+        return materials_[id.value - 1].variant;
     }
 
     const vk::DescriptorSet &VisualAssets::materialDescriptorSet(const MaterialId id) const {

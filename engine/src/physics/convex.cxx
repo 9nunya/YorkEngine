@@ -49,13 +49,30 @@ namespace york::engine::physics::detail {
             return {pointA - pointB, pointA, pointB};
         }
 
+        // At most four support points, stored inline: GJK never needs more.
+        struct Simplex {
+            SupportPoint points[4];
+            std::size_t count{0};
+            void push_back(const SupportPoint &point) { points[count++] = point; }
+            [[nodiscard]] std::size_t size() const noexcept { return count; }
+            [[nodiscard]] const SupportPoint &back() const noexcept { return points[count - 1]; }
+            const SupportPoint &operator[](std::size_t index) const noexcept { return points[index]; }
+            void set(const SupportPoint &first) { points[0] = first; count = 1; }
+            void set(const SupportPoint &first, const SupportPoint &second) {
+                points[0] = first; points[1] = second; count = 2;
+            }
+            void set(const SupportPoint &first, const SupportPoint &second, const SupportPoint &third) {
+                points[0] = first; points[1] = second; points[2] = third; count = 3;
+            }
+        };
+
         glm::vec3 perpendicular(glm::vec3 direction) {
             const glm::vec3 axis = std::abs(direction.x) < std::abs(direction.y)
                 ? glm::vec3{1.0f, 0.0f, 0.0f} : glm::vec3{0.0f, 1.0f, 0.0f};
             return glm::cross(direction, axis);
         }
 
-        bool updateSimplex(std::vector<SupportPoint> &simplex, glm::vec3 &direction) {
+        bool updateSimplex(Simplex &simplex, glm::vec3 &direction) {
             const glm::vec3 a = simplex.back().difference;
             const glm::vec3 ao = -a;
             if (simplex.size() == 2) {
@@ -66,7 +83,7 @@ namespace york::engine::physics::detail {
                     if (glm::length2(direction) < 1e-16f)
                         direction = perpendicular(ab);
                 } else {
-                    simplex = {simplex.back()};
+                    simplex.set(SupportPoint{simplex.back()});
                     direction = ao;
                 }
                 return false;
@@ -78,19 +95,19 @@ namespace york::engine::physics::detail {
                 const glm::vec3 normal = glm::cross(ab, ac);
                 if (glm::dot(glm::cross(normal, ac), ao) > 0.0f) {
                     if (glm::dot(ac, ao) > 0.0f) {
-                        simplex = {pointC, pointA};
+                        simplex.set(pointC, pointA);
                         direction = glm::cross(glm::cross(ac, ao), ac);
                     } else {
-                        simplex = {pointB, pointA};
+                        simplex.set(pointB, pointA);
                         return updateSimplex(simplex, direction);
                     }
                 } else if (glm::dot(glm::cross(ab, normal), ao) > 0.0f) {
-                    simplex = {pointB, pointA};
+                    simplex.set(pointB, pointA);
                     return updateSimplex(simplex, direction);
                 } else if (glm::dot(normal, ao) > 0.0f) {
                     direction = normal;
                 } else {
-                    simplex = {pointB, pointC, pointA};
+                    simplex.set(pointB, pointC, pointA);
                     direction = -normal;
                 }
                 if (glm::length2(direction) < 1e-16f)
@@ -109,13 +126,13 @@ namespace york::engine::physics::detail {
             if (glm::dot(acd, ab) > 0.0f) acd = -acd;
             if (glm::dot(adb, ac) > 0.0f) adb = -adb;
             if (glm::dot(abc, ao) > 0.0f) {
-                simplex = {pointC, pointB, pointA};
+                simplex.set(pointC, pointB, pointA);
                 direction = abc;
             } else if (glm::dot(acd, ao) > 0.0f) {
-                simplex = {pointD, pointC, pointA};
+                simplex.set(pointD, pointC, pointA);
                 direction = acd;
             } else if (glm::dot(adb, ao) > 0.0f) {
-                simplex = {pointB, pointD, pointA};
+                simplex.set(pointB, pointD, pointA);
                 direction = adb;
             } else {
                 return true;
@@ -165,10 +182,22 @@ namespace york::engine::physics::detail {
             return {face.normal, face.distance, (pointA + pointB) * 0.5f};
         }
 
+        // Reused across calls on one thread: clearing keeps the capacity.
+        struct EpaScratch {
+            std::vector<SupportPoint> points;
+            std::vector<Face> faces;
+            std::vector<std::pair<int, int>> edges;
+        };
+
         bool penetration(const CollisionGeometry &a, const PFrame &poseA,
                          const CollisionGeometry &b, const PFrame &poseB,
-                         std::vector<SupportPoint> points, ShapeContact &contact) {
-            std::vector<Face> faces;
+                         const Simplex &simplex, ShapeContact &contact) {
+            thread_local EpaScratch scratch;
+            std::vector<SupportPoint> &points = scratch.points;
+            std::vector<Face> &faces = scratch.faces;
+            std::vector<std::pair<int, int>> &edges = scratch.edges;
+            points.assign(simplex.points, simplex.points + simplex.count);
+            faces.clear();
             for (const auto &indices : std::array<std::array<int, 3>, 4>{{{0, 1, 2}, {0, 3, 1}, {0, 2, 3}, {1, 3, 2}}}) {
                 Face face;
                 if (makeFace(points, indices[0], indices[1], indices[2], face))
@@ -185,7 +214,7 @@ namespace york::engine::physics::detail {
                 }
                 const int nextIndex = static_cast<int>(points.size());
                 points.push_back(next);
-                std::vector<std::pair<int, int>> edges;
+                edges.clear();
                 const auto addEdge = [&](int start, int end) {
                     const auto reverse = std::find(edges.begin(), edges.end(), std::pair{end, start});
                     if (reverse != edges.end()) edges.erase(reverse);
@@ -212,8 +241,7 @@ namespace york::engine::physics::detail {
         glm::vec3 direction = poseB.position - poseA.position;
         if (glm::length2(direction) < 1e-16f)
             direction = {1.0f, 0.0f, 0.0f};
-        std::vector<SupportPoint> simplex;
-        simplex.reserve(4);
+        Simplex simplex;
         simplex.push_back(minkowskiSupport(a, poseA, b, poseB, direction));
         direction = -simplex.back().difference;
         for (int iteration = 0; iteration < 64; ++iteration) {

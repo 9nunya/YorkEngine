@@ -11,6 +11,8 @@
 
 struct lua_State;
 
+namespace york::render { struct WoundSheet; }
+
 namespace york::engine {
     class AnimationClip;
     class Instance;
@@ -28,6 +30,9 @@ namespace york::engine {
         // A .yorkmotion asset id to its parsed database; null when unknown.
         using MotionResolver = std::function<std::shared_ptr<const MotionDatabase>(std::string_view assetId)>;
 
+        // Two image asset ids to the sheet they make.
+        using WoundResolver = std::function<std::shared_ptr<const render::WoundSheet>(std::string_view filter, std::string_view flesh)>;
+
         AnimationBridge(lua_State *state, Invoke invoke);
         ~AnimationBridge();
         AnimationBridge(const AnimationBridge &) = delete;
@@ -38,6 +43,8 @@ namespace york::engine {
         void setClipResolver(ClipResolver resolver);
         // Without one MotionMatcher:LoadDatabase reports assets unavailable.
         void setMotionResolver(MotionResolver resolver);
+        // Without one MeshPart:SetWounds reports assets unavailable.
+        void setWoundResolver(WoundResolver resolver);
         [[nodiscard]] std::vector<std::string> takeDiagnostics();
 
         // Pushes a member of an Animator or of a MeshPart (joint access).

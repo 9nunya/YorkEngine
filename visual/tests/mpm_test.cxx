@@ -6,6 +6,7 @@
 #include <cstring>
 #include <iomanip>
 #include <iostream>
+#include <numbers>
 #include <map>
 #include <memory>
 #include <numeric>
@@ -540,6 +541,218 @@ namespace {
     }
 
 
+    // A convex hull collider (the planes of a skinned bone's skin): a roof
+    // the liquid is poured on stays outside it, runs off both slopes, and is
+    // not held up the way the box round the same hull would hold it.
+    void testHullCollider(compute::Context &context) {
+        MpmSolver solver{context};
+        const uint32_t water = solver.addMaterial(fluid::Material::water());
+        fluid::StepParams params = boxed({-0.3f, 0.0f, -0.12f}, {0.3f, 0.5f, 0.12f});
+        // Local frame: a prism along z, 0.1 below the origin, its ridge 0.05 above, sides sloping at 53 degrees.
+        fluid::Collider roof{.shape = fluid::ColliderShape::Hull, .position = {0.0f, 0.1f, 0.0f},
+                             .extents = glm::vec3{0.3f}};
+        roof.hull = {glm::vec4{0.6f, 0.8f, 0.0f, 0.04f},  glm::vec4{-0.6f, 0.8f, 0.0f, 0.04f},
+                     glm::vec4{0.0f, -1.0f, 0.0f, 0.1f}, glm::vec4{1.0f, 0.0f, 0.0f, 0.12f},
+                     glm::vec4{-1.0f, 0.0f, 0.0f, 0.12f}, glm::vec4{0.0f, 0.0f, 1.0f, 0.12f},
+                     glm::vec4{0.0f, 0.0f, -1.0f, 0.12f}};
+        params.colliders = std::span{&roof, 1};
+        const auto emitted = block(solver, {-0.03f, 0.22f, -0.05f}, {0.03f, 0.28f, 0.05f}, water);
+        solver.emit(emitted);
+        fluid::Report report = run(solver, params, 150);
+        const auto particles = download(context, solver, report.particles);
+        check(finite(particles) && particles.size() == emitted.size(), "the roof pour lost particles");
+        float deepest = 1.0f;
+        std::size_t left = 0, right = 0;
+        for (const Particle &p : particles) {
+            const glm::vec3 local = p.position - roof.position;
+            float d = -1.0e9f;
+            for (const glm::vec4 &plane : roof.hull) d = std::max(d, glm::dot(glm::vec3{plane}, local) - plane.w);
+            deepest = std::min(deepest, d);
+            if (p.position.x < -0.05f) ++left;
+            if (p.position.x > 0.05f) ++right;
+        }
+        std::cout << "hull: " << particles.size() << " particles round a roof, deepest " << fmt(deepest * 1000, 3)
+                  << " mm inside; " << left << " left of it, " << right << " right\n";
+        check(deepest > -1.5e-3f, "a particle ended up inside the hull");
+        // The box round the roof has a flat top 0.05 over the ridge: nothing
+        // poured on it would end beside it with this much on each side.
+        check(left > particles.size() / 5 && right > particles.size() / 5, "the pour did not run off both slopes");
+        // A reaction: the hull carries what rests on it.
+        check(report.colliderImpulses.size() == 1, "one impulse for the hull");
+    }
+
+    // Smears: liquid sliding over a collider that takes stains leaves strips
+    // of its volume on it and runs out as it gives it up. The volume is the
+    // particle's: what was emitted is what is left plus what the smears took,
+    // and a particle gone has given all of it (never more).
+    void testSmears(compute::Context &context) {
+        struct Outcome {
+            std::size_t emitted{}, live{}, smears{}, onOther{};
+            double volume{};
+            float restVolume{};
+        };
+        const auto slide = [&](const bool smears) {
+            MpmSolver solver{context};
+            const uint32_t water = solver.addMaterial(fluid::Material::water());
+            fluid::StepParams params = boxed({-0.7f, 0.0f, -0.12f}, {0.7f, 0.8f, 0.12f});
+            // A metre of ramp, 20 degrees, high at +x.
+            fluid::Collider ramp{.shape = fluid::ColliderShape::Box, .position = {0.0f, 0.3f, 0.0f},
+                                 .rotation = glm::angleAxis(0.35f, glm::vec3{0, 0, 1}), .extents = {0.5f, 0.01f, 0.2f}};
+            ramp.smears = smears;
+            params.colliders = std::span{&ramp, 1};
+            // A trickle: lone drops (a body of liquid wets a surface once, at
+            // its front, so only liquid on its own gives up its volume to it).
+            std::vector<fluid::EmitParticle> emitted;
+            const float gap = 3.0f * solver.particleSpacing();
+            for (int row = 0; row < 3; ++row)
+                for (int column = 0; column < 6; ++column)
+                    emitted.push_back({{0.20f + gap * static_cast<float>(column), 0.42f + 0.02f * static_cast<float>(column),
+                                        -0.06f + gap * static_cast<float>(row)}, water, glm::vec3{0.0f}, 0.0f});
+            solver.emit(emitted);
+            Outcome out;
+            out.emitted = emitted.size();
+            out.restVolume = solver.particleVolume();
+            std::optional<fluid::Report> last;
+            for (int f = 0; f < 240; ++f) {
+                solver.step(params);
+                while (auto report = solver.takeReport()) {
+                    for (const fluid::Impact &impact : report->impacts) {
+                        if (impact.absorbed != fluid::Impact::kSmear) continue;
+                        ++out.smears;
+                        out.volume += impact.volume;
+                        if (impact.collider != 0) ++out.onOther;
+                    }
+                    last = std::move(report);
+                }
+            }
+            // Flush the reports still in flight.
+            for (int f = 0; f < 6; ++f) {
+                solver.step(params);
+                while (auto report = solver.takeReport()) {
+                    for (const fluid::Impact &impact : report->impacts)
+                        if (impact.absorbed == fluid::Impact::kSmear) {
+                            ++out.smears;
+                            out.volume += impact.volume;
+                        }
+                    last = std::move(report);
+                }
+            }
+            check(last.has_value(), "the slide reported");
+            out.live = last->particles;
+            return out;
+        };
+        const Outcome wet = slide(true);
+        const Outcome dry = slide(false);
+        const double spent = static_cast<double>(wet.emitted - wet.live) * wet.restVolume;
+        const double all = static_cast<double>(wet.emitted) * wet.restVolume;
+        std::cout << "smears: " << wet.smears << " strips took " << fmt(wet.volume * 1.0e6, 3) << " ml of "
+                  << fmt(all * 1.0e6, 3) << " ml; " << wet.emitted - wet.live << " of " << wet.emitted
+                  << " particles used up (" << fmt(spent * 1.0e6, 3) << " ml); without the flag " << dry.smears
+                  << " strips, " << dry.emitted - dry.live << " particles gone\n";
+        check(wet.smears > 0 && wet.volume > 0.0, "sliding liquid left no smears");
+        check(wet.onOther == 0, "a smear named a collider it did not slide on");
+        check(dry.smears == 0 && dry.live == dry.emitted, "a collider that does not take stains was smeared");
+        check(wet.volume >= spent * 0.995, "a used-up particle gave less than all its volume");
+        check(wet.volume <= all * 1.005, "the smears took more than the liquid there was");
+        check(wet.live < wet.emitted, "sliding over the ramp used no particle up");
+    }
+
+    // Open water: liquid that goes under the surface of a body of water leaves
+    // the solver there as a kWater impact carrying its exact volume, and the
+    // totals balance. Bulk particles are exact (whole particles' units); drops
+    // are whole units each of the sphere their diameter makes.
+    void testWater(compute::Context &context) {
+        struct Outcome {
+            uint64_t units{};
+            uint64_t sunkParticles{};
+            std::size_t live{};
+            std::size_t sprayLive{};
+            double sprayExpected{};
+            uint64_t bulkUnits{};
+            std::size_t bulkEmitted{};
+            std::size_t waterImpacts{};
+            bool allInside{true};
+        };
+        const auto pour = [&](const bool withWater, const bool sinks) {
+            MpmSolver solver{context};
+            const uint32_t water = solver.addMaterial(fluid::Material::water());
+            fluid::StepParams params = boxed({-0.7f, -0.3f, -0.4f}, {0.7f, 1.0f, 0.4f});
+            if (withWater) {
+                fluid::StepParams::Water body;
+                body.min = {-0.7f, -0.4f};
+                body.max = {0.7f, 0.4f};
+                body.level = 0.2f;
+                body.slopeX = 0.1f; // a slanted surface: the plane is honoured
+                params.waters.push_back(body);
+                params.waterMask = sinks ? (1u << water) : 0u;
+            }
+            std::vector<fluid::EmitParticle> emitted;
+            const float gap = solver.particleSpacing();
+            for (int z = 0; z < 4; ++z)
+                for (int y = 0; y < 4; ++y)
+                    for (int x = 0; x < 4; ++x)
+                        emitted.push_back({{-0.1f + gap * static_cast<float>(x), 0.45f + gap * static_cast<float>(y),
+                                            -0.1f + gap * static_cast<float>(z)}, water, {0.0f, -1.0f, 0.0f}, 0.0f});
+            solver.emit(emitted);
+            std::vector<fluid::SprayDrop> drops;
+            Outcome out;
+            for (int n = 0; n < 120; ++n) {
+                const float d = 0.0010f + 0.0004f * static_cast<float>(n % 4);
+                drops.push_back({{0.25f + 0.004f * static_cast<float>(n % 12), 0.5f + 0.004f * static_cast<float>(n / 12), 0.05f},
+                                 d, {0.0f, -0.5f, 0.0f}, water, static_cast<uint32_t>(n + 1)});
+                out.sprayExpected += std::numbers::pi / 6.0 * static_cast<double>(d) * d * d;
+            }
+            solver.emitSpray(drops);
+            out.bulkEmitted = emitted.size();
+            const auto absorb = [&](const fluid::Report &report) {
+                for (const fluid::Impact &impact : report.impacts) {
+                    if (impact.absorbed != fluid::Impact::kWater) continue;
+                    ++out.waterImpacts;
+                    out.units += impact.particle;
+                    const float level = 0.2f + 0.1f * impact.position.x;
+                    if (impact.position.y > level + 1.0e-3f || impact.position.x < -0.7f || impact.position.x > 0.7f)
+                        out.allInside = false;
+                }
+            };
+            std::optional<fluid::Report> last;
+            for (int f = 0; f < 360; ++f) {
+                solver.step(params);
+                while (auto report = solver.takeReport()) {
+                    absorb(*report);
+                    last = std::move(report);
+                }
+            }
+            for (int f = 0; f < 8; ++f) {
+                solver.step(params);
+                while (auto report = solver.takeReport()) {
+                    absorb(*report);
+                    last = std::move(report);
+                }
+            }
+            check(last.has_value(), "the pour reported");
+            out.live = last->particles;
+            out.sprayLive = last->sprayDrops;
+            out.bulkUnits = static_cast<uint64_t>(std::llround(static_cast<double>(solver.particleVolume()) / MpmSolver::kSprayVolumeUnit)) *
+                          out.bulkEmitted;
+            return out;
+        };
+        const Outcome into = pour(true, true);
+        const Outcome ignored = pour(true, false);
+        const Outcome none = pour(false, true);
+        const double sunk = static_cast<double>(into.units) * 1.0e-15;
+        const double expected = static_cast<double>(into.bulkUnits) * 1.0e-15 + into.sprayExpected;
+        std::cout << "water: " << into.waterImpacts << " records took " << fmt(sunk * 1.0e6, 4) << " ml of "
+                  << fmt(expected * 1.0e6, 4) << " ml emitted; live after " << into.live << " bulk, " << into.sprayLive
+                  << " spray; masked out: " << ignored.waterImpacts << " records, " << ignored.live << " bulk left; no water: "
+                  << none.waterImpacts << " records\n";
+        check(into.live == 0 && into.sprayLive == 0, "liquid under the water's surface stayed in the solver");
+        check(into.allInside, "a record was made above the surface or outside the footprint");
+        check(std::abs(sunk - expected) <= 2.0e-6 * expected + 1.0e-15,
+              "the volume that went into the water is not the volume that was poured");
+        check(ignored.waterImpacts == 0 && none.waterImpacts == 0, "a liquid the water does not take, or no water, made a record");
+        check(none.live + none.sprayLive > 0 || none.waterImpacts == 0, "without water the liquid is left to the solver");
+    }
+
     // LiquidWorld as a renderer drives it: each frame recorded, its report
     // retired frames later. Liquid emitted while the newest report knows
     // nothing of it, far below and beside the liquid that report saw, keeps
@@ -638,6 +851,9 @@ int main() {
         testGelatin(context);
         testHighGelatinDrop(context);
         testColliders(context);
+        testHullCollider(context);
+        testSmears(context);
+        testWater(context);
         testInFlightEmits(context);
         testPerformance(context);
         const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();

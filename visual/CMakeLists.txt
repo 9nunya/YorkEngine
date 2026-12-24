@@ -39,6 +39,7 @@ target_link_libraries(YorkVisualEngine
     glm::glm
   PRIVATE
     fastgltf::fastgltf
+    $<IF:$<TARGET_EXISTS:simdjson::simdjson>,simdjson::simdjson,fastgltf::simdjson>
     meshoptimizer
     york_draco
     york_stb_image)
@@ -99,6 +100,12 @@ if(BUILD_TESTING)
   target_link_libraries(AtmosphereTest PRIVATE YorkVisualEngine)
   add_test(NAME AtmosphereTest COMMAND AtmosphereTest)
   set_tests_properties(AtmosphereTest PROPERTIES SKIP_RETURN_CODE 77)
+
+  # Parts blur along their own motion; spot lights cast shadows.
+  add_executable(MotionLampTest tests/motion_lamp_test.cxx)
+  target_link_libraries(MotionLampTest PRIVATE YorkVisualEngine)
+  add_test(NAME MotionLampTest COMMAND MotionLampTest)
+  set_tests_properties(MotionLampTest PROPERTIES SKIP_RETURN_CODE 77)
 
   add_executable(SceneVisibilityTest tests/scene_visibility_test.cxx)
   target_link_libraries(SceneVisibilityTest PRIVATE YorkVisualEngine)

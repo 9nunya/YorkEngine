@@ -9,15 +9,16 @@ layout(location = 0) in vec2 vUv;
 layout(location = 0) out vec4 outColor;
 
 #include "cinematic.glsl"
+layout(set = 0, binding = 3) uniform sampler2D velocityMap;
 
 // amounts: x mode, y history valid (0/1), z feedback (0..1), w unused
-// extra:   zw = 1 / output size
+// extra:   zw = 1 / history size (at least the scene's, at most the output's)
 
 float perceptualLuma(vec3 c) { return dot(sqrt(max(c, vec3(0.0))), vec3(0.299, 0.587, 0.114)); }
 
 // ---------------------------------------------------------------- FXAA
 vec3 fxaa(vec2 uv) {
-    vec2 px = cinematic.extra.zw;
+    vec2 px = 1.0 / vec2(textureSize(primary, 0));
     vec3 cM = textureLod(primary, uv, 0.0).rgb;
     float lM = perceptualLuma(cM);
     float lN = perceptualLuma(textureLod(primary, uv + vec2(0.0, -px.y), 0.0).rgb);
@@ -121,7 +122,7 @@ vec3 clipToBox(vec3 center, vec3 extent, vec3 sample_) {
 }
 
 vec3 taa(vec2 uv) {
-    vec2 px = cinematic.extra.zw;
+    vec2 px = 1.0 / vec2(textureSize(primary, 0));
     vec3 current = textureLod(primary, uv, 0.0).rgb;
     if (cinematic.amounts.y < 0.5)
         return current;
@@ -130,9 +131,16 @@ vec3 taa(vec2 uv) {
     // take the motion of the nearer surface instead of smearing the edge.
     vec2 dpx = 1.0 / vec2(textureSize(depth, 0));
     float d = 1.0;
+    vec2 nearest = uv;
     for (int y = -1; y <= 1; ++y)
-        for (int x = -1; x <= 1; ++x)
-            d = min(d, textureLod(depth, uv + vec2(x, y) * dpx, 0.0).r);
+        for (int x = -1; x <= 1; ++x) {
+            vec2 at = uv + vec2(x, y) * dpx;
+            float tap = textureLod(depth, at, 0.0).r;
+            if (tap < d) {
+                d = tap;
+                nearest = at;
+            }
+        }
 
     vec4 clip = vec4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, d, 1.0);
     vec4 previous = cinematic.reprojection * clip;
@@ -140,6 +148,10 @@ vec3 taa(vec2 uv) {
         return current;
     vec2 pn = previous.xy / previous.w;
     vec2 prevUv = vec2(pn.x * 0.5 + 0.5, 0.5 - pn.y * 0.5);
+    // A part that moved by itself says where it was.
+    vec2 moved = textureLod(velocityMap, nearest, 0.0).rg;
+    if (moved.x < 100.0)
+        prevUv = uv - moved;
     if (any(lessThan(prevUv, vec2(0.0))) || any(greaterThan(prevUv, vec2(1.0))))
         return current;
 
@@ -157,7 +169,7 @@ vec3 taa(vec2 uv) {
 
     // Less history where it had to be clipped or the surface moved a lot:
     // fast things trade a little shimmer for no trailing.
-    vec2 velocityPx = (uv - prevUv) / px;
+    vec2 velocityPx = (uv - prevUv) / cinematic.extra.zw;
     float speed = length(velocityPx);
     float clippedBy = length(clipped - history) / max(length(history), 1.0e-3);
     float feedback = cinematic.amounts.z;

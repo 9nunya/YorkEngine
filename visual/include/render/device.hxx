@@ -52,6 +52,9 @@ namespace york::render {
             // Indirect draws with a nonzero firstInstance: the fluid renderer
             // draws a GPU solver's liquids straight from its draw commands.
             bool drawIndirectFirstInstance{false};
+            // Anisotropic filtering: the most taps a sampler may take, 1 when
+            // the device has none.
+            float maxSamplerAnisotropy{1.0f};
         };
         [[nodiscard]] const Capabilities &capabilities() const noexcept { return capabilities_; }
         // False until instance, surface, device, and queues all exist. Teardown

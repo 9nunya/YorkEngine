@@ -19,6 +19,14 @@ namespace york::types {
 
     static_assert(sizeof(SkinVertex) == 24);
 
+    // One named shape a mesh can be blended toward (a glTF morph target): how
+    // far each vertex it moves goes at weight 1. Vertices it leaves are absent.
+    struct MorphTargetData {
+        std::string name;
+        std::vector<uint32_t> vertices; // MeshData::vertices, ascending
+        std::vector<glm::vec3> offsets; // parallel to `vertices`
+    };
+
     struct JointData {
         // The source node name. Animation channels and Animator bindings
         // address joints by this name.

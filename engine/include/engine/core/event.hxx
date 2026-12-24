@@ -30,6 +30,9 @@ namespace york::engine {
             // Nested fire() calls in progress; disconnected slots are erased
             // only by the outermost one, so indices stay valid while firing.
             unsigned firing{};
+            // Connected slots only: a disconnected slot still occupies `slots`
+            // until a sweep, but no longer counts as a listener.
+            std::size_t live{};
         };
 
     public:
@@ -38,8 +41,18 @@ namespace york::engine {
             Connection() = default;
 
             void disconnect() const noexcept {
-                if (const auto slot = slot_.lock())
-                    slot->connected = false;
+                if (const auto slot = slot_.lock()) {
+                    if (slot->connected) {
+                        slot->connected = false;
+                        if (const auto state = state_.lock()) {
+                            if (state->live > 0) --state->live;
+                            // Sweep dead slots outside a fire so toggling a listener
+                            // on and off with no events cannot grow the list.
+                            if (state->firing == 0 && state->slots.size() > state->live + 16)
+                                std::erase_if(state->slots, [](const auto &entry) { return !entry->connected; });
+                        }
+                    }
+                }
             }
 
             [[nodiscard]] bool connected() const noexcept {
@@ -66,12 +79,12 @@ namespace york::engine {
             slot->callback = std::move(callback);
             slot->owner = state_;
             state_->slots.push_back(slot);
+            ++state_->live;
             return Connection{slot};
         }
 
-        // True if any listener may be connected (a disconnected one counts
-        // until the next fire() sweeps it).
-        [[nodiscard]] bool hasListeners() const noexcept { return !state_->slots.empty(); }
+        // True if any connected listener exists (a disconnected slot does not count).
+        [[nodiscard]] bool hasListeners() const noexcept { return state_->live > 0; }
 
         void fire(Args... args) const {
             // Most events on most instances have no listeners: no work at all.

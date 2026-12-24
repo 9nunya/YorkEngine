@@ -777,7 +777,7 @@ namespace york::editor {
         group("Terrain", {"Terrain", "Forest", "Grass"});
         group("Sky and atmosphere", {"Sky", "Atmosphere", "Clouds"});
         group("Screen effects", {"BloomEffect", "ExposureEffect", "SunRaysEffect", "DepthOfFieldEffect",
-                                  "AmbientOcclusionEffect", "MotionBlurEffect", "Vignette"});
+                                  "AmbientOcclusionEffect", "MotionBlurEffect", "FilmEffect", "Vignette"});
         ImGui::End();
     }
 

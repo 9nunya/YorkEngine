@@ -178,6 +178,46 @@ namespace {
         check(simulation.bodyFor(*childPart).value() != childHandle, "stale handle reused after detachment");
     }
 
+    // 120 frames a second get two and three 300 Hz ticks by turns; what is
+    // drawn still has to move as far every frame, and the physics not notice.
+    void testDrawnBetweenTicks() {
+        const auto run = [](const bool blended, float &worst, float &last) {
+            World world;
+            Simulation simulation{world, {.gravity = {0.0f, 0.0f, 0.0f}, .fixedTimeStep = 1.0f / 300.0f}};
+            auto owned = std::make_unique<Part>();
+            Part *part = owned.get();
+            part->setBodyMode(BodyMode::Dynamic);
+            world.addChild(std::move(owned));
+            simulation.setLinearVelocity(simulation.bodyFor(*part).value(), {3.0f, 0.0f, 0.0f});
+            worst = 0.0f;
+            float before = 0.0f;
+            for (int frame = 0; frame < 60; ++frame) {
+                simulation.showTicked();
+                simulation.advance(1.0f / 120.0f);
+                if (blended)
+                    simulation.showBetweenTicks();
+                const float x = part->worldPFrame().position.x;
+                if (frame > 4)
+                    worst = std::max(worst, std::abs(x - before - 3.0f / 120.0f));
+                before = x;
+            }
+            simulation.showTicked();
+            last = part->worldPFrame().position.x;
+            // Put somewhere by hand after the tick: it is drawn there.
+            part->setPosition({50.0f, 0.0f, 0.0f});
+            simulation.showBetweenTicks();
+            check(near(part->worldPFrame().position.x, 50.0f), "a body moved by hand was drawn elsewhere");
+            simulation.showTicked();
+            check(near(part->worldPFrame().position.x, 50.0f), "a body moved by hand was put back");
+        };
+        float uneven = 0.0f, even = 0.0f, plain = 0.0f, blended = 0.0f;
+        run(false, uneven, plain);
+        run(true, even, blended);
+        check(uneven > 0.004f, "ticks and frames were expected not to line up");
+        check(even < 0.0005f, "bodies drawn between ticks move unevenly");
+        check(plain == blended, "drawing between ticks changed the simulation");
+    }
+
     void testContactEvents() {
         World world;
         Simulation simulation{world, {.gravity = {0.0f, 0.0f, 0.0f}}};
@@ -653,6 +693,7 @@ int main() {
         testConvexContacts();
         testConvexAgainstBoxReference();
         testContactEvents();
+        testDrawnBetweenTicks();
     } catch (const std::exception &error) {
         std::cerr << "PhysicsTest: " << error.what() << '\n';
         return 1;

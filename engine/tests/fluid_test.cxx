@@ -21,17 +21,21 @@
 #include <glm/glm.hpp>
 #include <glm/gtc/quaternion.hpp>
 
+#include "engine/animation/skeleton.hxx"
 #include "engine/core/engine.hxx"
 #include "engine/core/world/world.hxx"
 #include "engine/fluid/fluid_instance.hxx"
 #include "engine/fluid/fluid_material.hxx"
 #include "engine/fluid/fluid_wall_runs.hxx"
 #include "engine/fluid/fluid_system.hxx"
+#include "engine/fluid/water_body.hxx"
+#include "engine/fluid/water_system.hxx"
 #include "engine/physics/simulation.hxx"
 #include "engine/render/mesh_part_instance.hxx"
 #include "engine/render/part_instance.hxx"
 #include "compute/context.hxx"
 #include "render/device.hxx"
+#include "types/animation_data.hxx"
 
 namespace {
     using namespace york::engine;
@@ -414,6 +418,104 @@ namespace {
         connection.disconnect();
     }
 
+    // A skinned MeshPart: a 0.3 x 0.5 x 0.3 m block of skin on a root bone at the
+    // origin and another above it on its child. Each bone's skin is a hull the
+    // liquid collides with; the rig's own box (bigger, FluidCollide off) is not.
+    MeshPartInstance *addSkinnedBlock(World &world, const float slope) {
+        york::types::SkinData skin;
+        skin.name = "Limb";
+        skin.joints.resize(2);
+        skin.joints[0].name = "Root";
+        skin.joints[0].rotation = glm::angleAxis(slope, glm::vec3{0, 0, 1});
+        skin.joints[1].name = "Tip";
+        skin.joints[1].parent = 0;
+        skin.joints[1].translation = {0.0f, 2.0f, 0.0f};
+        auto source = std::make_shared<SkinnedMeshSource>();
+        source->skeleton = std::make_shared<const Skeleton>(skin);
+        for (int joint = 0; joint < 2; ++joint)
+            for (int corner = 0; corner < 8; ++corner) {
+                const glm::vec3 p{(corner & 1 ? 0.15f : -0.15f), (corner & 2 ? 0.25f : -0.25f), (corner & 4 ? 0.15f : -0.15f)};
+                source->vertices.push_back(york::types::Vertex{p, {0, 1, 0}, {0, 0}, {1, 0, 0, 1}});
+                source->influences.push_back({.joints = {static_cast<std::uint32_t>(joint), 0, 0, 0}, .weights = {1, 0, 0, 0}});
+            }
+        auto mesh = std::make_unique<MeshPartInstance>(york::render::MeshId{1}, "Limb");
+        mesh->setSkin(source);
+        mesh->setColliders({});
+        mesh->setBodyMode(BodyMode::Static);
+        MeshPartInstance *raw = mesh.get();
+        world.addChild(std::move(mesh));
+        return raw;
+    }
+
+    // Liquid meets the skin of a skinned MeshPart, not the shapes of the rig under
+    // it: it lands on the hull's top (not the bigger box's), the part is what
+    // Impacted names, it stains as the liquid dries (water goes, blood clots),
+    // and liquid running down the slope leaves a trail of stains.
+    void testSkinCollision() {
+        World world;
+        Simulation simulation{world};
+        FluidSystem fluids{world, simulation};
+        MeshPartInstance *skin = addSkinnedBlock(world, 0.0f);
+        const auto &hulls = skin->boneHulls();
+        check(hulls.size() == 2 && hulls[0].planes.size() == 26, "each bone's skin has a 26-plane hull");
+        // The rig: a box twice as tall, which the liquid must not meet.
+        Part *rig = addBox(world, {0.0f, 0.0f, 0.0f}, {0.6f, 0.8f, 0.6f}, BodyMode::Static);
+        rig->setFluidCollide(false);
+        FluidInstance *fluid = addFluid(world, "Blood");
+        float landedY = -1.0f;
+        Instance *hit = nullptr;
+        auto connection = fluid->Impacted.connect([&](const FluidImpact &impact) {
+            if (impact.hit != nullptr) { hit = impact.hit; landedY = impact.position.y; }
+        });
+        fluid->emit({0.0f, 0.6f, 0.0f}, {0.0f, -2.0f, 0.0f}, 3.0e-6f, 0.1f);
+        run(simulation, fluids, 0.6f);
+        std::cout << "skin: landed at y " << landedY << "; " << skin->pendingStains().size() << " stains pending\n";
+        check(hit == skin, "Impacted names the skinned MeshPart");
+        check(std::abs(landedY - 0.25f) < 0.03f, "the blood landed on the skin's top, not the rig box's");
+        check(!skin->pendingStains().empty(), "the skin is stained");
+        const york::render::StainImpact blood = skin->pendingStains().front();
+        check(blood.residue == 1.0f && blood.clot > 0.3f && blood.dryRate < 0.01f, "blood stays and clots, slowly");
+        // Water: leaves nothing once dry, quicker.
+        std::vector<york::render::StainImpact> taken;
+        skin->takeStains(taken);
+        FluidInstance *water = addFluid(world, "Water");
+        water->emit({0.0f, 0.6f, 0.0f}, {0.0f, -2.0f, 0.0f}, 3.0e-6f, 0.1f);
+        run(simulation, fluids, 0.6f);
+        check(!skin->pendingStains().empty(), "water stains the skin");
+        const york::render::StainImpact wet = skin->pendingStains().front();
+        check(wet.residue == 0.0f && wet.clot == 0.0f && wet.dryRate > blood.dryRate, "water dries off sooner and leaves nothing");
+        connection.disconnect();
+    }
+
+    // Blood trickling down a tilted block leaves a trail of stains, and the
+    // volume the trail took is gone from the blood.
+    void testSkinTrail() {
+        World world;
+        Simulation simulation{world};
+        FluidSystem fluids{world, simulation};
+        MeshPartInstance *skin = addSkinnedBlock(world, 0.7f);
+        skin->setFluidCollide(false);
+        FluidInstance *fluid = addFluid(world, "Blood");
+        // Drops, 1.5 cm apart in a line along the slope's top, falling onto it.
+        for (int i = 0; i < 6; ++i)
+            fluid->emit({0.12f + 0.02f * static_cast<float>(i), 0.55f, 0.0f}, {0.0f, -1.0f, 0.0f}, 4.0e-7f, 0.0f);
+        float low = 1.0e9f, high = -1.0e9f;
+        std::size_t stains = 0;
+        for (int step = 0; step < 90; ++step) {
+            run(simulation, fluids, 1.0f / 60.0f);
+            std::vector<york::render::StainImpact> taken;
+            skin->takeStains(taken);
+            for (const auto &stain : taken) {
+                ++stains;
+                low = std::min(low, stain.localPoint.y);
+                high = std::max(high, stain.localPoint.y);
+            }
+        }
+        std::cout << "skin trail: " << stains << " stains spanning " << (high - low) << " m along the block\n";
+        check(stains > 12, "a sliding trickle leaves a trail of stains");
+        check(high - low > 0.1f, "the trail runs down the slope");
+    }
+
     // A removed Fluid's liquid goes, and its slot is reused by another.
     void testSlots() {
         World world;
@@ -704,6 +806,99 @@ namespace {
         check(last.layer > 0.9 * poured, "the oil ends up pooled");
         check(last.gone == 0.0, "oil does not evaporate");
         check(worst < 0.005, "the liquid's volume is conserved to 0.5 % (" + std::to_string(worst * 100.0) + " %)");
+    }
+
+    // Liquid poured onto open water joins it: the solver takes the liquid that
+    // goes under the surface, the WaterBody's height field receives exactly
+    // that, and nothing is lost or made (the field's own ledger balances).
+    void testPourIntoWater() {
+        World world;
+        Simulation simulation{world};
+        FluidSystem fluids{world, simulation};
+        WaterSystem waters{world, simulation};
+        fluids.setWater(
+            [&waters] {
+                std::vector<gpu::StepParams::Water> regions;
+                for (const WaterBodyInstance::Plane &plane : waters.regions())
+                    regions.push_back({.min = plane.min, .max = plane.max, .level = plane.level,
+                                       .slopeX = plane.slopeX, .slopeZ = plane.slopeZ});
+                return regions;
+            },
+            [&waters](const glm::vec3 position, const std::uint64_t units) { waters.absorb(position, units); });
+        addBox(world, {0.0f, -2.5f, 0.0f}, {8.0f, 1.0f, 8.0f}, BodyMode::Static); // the sea floor, 2 m down
+        auto made = std::make_unique<WaterBodyInstance>();
+        WaterBodyInstance *pond = made.get();
+        pond->setPosition({0.0f, -0.75f, 0.0f});
+        pond->setSize({6.0f, 1.5f, 6.0f});
+        pond->setWindSpeed(0.0f);
+        pond->setFlow(true);
+        pond->setCellSize(0.25f);
+        world.addChild(std::move(made));
+        simulation.step(); // the field exists
+        check(pond->field() != nullptr, "the pond has a field");
+        const double before = pond->field()->volume();
+        FluidInstance *fluid = addFluid(world, "Water");
+        fluid->setMaxParticles(30000);
+        const int added = fluid->emitBox(PFrame{.position = {0.0f, 0.6f, 0.0f}}, glm::vec3{0.3f, 0.2f, 0.3f}, {0.0f, -2.0f, 0.0f});
+        const double poured = static_cast<double>(added) * FluidInstance::kParticleVolume;
+        Ledger last;
+        for (int second = 1; second <= 8; ++second) {
+            run(simulation, fluids, 1.0f);
+            last = ledger(fluids, *fluid);
+        }
+        const double inWater = pond->field()->volume() - before;
+        std::cout << "pour into water: poured " << poured * 1e6 << " ml, the pond took " << pond->taken() * 1e6
+                  << " ml (field +" << inWater * 1e6 << " ml), solver still holds " << last.total() * 1e6 << " ml\n";
+        check(pond->taken() > 0.97 * poured, "most of the pour joined the water");
+        check(std::abs(pond->taken() + last.total() - poured) < 0.005 * poured,
+              "the pour is in the water or still the solver's, none lost or made");
+        check(std::abs(inWater - pond->taken()) < 2.0e-9, "the field holds what the pond took, to a unit");
+        check(std::abs(pond->field()->volume() - (pond->field()->initialVolume() + pond->field()->ledger())) < 1.0e-12,
+              "and its volume still balances exactly");
+        check(last.layer < 0.02 * poured, "none of it ran to the floor under the water");
+    }
+
+    // A body dropped into water throws up spray taken from the water itself;
+    // the spray falls back in; the pond's volume (field) only ever moves by
+    // what left as spray and what came back, to the unit.
+    void testSplashIntoWater() {
+        World world;
+        Simulation simulation{world};
+        FluidSystem fluids{world, simulation};
+        WaterSystem waters{world, simulation};
+        fluids.setWater(
+            [&waters] {
+                std::vector<gpu::StepParams::Water> regions;
+                for (const WaterBodyInstance::Plane &plane : waters.regions())
+                    regions.push_back({.min = plane.min, .max = plane.max, .level = plane.level,
+                                       .slopeX = plane.slopeX, .slopeZ = plane.slopeZ});
+                return regions;
+            },
+            [&waters](const glm::vec3 position, const std::uint64_t units) { waters.absorb(position, units); });
+        addBox(world, {0.0f, -2.5f, 0.0f}, {8.0f, 1.0f, 8.0f}, BodyMode::Static);
+        auto made = std::make_unique<WaterBodyInstance>();
+        WaterBodyInstance *pond = made.get();
+        pond->setPosition({0.0f, -0.75f, 0.0f});
+        pond->setSize({6.0f, 1.5f, 6.0f});
+        pond->setWindSpeed(0.0f);
+        pond->setFlow(true);
+        pond->setCellSize(0.25f);
+        world.addChild(std::move(made));
+        simulation.step();
+        const double before = pond->field()->volume();
+        addBox(world, {0.0f, 3.0f, 0.0f}, {0.8f, 0.8f, 0.8f}, BodyMode::Dynamic); // ~7.7 m/s at the surface
+        for (int second = 1; second <= 8; ++second) run(simulation, fluids, 1.0f);
+        const double out = waters.splashed();
+        const double back = pond->taken();
+        const double net = pond->field()->volume() - before;
+        std::cout << "splash: " << out * 1e6 << " ml thrown up, " << back * 1e6 << " ml came back, pond net " << net * 1e6
+                  << " ml\n";
+        check(out > 1.0e-5, "a body hitting the water threw up spray");
+        check(std::abs(net - (back - out)) < 1.0e-5 * out + 2.0e-9, "the pond's volume moved by what left and what came back, to a unit");
+        check(back <= out * 1.001, "no more came back than went up");
+        check(back >= out * 0.999, "all of the spray fell back into the pond (none stranded on the body or the floor)");
+        check(std::abs(pond->field()->volume() - (pond->field()->initialVolume() + pond->field()->ledger())) < 1.0e-12,
+              "and it balances exactly");
     }
 
     // The showcase's pour (1.45 l of water from 0.8 m onto a 0.8 m square
@@ -1045,6 +1240,24 @@ namespace walls {
 }
 
 int main(int argc, char **argv) {
+    if (argc == 2 && std::string_view{argv[1]} == "--skin-only") {
+        try {
+            york::render::Device device;
+            device.initialize();
+        } catch (const std::exception &error) {
+            std::cerr << "no headless Vulkan device: " << error.what() << '\n';
+            return kSkip;
+        }
+        try {
+            testSkinCollision();
+            testSkinTrail();
+        } catch (const std::exception &error) {
+            std::cerr << "fluid skin test failed: " << error.what() << std::endl;
+            return 1;
+        }
+        return 0;
+    }
+
     if (argc == 2 && std::string_view{argv[1]} == "--coupling-only") {
         try {
             testDelayedLiquidReaction();
@@ -1058,7 +1271,12 @@ int main(int argc, char **argv) {
         return 0;
     }
 
+    // --gpu-only: the tests that need the device, past the CPU ones.
+    const bool gpuOnly = argc == 2 && (std::string_view{argv[1]} == "--gpu-only" || std::string_view{argv[1]} == "--water");
+    // --water: only the liquid-into-water test (needs the device).
+    const bool waterOnly = argc == 2 && std::string_view{argv[1]} == "--water";
     try {
+        if (gpuOnly) throw std::string_view{"gpu"};
         testPresets();
         testEmits();
         testSolidsRoundInFlightEmits();
@@ -1066,6 +1284,7 @@ int main(int argc, char **argv) {
         walls::testSlantedSplat();
         walls::testRunsDownAndDrains();
         walls::testDriesAndBudget();
+    } catch (const std::string_view &) {
     } catch (const std::exception &e) {
         std::cerr << "fluid_test failed: " << e.what() << '\n';
         return 1;
@@ -1077,13 +1296,28 @@ int main(int argc, char **argv) {
         std::cerr << "no headless Vulkan device, GPU liquid tests skipped: " << error.what() << '\n';
         return kSkip;
     }
+    if (waterOnly) {
+        try {
+            testPourIntoWater();
+            testSplashIntoWater();
+        } catch (const std::exception &e) {
+            std::cerr << "fluid_test failed: " << e.what() << '\n';
+            return 1;
+        }
+        std::cout << "fluid_test water ok\n";
+        return 0;
+    }
     try {
         testPourOntoFloor();
         testStainsMeshPart();
+        testSkinCollision();
+        testSkinTrail();
         testSlots();
         testSprayStrikesWall();
         testSettledFilmBecomesPuddle();
         testVolumeConserved();
+        testPourIntoWater();
+        testSplashIntoWater();
         testPedestalPool();
         testStreamLandsAndStays("Blood", 0.95f);
         testStreamLandsAndStays("Honey", 0.95f);

@@ -44,6 +44,14 @@ namespace york::render {
         // screen-space reflections.
         [[nodiscard]] vk::Image surfaceImage(uint32_t slot) const { return *slots_[slot].surface.image; }
         [[nodiscard]] vk::ImageView surfaceView(uint32_t slot) const { return *slots_[slot].surface.view; }
+        // Screen motion of the parts that move by themselves, for motion blur
+        // and the temporal resolve. The renderer draws it every frame either
+        // is on, and leaves it SHADER_READ_ONLY.
+        [[nodiscard]] vk::Image velocityImage(uint32_t slot) const { return *slots_[slot].velocity.image; }
+        [[nodiscard]] vk::ImageView velocityView(uint32_t slot) const { return *slots_[slot].velocity.view; }
+        // Whether anything was drawn into it this frame: motion blur then
+        // runs even under a camera that stands still.
+        void setPartsMoved(const bool moved) noexcept { partsMoved_ = moved; }
         // After ambient occlusion, before the fog: what is on screen is
         // reflected in smooth and wet surfaces, replacing the share of sky
         // light they already took (the sky map is the fallback where a ray
@@ -118,7 +126,9 @@ namespace york::render {
             Image raysB;
             Image ambient;
             Image surface;
+            Image velocity;
             vk::raii::DescriptorSet reflectionSet{nullptr};
+            vk::raii::DescriptorSet reflectionApplySet{nullptr};
             Image occlusion;
             vk::ImageView depthView{};
             vk::Image depthImage{};
@@ -137,6 +147,7 @@ namespace york::render {
             vk::raii::DescriptorSet bokehSet{nullptr};
             vk::raii::DescriptorSet dofApplySet{nullptr};
             vk::raii::DescriptorSet motionSet{nullptr};
+            Image motionTiles;   // the fastest motion around each 24x24 block
             // Anti-aliasing: the tonemapped frame at output size, and the
             // resolve's sets, one per history parity (it reads the other
             // history image and writes its own).
@@ -152,7 +163,16 @@ namespace york::render {
             glm::vec4 extra{0.0f};
         };
 
-        // Push constants of ssr.frag.
+        // Push constants of tonemap.frag.
+        struct TonemapConstants {
+            glm::vec4 params{0.0f}; // exposure, bloom mix, encode sRGB, grain
+            glm::vec4 film{0.0f};   // strength, contrast, saturation, warmth
+            glm::vec4 film2{0.0f};  // x frame counter
+        };
+        [[nodiscard]] TonemapConstants tonemapConstants(const PostProcessSettings &settings, float bloomMix,
+                                                        bool finalPicture) const;
+
+        // Push constants of ssr.frag and ssr_apply.frag.
         struct ReflectionConstants {
             glm::vec4 projection{0.0f};   // P[0][0], P[1][1], P[2][2], P[3][2]
             glm::vec4 viewToWorld0{0.0f}; // columns of the camera rotation
@@ -166,7 +186,7 @@ namespace york::render {
         void createPipelines();
         // Builds the anti-aliasing images for `outputExtent` (idling the GPU
         // when they change size: both slots share the history).
-        void prepareAntiAliasing(vk::Extent2D outputExtent);
+        void prepareAntiAliasing(vk::Extent2D sceneExtent, vk::Extent2D outputExtent);
         void writeAaSets(Slot &slot);
         void recordAntiAliasing(vk::raii::CommandBuffer &commandBuffer, Slot &slot, vk::Image output,
                                 vk::ImageView outputView, vk::Extent2D extent, const RenderFrame &frame,
@@ -182,7 +202,7 @@ namespace york::render {
         void readLuminance(Slot &slot, const PostProcessSettings &settings);
         void writeCinematicSets(Slot &slot);
         [[nodiscard]] vk::raii::DescriptorSet cinematicSet(vk::ImageView primary, vk::ImageView depth,
-                                                           vk::ImageView secondary) const;
+                                                           vk::ImageView secondary, vk::ImageView velocity = {}) const;
         void recordCinematic(vk::raii::CommandBuffer &commandBuffer, Slot &slot, const RenderFrame &frame);
         void cinematicPass(vk::raii::CommandBuffer &commandBuffer, const vk::raii::Pipeline &pipeline,
                            const vk::raii::DescriptorSet &set, const Image &target, vk::AttachmentLoadOp load,
@@ -228,14 +248,19 @@ namespace york::render {
         vk::raii::Pipeline bokehPipeline_{nullptr};
         vk::raii::Pipeline dofApplyPipeline_{nullptr};
         vk::raii::Pipeline motionPipeline_{nullptr};
+        vk::raii::Pipeline motionTilesPipeline_{nullptr};
         vk::raii::Pipeline gtaoPipeline_{nullptr};
         vk::raii::Pipeline aoApplyPipeline_{nullptr};
-        // Screen-space reflections: scene copy, depth, surface, sky map.
+        // Screen-space reflections: the scene (or, to apply them, what the
+        // half resolution pass found), depth, surface, sky map.
         vk::raii::DescriptorSetLayout reflectionLayout_{nullptr};
         vk::raii::DescriptorPool reflectionPool_{nullptr};
         vk::raii::PipelineLayout reflectionPipelineLayout_{nullptr};
         vk::raii::Pipeline reflectionPipeline_{nullptr};
+        vk::raii::Pipeline reflectionApplyPipeline_{nullptr};
         float reflectionFrame_{0.0f};
+        float filmFrame_{0.0f};
+        bool partsMoved_{false};
         // Autofocus distance (m), eased toward what the centre shows.
         float focus_{10.0f};
         std::chrono::steady_clock::time_point lastFocus_{};

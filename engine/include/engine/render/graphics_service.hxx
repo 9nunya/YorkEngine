@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "engine/core/service.hxx"
+#include "render/gpu_rating.hxx"
 #include "render/render_frame.hxx"
 
 namespace york::engine {
@@ -39,11 +40,19 @@ namespace york::engine {
         float taaFeedback{0.9f};
         float sharpness{0.3f};
 
-        // ---- Resolution & geometry. renderScale 0 = automatic (the engine
-        // picks ~one rendered pixel per window point); otherwise 0.25..1.
+        // ---- Resolution & geometry. renderScale 0 = automatic: every pixel of
+        // the window, up to pixelBudget million of them, past which the scene
+        // is drawn smaller and scaled up; otherwise 0.25..1.
         float renderScale{0.0f};
+        float pixelBudget{2.1f};   // 0 = no limit
         // Shadow atlas edge in texels: 512..8192, 0 = renderer default.
         unsigned shadowResolution{2048};
+        // The atlas all lamps share: 1024..8192.
+        unsigned lampShadowResolution{4096};
+        // Soft shadow edges, stone and brick relief, finer fog.
+        bool softShadows{true};
+        // How closely distant models follow their full detail (1 = authored).
+        float modelDetail{1.0f};
         // Multipliers on how far trees keep their detail / how dense terrain is.
         float foliageDetail{0.3f};
         float terrainDetail{0.35f};
@@ -67,10 +76,25 @@ namespace york::engine {
     public:
         GraphicsService();
 
-        // Preset names, lowest to highest: Low, Medium, High, Ultra.
+        // Preset names, lowest to highest: Low, Medium, High, Ultra. "Auto" is
+        // accepted wherever a preset is, and means the one picked for this
+        // machine (High until it has been measured).
         [[nodiscard]] static const std::vector<std::string> &presetNames();
         // The values of a named preset (case-insensitive); nullopt if unknown.
         [[nodiscard]] static std::optional<GraphicsSettings> presetSettings(std::string_view name);
+
+        // The best preset this GPU should run smoothly in a window of `pixels`.
+        // The most a GPU can run smoothly on a screen of `pixels`: a preset,
+        // and how many million pixels it may render of them (0 = every one).
+        // Fits the screen's refresh if it can: just missing it shows some
+        // frames twice as long as others. Never under 1280x720, so a 720p screen is never scaled up to.
+        struct Pick {
+            std::string preset;
+            float pixelBudget{0.0f};
+        };
+        [[nodiscard]] static Pick presetFor(const render::GpuRating &gpu, double pixels, int refreshHz = 0);
+        // Remembers what "Auto" stands for.
+        void setDetectedPreset(const Pick &pick);
 
         // Replaces everything with a preset. False when the name is unknown.
         bool applyPreset(std::string_view name);
@@ -125,6 +149,7 @@ namespace york::engine {
         CaptureHandler captureHandler_;
         std::filesystem::path captureDirectory_;
         GraphicsSettings settings_;
+        Pick detected_{"High", 2.1f};
         bool dirty_{true};   // the first frame applies the initial values
     };
 }

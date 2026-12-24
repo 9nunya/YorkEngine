@@ -41,6 +41,9 @@ namespace york::engine {
         // ClothRange from `eye` hold still on their skinned pose). Once per
         // frame before rendering.
         void prepareRender(std::optional<glm::vec3> eye = std::nullopt);
+        // Its threads, idle outside prepareRender: a frame's vertices are
+        // copied with them. Null until the first prepareRender.
+        [[nodiscard]] physics::detail::Workers *workers() const noexcept { return clothWorkers_.get(); }
         static constexpr float ClothRange = 30.0f;
 
         [[nodiscard]] std::size_t animatorCount() const noexcept { return animators_.size(); }

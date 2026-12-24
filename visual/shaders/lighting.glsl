@@ -5,6 +5,12 @@
 // `shadowMap` (set 0, binding 1); shadowNoise() reads gl_FragCoord, so this
 // is for fragment shaders only.
 
+// The Low preset's pipelines: one filtered shadow lookup per light instead of
+// soft ones (RenderPipeline::SolidVariant::lite).
+layout(constant_id = 5) const bool kLite = false;
+
+#include "lamp_shadow.glsl"
+
 const float kPi = 3.14159265359;
 
 float distributionGgx(float nDotH, float roughness) {
@@ -20,7 +26,9 @@ float geometrySchlickGgx(float nDotDirection, float roughness) {
 }
 
 vec3 fresnelSchlick(float cosTheta, vec3 f0) {
-    return f0 + (1.0 - f0) * pow(clamp(1.0 - cosTheta, 0.0, 1.0), 5.0);
+    float away = clamp(1.0 - cosTheta, 0.0, 1.0);
+    float away2 = away * away;
+    return f0 + (1.0 - f0) * (away2 * away2 * away);
 }
 
 // Karis' analytic fit of the split-sum environment BRDF.
@@ -77,6 +85,12 @@ float cascadeShadow(int c, vec3 worldPosition, float normalDotLight, vec3 normal
     float radiusTexels = clamp(0.06 / texelWorld, 1.5, 6.0);
     float s = sin(rotation), co = cos(rotation);
     mat2 spin = mat2(co, s, -s, co);
+    if (kLite) {
+        vec2 atlas = shadowAtlasUv(c, uv);
+        vec4 lit = step(vec4(referenceDepth), textureGather(shadowMap, atlas, 0));
+        vec2 f = fract(atlas * atlasSize - 0.5);
+        return mix(mix(lit.w, lit.z, f.x), mix(lit.x, lit.y, f.x), f.y);
+    }
     // Four rotated taps, one per quadrant of the disc, each a gathered 2x2
     // of depths compared and blended bilinearly: 16 comparisons in four
     // fetches. The per-pixel rotation spreads them so the penumbra stays
@@ -103,57 +117,56 @@ float cascadeShadow(int c, vec3 worldPosition, float normalDotLight, vec3 normal
 float sampleShadow(vec3 worldPosition, float normalDotLight, vec3 normal) {
     if (ubo.counts.y == 0u)
         return 1.0;
-    float rotation = shadowNoise() * 6.2831853;
-    // The sharpest cascade that holds the point; near its edge, fade into
-    // the next one so the change of resolution does not show as a line.
-    for (int c = 0; c < 4; ++c) {
-        float edge;
-        float visibility = cascadeShadow(c, worldPosition, normalDotLight, normal, rotation, edge);
-        if (visibility < 0.0)
-            continue;
-        float blend = smoothstep(0.8, 0.95, edge);
-        if (blend > 0.0 && c < 3) {
-            float nextEdge;
-            float next = cascadeShadow(c + 1, worldPosition, normalDotLight, normal, rotation, nextEdge);
-            if (next >= 0.0)
-                visibility = mix(visibility, next, blend);
-        }
-        if (c == 3)
-            // Past the last cascade the shadow fades out rather than ending.
-            visibility = mix(visibility, 1.0, smoothstep(0.85, 0.97, edge));
-        return visibility;
+    float noise = shadowNoise();
+    // The sharpest cascade that holds the point. Near its edge more and more
+    // pixels take the next one, so the change of resolution does not show as
+    // a line and no pixel pays for two.
+    int cascade = 0;
+    float edge = 2.0;
+    for (; cascade < 4; ++cascade) {
+        vec3 ndc = (ubo.cascadeViewProj[cascade] * vec4(worldPosition, 1.0)).xyz;
+        edge = max(abs(ndc.x), abs(ndc.y));
+        if (ndc.z >= 0.0 && ndc.z <= 1.0 && edge < 0.96 &&
+            (cascade == 3 || smoothstep(0.8, 0.95, edge) <= noise))
+            break;
     }
-    return 1.0;
+    if (cascade == 4)
+        return 1.0;
+    float unused;
+    float visibility = cascadeShadow(cascade, worldPosition, normalDotLight, normal, noise * 6.2831853, unused);
+    if (visibility < 0.0)
+        return 1.0;
+    // Past the last cascade the shadow fades out rather than ending.
+    return cascade == 3 ? mix(visibility, 1.0, smoothstep(0.85, 0.96, edge)) : visibility;
 }
 
 // The direction toward frame light `light` from `worldPosition` (`L`) and the
 // share of its intensity that arrives there (distance, range and cone), or
-// false when the point sits on a point or spot light.
+// false when none does.
 bool lightIncidence(LightData light, vec3 worldPosition, out vec3 L, out float attenuation) {
-    uint lightType = uint(max(light.positionType.w, 0.0) + 0.5);
     attenuation = 1.0;
-    if (lightType == 0u) {
-        L = normalize(light.directionRange.xyz);
+    if (light.positionType.w < 0.5) {
+        L = light.directionRange.xyz;
         return true;
     }
     vec3 toLight = light.positionType.xyz - worldPosition;
     float distance2 = dot(toLight, toLight);
     float range = light.directionRange.w;
-    if (distance2 <= 1.0e-10 || (range > 0.0 && distance2 >= range * range)) {
-        L = vec3(0.0, 1.0, 0.0);
-        return false;
-    }
-    float invDistance = inversesqrt(distance2);
+    float invDistance = inversesqrt(max(distance2, 1.0e-10));
     L = toLight * invDistance;
-    attenuation = 1.0 / max(distance2, 0.01);
+    if (distance2 <= 1.0e-10 || (range > 0.0 && distance2 >= range * range))
+        return false;
+    if (light.positionType.w > 1.5) {
+        // The renderer hands over unit directions.
+        float coneCos = -dot(L, light.directionRange.xyz);
+        if (coneCos <= light.spotAndShadow.y)
+            return false;
+        attenuation = smoothstep(light.spotAndShadow.y, light.spotAndShadow.x, coneCos);
+    }
+    attenuation /= max(distance2, 0.01);
     if (range > 0.0) {
         float rangeFade = clamp(1.0 - distance2 * invDistance / range, 0.0, 1.0);
         attenuation *= rangeFade * rangeFade;
-    }
-    if (lightType == 2u) {
-        float coneCos = dot(normalize(worldPosition - light.positionType.xyz),
-                            normalize(light.directionRange.xyz));
-        attenuation *= smoothstep(light.spotAndShadow.y, light.spotAndShadow.x, coneCos);
     }
     return true;
 }
@@ -161,4 +174,14 @@ bool lightIncidence(LightData light, vec3 worldPosition, out vec3 L, out float a
 // Whether frame light `index` is the one the shadow cascades are drawn for.
 bool isShadowLight(uint index) {
     return ubo.counts.y != 0u && index == ubo.counts.y - 1u;
+}
+
+// How much of frame light `index` gets past whatever stands between it and
+// the surface. `normal` leans toward the light.
+float lightVisibility(uint index, LightData light, vec3 worldPosition, float normalDotLight, vec3 normal) {
+    if (isShadowLight(index))
+        return sampleShadow(worldPosition, normalDotLight, normal);
+    return light.spotAndShadow.w > 0.5
+        ? lampShadow(light, worldPosition, normal, normalDotLight, shadowNoise() * 6.2831853)
+        : 1.0;
 }

@@ -94,6 +94,7 @@ namespace york::editor {
     }
 
     EditorApp::~EditorApp() {
+        syncContactListeners(false);
         previewAudio_.reset();
         previewAudioWorld_.reset();
         session_.reset();

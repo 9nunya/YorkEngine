@@ -25,6 +25,7 @@
 #include "fluid_renderer.hxx"
 #include "screen_effects.hxx"
 #include "stain_atlases.hxx"
+#include "wound_atlases.hxx"
 #include "ui_overlay.hxx"
 
 #include <glm/glm.hpp>
@@ -77,10 +78,15 @@ namespace york::render {
         // ---- Weather (standard.frag): wet surfaces, puddles, ripples ----
         glm::vec4 weather{};     // x wetness, y rain, z time (s), w 1 when the liquid stain map is in use
         glm::vec4 liquidStainArea{}; // xy world x/z of texel 0, z 1 / (cell size * map size), w cell size
+        // Shadow tiles of the point and spot lights, by light index.
+        glm::mat4 lampViewProj[types::kMaxFrameLights]{};
+        glm::vec4 lampParams[types::kMaxFrameLights]{}; // xy P[2][2], P[3][2], z texel width at 1 m, w lamp width (m)
+        glm::vec4 probeOrigin{}; // w strength, 0 without probes
+        glm::vec4 probeSize{};   // w 1 / spacing
     };
 
     static_assert(sizeof(GpuLight) == 64);
-    static_assert(sizeof(FrameUniforms) == 1264 + 64 + 12 * 16 + 4 * 64 + 4 * 16 + 8 * 16 + 2 * 16 * 16 + 2 * 16);
+    static_assert(sizeof(FrameUniforms) == 1264 + 64 + 12 * 16 + 4 * 64 + 4 * 16 + 8 * 16 + 2 * 16 * 16 + 2 * 16 + 16 * 64 + 16 * 16 + 2 * 16);
     static_assert(offsetof(FrameUniforms, inverseViewProjection) == 1264);
     static_assert(offsetof(FrameUniforms, projection) == 64);
     static_assert(offsetof(FrameUniforms, lightViewProj) == 128);
@@ -148,6 +154,9 @@ namespace york::render {
         // Before initialize() it only records the size; after, it rebuilds the
         // atlas (idling the GPU), so call it from the thread that renders.
         void setShadowMapSize(uint32_t size);
+        void setLampShadowSize(uint32_t size);
+        void setLodPixelError(float pixels) { lodPixelError_ = pixels; }
+        void setLite(bool lite);
         [[nodiscard]] inline float renderScale() const { return renderScale_; }
         [[nodiscard]] vk::Extent2D sceneExtent() const {
             return viewportExtent_ ? *viewportExtent_ : sceneExtentFor(swapchain_.getExtent());
@@ -228,6 +237,27 @@ namespace york::render {
         };
         // Draw calls are recorded sequentially on the render-owning thread.
         mutable SceneVisibility sceneVisibility_;
+        // Which items a pass draws. The lamps keep the shadows of parts that
+        // never move in an atlas of their own; see-through parts that lie
+        // against something solid are drawn under the haze, others over it.
+        enum class Casters { All, Fixed, Moving };
+        // Which opaque surfaces to draw: those that can have no holes, or the
+        // cut-out ones. Solid first, and the cut-outs behind them cost nothing.
+        enum class Surfaces { All, Solid, Cutout };
+        // The point and spot lights' shadows. Fixed scenery is drawn once per
+        // lamp and kept; each frame only the lamps something moves under copy
+        // it and draw the moving parts on top.
+        void recordLampShadows(vk::raii::CommandBuffer &commandBuffer, uint32_t frameIndex,
+                               const VisualAssets &assets, const RenderFrame &frame);
+        void createLampShadowResources();
+        // Sums the baked probes by what their lamps are doing this frame and
+        // uploads them when that changed. Before the scene pass.
+        void recordLightProbes(vk::raii::CommandBuffer &commandBuffer, const RenderFrame &frame);
+        void createProbeTexture(glm::uvec3 size);
+        // Where the parts that move by themselves were last frame, drawn as
+        // screen motion over the finished (read-only) depth.
+        void recordVelocity(vk::raii::CommandBuffer &commandBuffer, uint32_t frameIndex, const VisualAssets &assets,
+                            const RenderFrame &frame, const DepthBuffer &depthBuffer, vk::Extent2D extent);
         void recordShadowPass(vk::raii::CommandBuffer &commandBuffer,
                               uint32_t frameIndex, const VisualAssets &assets,
                               const RenderFrame &frame);
@@ -240,7 +270,10 @@ namespace york::render {
                               bool transparentPass,
                               bool shadowPass,
                               const RenderPipeline &pipeline,
-                              const glm::mat4 &shadowViewProj = glm::mat4{1.0f}) const;
+                              const glm::mat4 &shadowViewProj = glm::mat4{1.0f},
+                              Casters casters = Casters::All,
+                              Surfaces surfaces = Surfaces::All,
+                              float shadowTexel = 0.0f) const;
         // Copies every item's deformedVertices into this slot's ring and
         // records where each landed. Runs after the slot's fence, before
         // recording, so every pass of the frame reads the same vertices.
@@ -275,6 +308,7 @@ namespace york::render {
         bool liquidFailed_{false};
         std::vector<fluid::LiquidResult> liquidResults_;
         std::unique_ptr<StainAtlases> stainAtlases_;
+        std::unique_ptr<WoundAtlases> woundAtlases_;
         std::chrono::steady_clock::time_point stainClock_{std::chrono::steady_clock::now()};
         std::unique_ptr<ScreenEffects> screenEffects_;
         std::unique_ptr<UiOverlay> uiOverlay_;
@@ -283,6 +317,42 @@ namespace york::render {
         // first frame starts from UNDEFINED instead.
         std::array<glm::mat4, 4> cascadeViewProj_{};
         bool shadowReadLayoutValid_{false};
+        struct LampTile {
+            glm::mat4 viewProj{0.0f};
+            glm::vec4 params{0.0f};
+            bool used{false};
+            // The fixed atlas holds this lamp's scenery as of these.
+            bool fixedValid{false};
+            glm::mat4 fixedViewProj{0.0f};
+            // The live tile still shows a mover drawn into it.
+            bool moved{false};
+        };
+        static constexpr uint32_t kLampTilesAcross = 4;
+        uint32_t lampAtlasSize_{4096};
+        float lodPixelError_{1.5f};
+        bool lite_{false};
+        // Scratch for drawing solid objects nearest first.
+        mutable std::vector<std::pair<uint32_t, std::size_t>> nearFirst_;
+        mutable std::vector<std::size_t> nearFirstItems_;
+        std::unique_ptr<ShadowMap> lampFixed_;
+        std::unique_ptr<ShadowMap> lampLive_;
+        std::array<LampTile, types::kMaxFrameLights> lampTiles_{};
+        std::uint64_t lampSceneRevision_{0};
+        struct ProbeTexture {
+            glm::uvec3 size{0}; // probes; the image is three times as deep
+            vk::raii::DeviceMemory memory{nullptr};
+            vk::raii::Image image{nullptr};
+            vk::raii::ImageView view{nullptr};
+            vk::raii::DeviceMemory stagingMemory{nullptr};
+            vk::raii::Buffer staging{nullptr};
+            void *mapped{};
+            bool written{false};
+        };
+        ProbeTexture probes_;
+        vk::raii::Sampler probeSampler_{nullptr};
+        std::shared_ptr<const ProbeVolume> probeVolume_;
+        std::vector<glm::vec3> probeWeights_;
+        bool lampAtlasReady_{false};
         // Cascade caching: the two near cascades redraw every frame; the
         // wide ones every 2nd and 4th frame (staggered), keeping their atlas
         // quadrant in between. A kept cascade is sampled with the projection
@@ -298,10 +368,24 @@ namespace york::render {
             bool valid{false};
         };
         std::array<CascadeCache, 4> cascadeCache_{};
+        // Between redraws the scenery of a cascade is kept in an atlas of its
+        // own (as the lamps' is) and only what moves is drawn again over it.
+        // Not with vegetation, which sways: then a cascade is drawn whole.
+        std::unique_ptr<ShadowMap> cascadeFixed_;
+        std::array<bool, 4> cascadeFixedDue_{true, true, true, true};
+        std::uint64_t cascadeSceneRevision_{0};
+        bool cascadeKept_{false};
+        // This frame's moving parts as world spheres.
+        std::vector<glm::vec4> movers_;
+        void findMovers(const VisualAssets &assets, const RenderFrame &frame);
+        void recordKeptCascades(vk::raii::CommandBuffer &commandBuffer, uint32_t frameIndex,
+                                const VisualAssets &assets, const RenderFrame &frame);
         // Which cascades this frame draws (the others keep their pixels).
         std::array<bool, 4> cascadeDue_{true, true, true, true};
 
-        static constexpr uint32_t maxFramesInFlight = 1;
+        // Two, so the GPU has its next frame ready while the CPU prepares the
+        // one after instead of standing idle in between.
+        static constexpr uint32_t maxFramesInFlight = 2;
 
         // Host-visible vertex memory for CPU-skinned meshes, one per frame
         // slot so the CPU never writes what the GPU may still read. Grows to
@@ -311,11 +395,30 @@ namespace york::render {
             vk::raii::Buffer buffer{nullptr};
             vk::DeviceSize capacity{};
             void *mapped{};
+            // The offsets of the meshes with skin cut away under a garment.
+            std::vector<vk::DeviceSize> cutAway;
             // Byte offset per RenderFrame item; kNoDeformation for static ones.
             std::vector<vk::DeviceSize> offsets;
         };
         static constexpr vk::DeviceSize kNoDeformation = ~vk::DeviceSize{0};
-        std::array<DeformedVertexRing, maxFramesInFlight> deformedRings_;
+        // A frame reads its own skinned vertices and, for motion, those of the
+        // frame before. With the frames in flight that makes one more than them.
+        std::array<DeformedVertexRing, maxFramesInFlight + 1> deformedRings_;
+        std::size_t ringNow_{0};
+        [[nodiscard]] const DeformedVertexRing &skinned() const { return deformedRings_[ringNow_]; }
+        [[nodiscard]] const DeformedVertexRing &skinnedBefore() const {
+            return deformedRings_[(ringNow_ + deformedRings_.size() - 1) % deformedRings_.size()];
+        }
+        struct PartMotion {
+            glm::mat4 world{1.0f};
+            MeshId mesh{};
+            vk::DeviceSize offset{~vk::DeviceSize{0}}; // into its frame's ring
+            std::size_t vertices{};
+        };
+        // By RenderItem::motionKey.
+        std::unordered_map<uint64_t, PartMotion> previousParts_;
+        std::unordered_map<uint64_t, PartMotion> parts_;
+        std::optional<glm::mat4> previousPartsViewProj_;
         std::array<std::unordered_map<std::size_t, vk::DeviceSize>, maxFramesInFlight> indexedDeformedOffsets_;
         [[nodiscard]] vk::DeviceSize deformedOffset(uint32_t slot, std::size_t item) const;
         [[nodiscard]] std::size_t nonSpatialCount(std::size_t size) const;

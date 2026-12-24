@@ -1,5 +1,6 @@
 #include "engine/pack/cooked_assets.hxx"
 
+#include <algorithm>
 #include <cstring>
 #include <stdexcept>
 
@@ -245,6 +246,19 @@ namespace york::engine::pack {
                 writer.pod(rest.parentRotation);
             }
         }
+        // Morph targets last, and only when some mesh has them: a bundle
+        // without any is byte for byte what it was before they existed.
+        bool morphs = false;
+        for (const types::MeshData &mesh : bundle.meshes) morphs = morphs || !mesh.morphs.empty();
+        if (morphs)
+            for (const types::MeshData &mesh : bundle.meshes) {
+                writer.u32(static_cast<std::uint32_t>(mesh.morphs.size()));
+                for (const types::MorphTargetData &morph : mesh.morphs) {
+                    writer.text(morph.name);
+                    writer.vec(morph.vertices);
+                    writer.vec(morph.offsets);
+                }
+            }
         return std::move(writer.out);
     }
 
@@ -374,6 +388,20 @@ namespace york::engine::pack {
             }
             bundle.animations.push_back(std::move(clip));
         }
+        if (reader.at != data.size())
+            for (types::MeshData &mesh : bundle.meshes) {
+                const std::uint32_t morphCount = reader.u32();
+                for (std::uint32_t m = 0; m < morphCount; ++m) {
+                    types::MorphTargetData morph;
+                    morph.name = reader.text();
+                    morph.vertices = reader.vec<std::uint32_t>();
+                    morph.offsets = reader.vec<glm::vec3>();
+                    if (morph.vertices.size() != morph.offsets.size() ||
+                        std::ranges::any_of(morph.vertices, [&](const std::uint32_t v) { return v >= mesh.vertices.size(); }))
+                        throw std::runtime_error("cooked morph target does not match its mesh");
+                    mesh.morphs.push_back(std::move(morph));
+                }
+            }
         if (reader.at != data.size())
             throw std::runtime_error("cooked asset has trailing data");
         return bundle;

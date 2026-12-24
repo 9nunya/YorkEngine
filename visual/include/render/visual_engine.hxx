@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "platform/window.hxx"
+#include "render/gpu_rating.hxx"
 #include "render/render_frame.hxx"
 #include "render/render_pipeline.hxx"
 #include "render/renderer.hxx"
@@ -74,6 +75,15 @@ namespace york::render {
         [[nodiscard]] vk::Extent2D sceneExtent() const { return renderer_.sceneExtent(); }
         // Shadow atlas edge, before initialize() (0 = default 4096).
         void setShadowMapSize(uint32_t size);
+        // The same for the atlas the lamps' shadows share.
+        void setLampShadowSize(uint32_t size);
+        // Pixels a simplified mesh may stray from the full one (1.5).
+        void setLodPixelError(float pixels);
+        // Plainer shadows, no parallax and coarser fog, for weak GPUs.
+        void setLite(bool lite) { renderer_.setLite(lite); }
+        // Times this GPU (after initialize(), between frames).
+        [[nodiscard]] GpuRating rateGpu() const;
+        [[nodiscard]] GpuRating describeGpu() const { return render::describeGpu(device_); }
         // Records the host's UI into the window pass in offscreen mode.
         void setOverlay(OverlayRecorder recorder);
         [[nodiscard]] CapturedImage captureViewport();

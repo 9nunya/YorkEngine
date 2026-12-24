@@ -2,6 +2,7 @@
 #define YORK_MESH_LOD_HXX
 
 #include <cstdint>
+#include <optional>
 #include <vector>
 
 #include "types/mesh_data.hxx"
@@ -24,6 +25,9 @@ namespace york::types {
     struct MeshLodBuild {
         std::vector<uint32_t> indices;
         std::vector<MeshLod> lods;  // coarser levels; empty if none were worth making
+        // A skinned mesh's shadow: about a fifth of the triangles, over the
+        // same vertices. Seams are welded, so only for surfaces without holes.
+        std::optional<MeshLod> shadow;
     };
 
     // Simplifies each primitive with meshoptimizer into up to three coarser

@@ -23,6 +23,7 @@
 #include <fastgltf/glm_element_traits.hpp>
 #include <fastgltf/tools.hpp>
 #include <meshoptimizer.h>
+#include <simdjson.h>
 
 #include <draco/attributes/geometry_attribute.h>
 #include <draco/attributes/point_attribute.h>
@@ -671,9 +672,59 @@ namespace york::assets {
                 }, bufferViews);
         }
 
+        // A mesh's morph target names, by mesh. glTF has no field for them:
+        // exporters agree on "targetNames" in the mesh's extras.
+        using MorphNames = std::unordered_map<size_t, std::vector<std::string>>;
+
+        void readMorphNames(simdjson::dom::object *extras, const std::size_t objectIndex,
+                            const fastgltf::Category objectType, void *userPointer) {
+            if (objectType != fastgltf::Category::Meshes || extras == nullptr)
+                return;
+            simdjson::dom::array names;
+            if ((*extras)["targetNames"].get_array().get(names) != simdjson::SUCCESS)
+                return;
+            std::vector<std::string> &out = (*static_cast<MorphNames *>(userPointer))[objectIndex];
+            for (const simdjson::dom::element element : names) {
+                std::string_view name;
+                out.emplace_back(element.get_string().get(name) == simdjson::SUCCESS ? std::string{name} : std::string{});
+            }
+        }
+
+        // POSITION offsets of a primitive's morph targets, for the vertices
+        // just appended at firstVertex. Primitives of one mesh share targets
+        // by index. Normals are worked out from the blended shape instead.
+        void appendMorphs(const fastgltf::Asset &asset, const fastgltf::Primitive &primitive,
+                          const std::vector<std::string> *names, const size_t vertexCount, const uint32_t firstVertex,
+                          const BufferViewData &bufferViews, types::MeshData &meshData) {
+            for (size_t target = 0; target < primitive.targets.size(); ++target) {
+                if (target >= meshData.morphs.size())
+                    meshData.morphs.push_back({
+                        .name = names != nullptr && target < names->size() && !(*names)[target].empty()
+                            ? (*names)[target] : "morph_" + std::to_string(target)});
+                const auto attribute = primitive.findTargetAttribute(target, "POSITION");
+                if (attribute == primitive.targets[target].end())
+                    continue;
+                const auto &accessor = asset.accessors.at(attribute->accessorIndex);
+                if (accessor.type != fastgltf::AccessorType::Vec3 || accessor.count != vertexCount)
+                    throw std::runtime_error("glTF morph target does not match its primitive's vertices");
+                types::MorphTargetData &morph = meshData.morphs[target];
+                uint32_t vertex = firstVertex;
+                fastgltf::iterateAccessor<glm::vec3>(asset, accessor, [&](const glm::vec3 offset) {
+                    if (!std::isfinite(offset.x) || !std::isfinite(offset.y) || !std::isfinite(offset.z))
+                        throw std::runtime_error("glTF morph target has an offset that is not finite");
+                    if (offset != glm::vec3{0.0f}) {
+                        morph.vertices.push_back(vertex);
+                        morph.offsets.push_back(offset);
+                    }
+                    ++vertex;
+                }, bufferViews);
+            }
+        }
+
         [[nodiscard]] types::MeshData readMesh(
             const fastgltf::Asset &asset,
             const fastgltf::Mesh &sourceMesh,
+            const std::vector<std::string> *morphNames,
             const std::vector<types::SceneMaterialData> &materials,
             const BufferViewData &bufferViews) {
             types::MeshData meshData;
@@ -755,6 +806,7 @@ namespace york::assets {
 
                 appendSkinVertices(asset, primitive, positions.size(), firstVertex,
                                    bufferViews, meshData);
+                appendMorphs(asset, primitive, morphNames, positions.size(), firstVertex, bufferViews, meshData);
 
                 for (const uint32_t index : triangleIndices)
                     meshData.indices.push_back(firstVertex + index);
@@ -1129,6 +1181,9 @@ namespace york::assets {
         constexpr auto allKnownExtensions = static_cast<fastgltf::Extensions>(
             std::numeric_limits<std::underlying_type_t<fastgltf::Extensions>>::max());
         fastgltf::Parser parser{allKnownExtensions};
+        MorphNames morphNames;
+        parser.setUserPointer(&morphNames);
+        parser.setExtrasParseCallback(readMorphNames);
         auto parseResult = parser.loadGltf(file, directory, options);
         if (parseResult.has_error())
             throw std::runtime_error("failed to parse glTF '" + std::string{name} + "': " +
@@ -1281,8 +1336,9 @@ namespace york::assets {
                     throw std::length_error("glTF scene contains too many meshes");
                 meshIndices[sourceIndex] = static_cast<uint32_t>(sceneData.meshes.size());
                 sceneData.meshes.push_back(readMesh(
-                    document, document.meshes[sourceIndex], sceneData.materials,
-                    bufferViews));
+                    document, document.meshes[sourceIndex],
+                    morphNames.contains(sourceIndex) ? &morphNames.at(sourceIndex) : nullptr,
+                    sceneData.materials, bufferViews));
             }
             return *meshIndices[sourceIndex];
         };

@@ -120,7 +120,9 @@ namespace york::fluid {
         uint32_t group{0};
     };
 
-    enum class ColliderShape : uint32_t { Sphere = 0, Box = 1, Capsule = 2, Plane = 3 };
+    // Hull: a convex solid given as the half-spaces it lies inside (Collider::hull),
+    // the shape of a skinned limb's own skin.
+    enum class ColliderShape : uint32_t { Sphere = 0, Box = 1, Capsule = 2, Plane = 3, Hull = 4 };
 
     // A solid the liquid cannot enter: static or moving (kinematic).
     struct Collider {
@@ -129,7 +131,8 @@ namespace york::fluid {
         glm::quat rotation{1.0f, 0.0f, 0.0f, 0.0f};
         // Sphere: x radius. Box: half extents. Capsule: x radius, y half the
         // length of its core segment (along local +Y). Plane: unused; the
-        // plane passes through position, its normal is local +Y.
+        // plane passes through position, its normal is local +Y. Hull: x the
+        // radius of a sphere about position that holds it.
         glm::vec3 extents{0.5f};
         glm::vec3 velocity{0.0f};        // m/s
         glm::vec3 angularVelocity{0.0f}; // rad/s about position
@@ -144,6 +147,14 @@ namespace york::fluid {
         // read on the GPU from the report) when it faces up; false: the
         // caller takes it from the report (a MeshPart's stain texture).
         bool toLayer{true};
+        // Hull: the planes (xyz unit normal, w offset) of its faces in the
+        // collider's own frame; a point is inside where dot(n, p) < w for all
+        // of them. At most MpmSolver::kMaxHullPlanes in all of a frame's
+        // colliders (a hull that no longer fits is left out).
+        std::vector<glm::vec4> hull;
+        // Liquid sliding over it leaves smears (Impact::kSmear): a body
+        // whose surface takes stains (a MeshPart's stain texture).
+        bool smears{false};
     };
 
     // An axis-aligned box the liquid stays inside, each wall optional.
@@ -188,6 +199,23 @@ namespace york::fluid {
         // and moves as one lump; as spray it flies, streaks and lands as the
         // millimetre droplets it really is.
         uint32_t sprayMask{0};
+        // Open water that takes liquid (a WaterBody): a particle or spray drop
+        // of a material in `waterMask` (bit per id) more than `waterDepth`
+        // under a body's surface, over its footprint, leaves the solver as an
+        // Impact of kind kWater with its volume (see shaders/mpm/water.glsl).
+        // The surface is the plane level + slopeX (x - centre x) +
+        // slopeZ (z - centre z).
+        struct Water {
+            glm::vec2 min{0.0f}; // x, z of the footprint
+            glm::vec2 max{0.0f};
+            float level{0.0f};   // at the footprint's centre
+            float slopeX{0.0f};
+            float slopeZ{0.0f};
+        };
+        static constexpr uint32_t kMaxWaters = 4;
+        std::vector<Water> waters;
+        uint32_t waterMask{0};
+        float waterDepth{0.02f};
     };
 
     struct Impact {
@@ -210,6 +238,17 @@ namespace york::fluid {
         static constexpr uint32_t kStruck = 0;
         static constexpr uint32_t kFilm = 1;
         static constexpr uint32_t kSprayDeposit = 2;
+        //   kSmear         liquid sliding along a surface that takes stains
+        //                  (Collider::smears) wetted a strip of it: its
+        //                  volume is what the strip took off the particle
+        //                  (the particle leaves when it has given all of its
+        //                  own); the position is where the strip is
+        static constexpr uint32_t kSmear = 4;
+        //   kWater         liquid that went under the surface of open water
+        //                  (StepParams::waters) and left the solver there:
+        //                  `particle` is its volume in whole units of
+        //                  kSprayVolumeUnit (exact), `volume` the same in m^3
+        static constexpr uint32_t kWater = 5;
     };
     static_assert(sizeof(Impact) == 48);
 
@@ -262,6 +301,8 @@ namespace york::fluid {
     class MpmSolver {
     public:
         static constexpr uint32_t kMaxMaterials = 15;
+        // Hull planes a frame's colliders may hold in all.
+        static constexpr uint32_t kMaxHullPlanes = 2560;
 
         struct Settings {
             uint32_t capacity{65536};
@@ -272,7 +313,7 @@ namespace york::fluid {
             // its 64 nodes in two grids, 2 KiB per slot (32 MiB here). 32k
             // particles of falling water touch ~350.
             uint32_t maxBlocks{8192};
-            uint32_t maxColliders{64};
+            uint32_t maxColliders{128};
             uint32_t maxImpacts{4096};   // per frame (bulk impacts, absorbed films, spray deposits and absorptions)
             uint32_t maxSubsteps{40};
             float cfl{1.0f};             // cells a sound wave or particle crosses per substep

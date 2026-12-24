@@ -1,8 +1,12 @@
 #include "engine/render/environment_instances.hxx"
 
+#include <array>
 #include <cmath>
+#include <cstdint>
+#include <cstring>
 #include <stdexcept>
 #include <utility>
+#include <vector>
 
 namespace york::engine {
     namespace {
@@ -54,6 +58,83 @@ namespace york::engine {
     void AtmosphereInstance::setFogColor(const glm::vec3 color) { fogColor_ = checkedColor(color, "FogColor"); }
     void AtmosphereInstance::setLightShafts(const float value) { lightShafts_ = checked(value, 0.0f, 100.0f, "LightShafts"); }
     void AtmosphereInstance::setFogDistance(const float metres) { fogDistance_ = checked(metres, 1.0f, 10000.0f, "FogDistance"); }
+    void AtmosphereInstance::setLampGlow(const float value) { lampGlow_ = checked(value, 0.0f, 100.0f, "LampGlow"); }
+    void AtmosphereInstance::setWetness(const float value) { wetness_ = checked(value, 0.0f, 1.0f, "Wetness"); }
+    void AtmosphereInstance::setRain(const float value) { rain_ = checked(value, 0.0f, 1.0f, "Rain"); }
+
+    std::shared_ptr<const render::ProbeVolume> decodeLightProbes(const std::string_view base64) {
+        std::vector<std::uint8_t> bytes;
+        bytes.reserve(base64.size() / 4 * 3);
+        std::uint32_t bits = 0;
+        int held = 0;
+        for (const char c : base64) {
+            int value;
+            if (c >= 'A' && c <= 'Z') value = c - 'A';
+            else if (c >= 'a' && c <= 'z') value = c - 'a' + 26;
+            else if (c >= '0' && c <= '9') value = c - '0' + 52;
+            else if (c == '+') value = 62;
+            else if (c == '/') value = 63;
+            else if (c == '=') break;
+            else throw std::invalid_argument("light probe data is not base64");
+            bits = bits << 6 | static_cast<std::uint32_t>(value);
+            held += 6;
+            if (held >= 8) {
+                held -= 8;
+                bytes.push_back(static_cast<std::uint8_t>(bits >> held));
+            }
+        }
+        std::size_t at = 0;
+        const auto read = [&]<typename T>(T &out) {
+            if (bytes.size() - at < sizeof(T))
+                throw std::invalid_argument("light probe data is cut short");
+            std::memcpy(&out, bytes.data() + at, sizeof(T));
+            at += sizeof(T);
+        };
+        std::array<char, 4> magic{};
+        read(magic);
+        if (magic != std::array{'Y', 'L', 'P', '1'})
+            throw std::invalid_argument("not light probe data");
+        auto volume = std::make_shared<render::ProbeVolume>();
+        std::array<std::uint16_t, 3> size{};
+        std::uint16_t lamps = 0;
+        read(size);
+        read(volume->origin);
+        read(volume->spacing);
+        read(lamps);
+        // 256 along an axis: also what every GPU's 3D images hold with the
+        // three colour grids stacked in z.
+        for (const std::uint16_t n : size)
+            if (n == 0 || n > 256)
+                throw std::invalid_argument("light probe grid must be 1 to 256 along each axis");
+        if (!std::isfinite(volume->spacing) || volume->spacing <= 0.0f)
+            throw std::invalid_argument("light probe spacing must be positive");
+        volume->size = {size[0], size[1], size[2]};
+        const std::size_t count = std::size_t{size[0]} * size[1] * size[2];
+        for (std::uint16_t i = 0; i < lamps; ++i) {
+            render::ProbeVolume::Lamp lamp;
+            float scale = 0.0f;
+            read(lamp.position);
+            read(scale);
+            if (bytes.size() - at < count * 12)
+                throw std::invalid_argument("light probe data is cut short");
+            lamp.probes.resize(count);
+            for (auto &probe : lamp.probes)
+                for (glm::vec4 &channel : probe)
+                    for (int k = 0; k < 4; ++k) {
+                        const float v = static_cast<float>(static_cast<std::int8_t>(bytes[at++])) / 127.0f;
+                        channel[k] = v * std::abs(v) * scale;
+                    }
+            volume->lamps.push_back(std::move(lamp));
+        }
+        return volume;
+    }
+
+    LightProbesInstance::LightProbesInstance(std::string name) : Instance{{}, InstanceType::Nothing, std::move(name)} {}
+    void LightProbesInstance::setStrength(const float value) { strength_ = checked(value, 0.0f, 10.0f, "Strength"); }
+    void LightProbesInstance::setData(std::string text) {
+        volume_ = text.empty() ? nullptr : decodeLightProbes(text);
+        data_ = std::move(text);
+    }
 
     CloudsInstance::CloudsInstance(std::string name) : Instance{{}, InstanceType::Nothing, std::move(name)} {}
     void CloudsInstance::setCover(const float value) { cover_ = checked(value, 0.0f, 1.0f, "Cover"); }

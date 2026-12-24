@@ -629,6 +629,22 @@ Atmosphere, and Clouds are authored as World instances and edited in World
 Tools. Atmosphere and clouds require a Sky. The first enabled instance of each
 post-effect class applies.
 
+A `Light` with shadows on throws them from everything in the World, characters
+included. Sixteen lamps share the shadow map; still scenery is kept between
+frames, so only what moves costs anything each frame.
+
+`Atmosphere` also sets the weather near the ground:
+
+| Property | Effect |
+|---|---|
+| `LampGlow` | haze lit by nearby lamps; it also hides what is behind it |
+| `Wetness` | 0 dry to 1 soaked: darker, shinier ground with puddles |
+| `Rain` | ripples in the puddles |
+
+`LightProbes` holds light baked offline that has bounced off the scenery, in
+its `Data` property as base64 text. `Strength` scales it, and one volume
+applies at a time. It lights moving things as well as the scenery around them.
+
 ## Post effects
 
 | Class | Effect |
@@ -638,7 +654,8 @@ post-effect class applies.
 | `SunRaysEffect` | shafts through gaps |
 | `DepthOfFieldEffect` | focus blur with optional autofocus |
 | `AmbientOcclusionEffect` | contact darkening |
-| `MotionBlurEffect` | camera shutter blur |
+| `MotionBlurEffect` | shutter blur from the camera and from moving things |
+| `FilmEffect` | film highlights, grade and grain |
 | `Vignette` | edge tint, radius, softness, blur |
 
 ```luau
@@ -1865,6 +1882,9 @@ end
 `GetClosestSkinVertex` and `GetSkinVertexWorldPFrame` map a world point to a
 stable vertex and back; useful for hit effects and blood. `Stain` lays blood
 on the part, and it follows the skeleton until `ClearStains`.
+`SetWounds` lays pictures instead (bruises, cuts, bullet holes): cells of a
+sheet of two images, each placed round a skin vertex on the resting shape, so
+they never slide or dry.
 
 ## Troubleshooting
 

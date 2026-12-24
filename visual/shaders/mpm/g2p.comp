@@ -48,6 +48,7 @@ layout(push_constant) uniform Push {
 #include "mpm/p2g.glsl"
 
 #include "mpm/contact.glsl"
+#include "mpm/water.glsl"
 
 // Thickness (m) of the liquid film next to a surface, below the grid's
 // resolution, that wall shear acts across (see gather()): a spreading film's
@@ -73,7 +74,7 @@ void absorb(uint i, vec3 position, vec3 v, uvec4 attrib, Material mat, float col
     Contact contact = nearestSurface(position, P.h.tuning.z);
     if (contact.distance >= P.h.tuning.z || dot(contact.velocity, contact.velocity) > 1.0e-6 ||
         length(v - contact.velocity) >= kAbsorbSpeed ||
-        (contact.id != kEmpty && P.colliders[contact.id].meta.y == 0u))
+        (contact.id != kEmpty && (P.colliders[contact.id].meta.y & 1u) == 0u))
         return;
     // Thin along the surface's normal: the stencil's nodes over half a cell
     // out from the particle along it hold little liquid (a film a layer or
@@ -110,6 +111,100 @@ void absorb(uint i, vec3 position, vec3 v, uvec4 attrib, Material mat, float col
     // Aged out: the next frame's compaction (keys.comp) removes it.
     attributes[i].z = floatBitsToUint(1.0);
     attributes[i].w = floatBitsToUint(1.0e-30);
+}
+
+// A particle under the surface of open water leaves the solver there (water.glsl):
+// a kImpactWater record with its volume in spray units. Once a frame, like
+// absorb(); when the impact list is full it stays for a later frame, so no
+// volume is lost.
+bool sinkIntoWater(uint i, vec3 position, vec3 v, uvec4 attrib, Material mat) {
+    if (mat.b.w > 0.0 || !underWater(position, attrib.x))
+        return false;
+    uint slot = atomicAdd(report[kImpactCount], 1u);
+    if (slot >= P.h.sizes.x)
+        return false;
+    uint at = kHeaderWords + P.h.sizes.w * 8u + slot * kImpactWords;
+    report[at + 0u] = floatBitsToUint(position.x);
+    report[at + 1u] = floatBitsToUint(position.y);
+    report[at + 2u] = floatBitsToUint(position.z);
+    report[at + 3u] = floatBitsToUint(length(v));
+    report[at + 4u] = floatBitsToUint(v.x);
+    report[at + 5u] = floatBitsToUint(v.y);
+    report[at + 6u] = floatBitsToUint(v.z);
+    report[at + 7u] = floatBitsToUint(P.h.scales.x);
+    report[at + 8u] = attrib.x;
+    report[at + 9u] = kEmpty;
+    report[at + 10u] = P.h.sprayCounts.w; // its volume units
+    report[at + 11u] = kImpactWater;
+    // Aged out: the next frame's compaction (keys.comp) removes it.
+    attributes[i].z = floatBitsToUint(1.0);
+    attributes[i].w = floatBitsToUint(1.0e-30);
+    return true;
+}
+
+// Smears. Liquid sliding along a surface that takes stains (Collider::smears)
+// wets a strip of it as wide as the particle's spacing and as thick as the
+// film a liquid drags out of a wetted surface at that speed (Landau-Levich-
+// Derjaguin: 1.34 l_c Ca^(2/3), capillary length l_c = sqrt(sigma / rho g),
+// capillary number Ca = mu U / sigma). The strip's volume is taken off the
+// particle: it is booked in the particle's flag bits as a share of its rest
+// volume, left as a kSmear impact once a frame, and the particle goes when it
+// has given all it has. So the liquid on a body gets thinner as it runs and
+// the trail it leaves is the volume it lost.
+// Only liquid that is not part of a body of it does: a rivulet, a trickle, a
+// drop (colour field under kSmearColour). A sheet running over a surface
+// wets it once, at its front; the particles inside it slide over wet surface
+// that has no more to take, and the ones that were already wet do not give
+// up volume again.
+const float kSmearColour = 0.6;
+const float kSmearSpeed = 0.03;       // m/s along the surface under which it is at rest
+const float kSmearMaxFilm = 1.0e-4;   // m (a sliding drop leaves less than a withdrawn plate drags out)
+const float kSmearMinFilm = 1.0e-5;   // m
+
+bool smear(uint i, vec3 position, vec3 relative, Contact contact, uvec4 attrib, Material mat, float colour,
+           inout uint flags) {
+    if (contact.id == kEmpty || (P.colliders[contact.id].meta.y & 2u) == 0u || mat.b.w > 0.0 || colour >= kSmearColour)
+        return false;
+    vec3 tangent = relative - dot(relative, contact.normal) * contact.normal;
+    float slide = length(tangent);
+    if (slide < kSmearSpeed)
+        return false;
+    float sigma = max(mat.b.z, 1.0e-3);
+    float capillary = sqrt(sigma / (mat.a.x * 9.81));
+    float film = clamp(1.34 * capillary * pow(mat.a.y * slide / sigma, 2.0 / 3.0), kSmearMinFilm, kSmearMaxFilm);
+    float spacing = pow(P.h.scales.x, 1.0 / 3.0);
+    float share = clamp(slide * P.h.gravity.w * spacing * film / P.h.scales.x, 0.0, 0.25);
+    uint debt = flags >> 8;
+    uint add = uint(share * float(kSmearScale));
+    bool spent = debt + add >= kSmearScale;
+    if (spent)
+        add = kSmearScale - debt;
+    if (add == 0u)
+        return false;
+    uint slot = atomicAdd(report[kImpactCount], 1u);
+    if (slot >= P.h.sizes.x)
+        return false;
+    uint at = kHeaderWords + P.h.sizes.w * 8u + slot * kImpactWords;
+    vec3 onSurface = position - contact.distance * contact.normal;
+    report[at + 0u] = floatBitsToUint(onSurface.x);
+    report[at + 1u] = floatBitsToUint(onSurface.y);
+    report[at + 2u] = floatBitsToUint(onSurface.z);
+    report[at + 3u] = floatBitsToUint(slide);
+    report[at + 4u] = floatBitsToUint(contact.normal.x);
+    report[at + 5u] = floatBitsToUint(contact.normal.y);
+    report[at + 6u] = floatBitsToUint(contact.normal.z);
+    report[at + 7u] = floatBitsToUint(P.h.scales.x * float(add) / float(kSmearScale));
+    report[at + 8u] = attrib.x;
+    report[at + 9u] = contact.id;
+    report[at + 10u] = i;
+    report[at + 11u] = kImpactSmear;
+    flags = (flags & 0xFFu) | ((debt + add) << 8);
+    if (spent) {
+        // Aged out: the next frame's compaction (keys.comp) removes it.
+        attributes[i].z = floatBitsToUint(1.0);
+        attributes[i].w = floatBitsToUint(1.0e-30);
+    }
+    return true;
 }
 
 // Break-up into spray (StepParams::sprayMask). A liquid particle flying on
@@ -382,6 +477,8 @@ void gather(uint i, out vec4 xmOut, out vec4 vjOut, out mat3 COut, out uint mate
         vec3 tangent = rel - dot(rel, contact.normal) * contact.normal;
         float rate = 2.0 * mat.a.y / (mat.a.x * kWallLayer * kWallLayer);
         v -= (1.0 - exp(-rate * dt)) * tangent;
+        if (p.last != 0u)
+            smear(i, position, rel, contact, attrib, mat, colour, flags);
     }
     for (uint pass = 0u; pass < 2u; ++pass) {
         if (pass > 0u)
@@ -420,7 +517,7 @@ void gather(uint i, out vec4 xmOut, out vec4 vjOut, out mat3 COut, out uint mate
         bool broken = breakUp(i, position, v, attrib, mat, colour, flags);
         render[2u * i] = vec4(position, broken ? 0.0 : P.h.tuning.y * pow(min(J, 1.0), 1.0 / 3.0));
         render[2u * i + 1u] = vec4(v, 0.0);
-        if (!broken)
+        if (!broken && !sinkIntoWater(i, position, v, attrib, mat))
             absorb(i, position, v, attrib, mat, colour, fx, stencilColour);
     }
 }

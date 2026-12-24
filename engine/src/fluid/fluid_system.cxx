@@ -35,7 +35,43 @@ namespace york::engine {
         // Volume (m^3) that stains a MeshPart fully at the point it lands.
         constexpr float kFullStainVolume = 2.0e-6f;
         // Room left for the terrain's plane under the solids.
-        constexpr std::size_t kMaxBodyColliders = 63;
+        constexpr std::size_t kMaxBodyColliders = 127;
+        // Smears are merged on a finer grid than impacts: a trail is a string
+        // of them.
+        constexpr float kSmearCell = 0.01f;
+        // The film that fully covers a stain (m): a smear's volume over its
+        // area, against this, is how strongly it stains.
+        constexpr float kOpaqueFilm = 2.0e-4f;
+        // A bone hull faster than this moved by a pose jump, not by moving.
+        constexpr float kMaxSkinSpeed = 40.0f;
+
+        // What a liquid leaves on a MeshPart and how it dries (MeshPart::stain):
+        // a clear liquid only darkens and leaves a faint mark that goes as it
+        // dries; a liquid that leaves solids (blood) stays and clots.
+        struct StainLook {
+            glm::vec3 color{0.0f};
+            float strength{1.0f};
+            float residue{1.0f};
+            float clot{0.0f};
+            float dryRate{0.09f}; // wetness per second
+        };
+        StainLook stainLookOf(const FluidMaterialInstance &material) {
+            StainLook look;
+            look.color = material.stainColor();
+            const bool clear = material.opacity() <= 0.5f && material.scattering() <= 50.0f;
+            look.strength = clear ? 0.25f : 1.0f;
+            const auto &settings = material.wallRunSettings();
+            look.residue = std::clamp(settings.residue, 0.0f, 1.0f);
+            // How much darker it is dried than wet.
+            const auto luma = [](const glm::vec3 &c) { return glm::dot(c, glm::vec3{0.2126f, 0.7152f, 0.0722f}); };
+            look.clot = look.residue > 0.0f
+                            ? std::clamp(1.0f - luma(material.driedColor()) / std::max(luma(look.color), 1.0e-3f), 0.0f, 1.0f)
+                            : 0.0f;
+            // Never dries when its drying time is none (oil, honey): the
+            // slowest rate a texel can have.
+            look.dryRate = settings.dryTime > 0.0f ? std::clamp(1.0f / settings.dryTime, 0.0004f, 0.1f) : 0.0004f;
+            return look;
+        }
         // Metres round the layer's wet area its ground is gathered over (how
         // far a pool can run before the next gathering).
         constexpr float kGroundMargin = 1.0f;
@@ -67,6 +103,7 @@ namespace york::engine {
         });
         for (Instance *descendant : world_.descendants()) track(*descendant);
         ticked_ = simulation_.PostSimulation.connect([this](const float dt) {
+            simTime_ += dt;
             if (fluids_.empty() && pendingClear_ == 0) return;
             banked_ = std::min(banked_ + dt, ::york::fluid::LiquidWorld::kMaxStep * 4.0f);
             if (!rendered()) stepStandalone();
@@ -90,12 +127,18 @@ namespace york::engine {
             if (std::ranges::find(fluids_, fluid) == fluids_.end()) fluids_.push_back(fluid);
         } else if (auto *terrain = dynamic_cast<TerrainInstance *>(&instance)) {
             if (std::ranges::find(terrains_, terrain) == terrains_.end()) terrains_.push_back(terrain);
+        } else if (auto *mesh = dynamic_cast<MeshPartInstance *>(&instance)) {
+            if (std::ranges::find(meshes_, mesh) == meshes_.end()) meshes_.push_back(mesh);
         }
     }
 
     void FluidSystem::untrack(Instance &instance) {
         // A part going away takes the stains lying on it.
         if (dynamic_cast<PhysicalInstance *>(&instance) != nullptr) partsRemoved_ = true;
+        if (auto *mesh = dynamic_cast<MeshPartInstance *>(&instance)) {
+            std::erase(meshes_, mesh);
+            std::erase_if(poses_, [&](const auto &entry) { return entry.first.first == mesh; });
+        }
         if (auto *fluid = dynamic_cast<FluidInstance *>(&instance)) {
             std::erase(fluids_, fluid);
             for (uint32_t slot = 0; slot < kSlots; ++slot)
@@ -316,6 +359,15 @@ namespace york::engine {
         frame.surface.deposits = std::exchange(drains_, {});
         if (focus_)
             if (const std::optional<glm::vec3> at = focus_()) frame.surface.focus = *at;
+        // Water takes the liquids that are denser than it (oil floats).
+        if (waterRegions_) {
+            frame.waters = waterRegions_();
+            for (uint32_t i = 0; i < kSlots; ++i) {
+                const FluidMaterialInstance *material = slots_[i] != nullptr ? slots_[i]->effectiveMaterial() : nullptr;
+                if (slots_[i] != nullptr && (material != nullptr ? *material : water_).density() >= 990.0f)
+                    frame.waterMask |= 1u << i;
+            }
+        }
         sent.slots = slots_;
         for (int &left : draining_)
             if (left > 0) --left;
@@ -366,6 +418,9 @@ namespace york::engine {
         };
         std::vector<Candidate> candidates;
         for (const physics::ColliderProbe::Entry &entry : probe.entries()) {
+            // A rig's bone shapes stand aside for its skinned MeshParts' hulls.
+            if (const PhysicalInstance *owner = simulation_.instance(entry.body); owner != nullptr && !owner->fluidCollide())
+                continue;
             const PFrame pose = compose(entry.pose, entry.collider.localPose);
             ::york::fluid::Collider collider;
             collider.position = pose.position;
@@ -421,6 +476,54 @@ namespace york::engine {
             candidates.push_back({glm::length(nearest - centre), collider,
                                   Owner{entry.body, nullptr, entry.moving, collider.absorbs && collider.toLayer,
                                         entry.dynamic, collider.position - entry.centerOfMass}});
+        }
+        // Skinned MeshParts: one convex hull per bone, posed with the skeleton,
+        // so the liquid meets the surface it draws, not the capsules under it.
+        for (MeshPartInstance *mesh : meshes_) {
+            if (mesh->isDestroyed() || !mesh->skinned() || !mesh->visible() || mesh->stainResolution() == 0) continue;
+            for (const MeshPartInstance::BoneHull &hull : mesh->boneHulls()) {
+                const PFrame frame = mesh->jointWorldPFrame(hull.joint);
+                const glm::vec3 nearest = glm::clamp(frame.position, low, high);
+                const float distance = glm::length(nearest - frame.position);
+                if (distance > hull.radius) continue;
+                // The speed of the surface: how the bone moved since the last
+                // time its hull was sent (a pose jump moves it by no speed).
+                PoseSample &sample = poses_[{mesh, hull.joint}];
+                if (simTime_ - sample.time > 1.0e-6) {
+                    const float dt = static_cast<float>(simTime_ - sample.time);
+                    glm::vec3 linear = (frame.position - sample.frame.position) / dt;
+                    glm::quat turn = frame.rotation * glm::conjugate(sample.frame.rotation);
+                    if (turn.w < 0.0f) turn = -turn;
+                    const float sine = glm::length(glm::vec3{turn.x, turn.y, turn.z});
+                    glm::vec3 angular{0.0f};
+                    if (sine > 1.0e-6f)
+                        angular = glm::vec3{turn.x, turn.y, turn.z} / sine * (2.0f * std::atan2(sine, turn.w) / dt);
+                    if (sample.time == 0.0 || glm::length(linear) > kMaxSkinSpeed) {
+                        linear = glm::vec3{0.0f};
+                        angular = glm::vec3{0.0f};
+                    }
+                    sample.frame = frame;
+                    sample.time = simTime_;
+                    sample.linear = linear;
+                    sample.angular = angular;
+                }
+                ::york::fluid::Collider collider;
+                collider.shape = ::york::fluid::ColliderShape::Hull;
+                collider.position = frame.position;
+                collider.rotation = frame.rotation;
+                collider.extents = glm::vec3{hull.radius, 0.0f, 0.0f};
+                collider.hull = hull.planes;
+                collider.velocity = sample.linear;
+                collider.angularVelocity = sample.angular;
+                collider.friction = 0.15f;
+                // Settled liquid soaks into the part's stain texture (on the
+                // CPU), and liquid sliding over it leaves smears.
+                collider.absorbs = true;
+                collider.toLayer = false;
+                collider.smears = true;
+                candidates.push_back({distance, collider,
+                                      Owner{physics::BodyHandle{}, nullptr, true, false, false, glm::vec3{0.0f}, mesh}});
+            }
         }
         // The nearest first, as many as the solver takes.
         std::ranges::stable_sort(candidates, {}, &Candidate::distance);
@@ -670,17 +773,25 @@ namespace york::engine {
             float layered{0.0f}; // of it, what the surface layer took on the GPU
             bool absorbed{false};
             bool left{false};    // it left the solver here (a film or a spray deposit)
+            bool smear{false};   // liquid sliding over a stainable surface (Impact::kSmear)
             bool fire{true};
             std::vector<glm::vec4> drops; // spray deposits: xyz where, w m^3
         };
         std::map<std::tuple<uint32_t, uint32_t, uint32_t, int, int, int>, Merged> merged;
         for (const ::york::fluid::Impact &impact : report.impacts) {
             if (impact.material >= kSlots || !(impact.volume > 0.0f)) continue;
-            const glm::ivec3 cell{glm::floor(impact.position / kImpactCell)};
+            // Liquid that went into open water is the water's now, whole.
+            if (impact.absorbed == ::york::fluid::Impact::kWater) {
+                if (waterSink_) waterSink_(impact.position, impact.particle);
+                continue;
+            }
+            const bool smear = impact.absorbed == ::york::fluid::Impact::kSmear;
+            const glm::ivec3 cell{glm::floor(impact.position / (smear ? kSmearCell : kImpactCell))};
             Merged &m = merged[{impact.material, impact.collider, impact.absorbed, cell.x, cell.y, cell.z}];
             m.absorbed = impact.absorbed == ::york::fluid::Impact::kFilm;
-            m.left = impact.absorbed != ::york::fluid::Impact::kStruck;
-            m.fire = !m.absorbed;
+            m.smear = smear;
+            m.left = impact.absorbed != ::york::fluid::Impact::kStruck && !smear;
+            m.fire = !m.absorbed && !smear;
             m.position += impact.position * impact.volume;
             m.normal += impact.normal * impact.volume;
             m.speed = std::max(m.speed, impact.speed);
@@ -692,7 +803,7 @@ namespace york::engine {
                 m.drops.push_back(glm::vec4{impact.position, impact.volume});
             // The surface layer read this one on the GPU (shaders/surface/
             // deposit.comp, the same test): its volume is the layer's.
-            if (impact.absorbed != ::york::fluid::Impact::kStruck &&
+            if (impact.absorbed != ::york::fluid::Impact::kStruck && !smear &&
                 impact.normal.y >= ::york::fluid::SurfaceLayer::kFloorNormal &&
                 (impact.collider == ::york::fluid::Impact::kContainer ||
                  (impact.collider < sent.owners.size() && impact.collider < 128 && sent.owners[impact.collider].layer)))
@@ -732,6 +843,10 @@ namespace york::engine {
                     if (owner->terrain != nullptr) {
                         if (std::ranges::find(terrains_, owner->terrain) != terrains_.end()) impact.hit = owner->terrain;
                         fixed = true;
+                    } else if (owner->skin != nullptr) {
+                        // A bone hull stands for its MeshPart (which may be gone by now).
+                        if (std::ranges::find(meshes_, owner->skin) != meshes_.end()) impact.hit = owner->skin;
+                        fixed = false;
                     } else if (PhysicalInstance *part = simulation_.instance(owner->body);
                                part != nullptr && !part->isDestroyed()) {
                         impact.hit = part;
@@ -745,6 +860,19 @@ namespace york::engine {
                 const bool left = m.left;
                 const float own = m.volume - m.layered;
                 auto *mesh = dynamic_cast<MeshPartInstance *>(impact.hit);
+                if (m.smear) {
+                    // The strip of the surface the sliding liquid wetted. Its
+                    // volume over its width is the film it drew out.
+                    if (mesh != nullptr && mesh->stainResolution() > 0 && fluid->stainsEnabled()) {
+                        const float radius = std::clamp(std::cbrt(FluidInstance::kParticleVolume), 0.006f, 0.012f);
+                        const float film = m.volume / (std::numbers::pi_v<float> * radius * radius);
+                        const StainLook look = stainLookOf(*material);
+                        mesh->stain(impact.position, radius, look.color,
+                                    std::clamp(film / kOpaqueFilm, 0.04f, 1.0f) * look.strength, 1.0f, look.residue,
+                                    look.clot, look.dryRate);
+                    }
+                    continue;
+                }
                 if (mesh != nullptr && mesh->stainResolution() > 0) {
                     // (A film it took with Stains off soaks in unseen.)
                     if (fluid->stainsEnabled()) {
@@ -752,8 +880,10 @@ namespace york::engine {
                         const float film = std::max(material->wallRunSettings().filmThickness, 1.0e-4f);
                         const float radius = std::clamp(std::sqrt(m.volume / film / std::numbers::pi_v<float>),
                                                         0.008f, 0.2f);
-                        const float amount = std::clamp(m.volume / kFullStainVolume, 0.05f, 1.0f);
-                        mesh->stain(impact.position, radius, material->stainColor(), amount, 1.0f);
+                        const StainLook look = stainLookOf(*material);
+                        const float amount = std::clamp(m.volume / kFullStainVolume, 0.05f, 1.0f) * look.strength;
+                        mesh->stain(impact.position, radius, look.color, amount, 1.0f, look.residue, look.clot,
+                                    look.dryRate);
                     }
                 } else if (left && own > 0.0f) {
                     const glm::vec3 off = impact.position + impact.normal * 0.02f;

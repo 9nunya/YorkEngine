@@ -9,9 +9,12 @@ layout(location = 0) out vec4 outColor;
 layout(set = 0, binding = 0) uniform sampler2D resolved;
 
 layout(push_constant) uniform Present {
-    // x: sharpen amount, y: unused, z: 1 when the output needs sRGB encoding
+    // x: sharpen amount, y: film grain, z: 1 when the output needs sRGB
+    // encoding, w: frame counter
     vec4 params;
 } present;
+
+#include "film_grain.glsl"
 
 vec3 encodeSrgb(vec3 color) {
     color = max(color, vec3(0.0));
@@ -33,5 +36,6 @@ void main() {
         vec3 sharp = c + (c * 4.0 - n - s - w - e) * (0.25 * amount);
         c = clamp(sharp, lo, hi);   // never overshoots the neighbourhood
     }
+    c = filmGrain(c, gl_FragCoord.xy, present.params.y, present.params.w);
     outColor = vec4(present.params.z > 0.5 ? encodeSrgb(c) : c, 1.0);
 }

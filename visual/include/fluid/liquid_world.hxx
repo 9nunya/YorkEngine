@@ -59,6 +59,10 @@ namespace york::fluid {
         float killBelow{-200.0f};       // particles under this height are removed (m)
         uint32_t absorbMask{0};         // materials whose settled film is absorbed (StepParams::absorbMask)
         uint32_t sprayMask{0};          // materials whose detached bulk breaks up into spray (StepParams::sprayMask)
+        // Open water that takes liquid (StepParams::waters): the bodies'
+        // footprints and surfaces, and the materials that sink into them.
+        std::vector<StepParams::Water> waters;
+        uint32_t waterMask{0};
         // The surface layer: its materials (by material id; none: no layer
         // this frame), the camera it is centred on, the fixed ground and
         // terrain liquid lies on, and liquid put straight onto it. clearMask
@@ -173,6 +177,8 @@ namespace york::fluid {
         float killBelow_{-200.0f};
         uint32_t absorbMask_{0};
         uint32_t sprayMask_{0};
+        std::vector<StepParams::Water> waters_;
+        uint32_t waterMask_{0};
         uint64_t sequence_{0};
         bool emitted_{false};
         glm::vec3 emitMin_{0.0f}, emitMax_{0.0f};

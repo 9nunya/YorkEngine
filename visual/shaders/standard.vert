@@ -35,7 +35,6 @@ layout(location = 1) out vec2 vUv1;
 layout(location = 2) out vec3 vNormalWorld;
 layout(location = 3) out vec4 vTangentWorld;
 layout(location = 4) out vec3 vWorldPosition;
-layout(location = 5) out vec4 vLightSpacePos;
 layout(location = 6) out vec4 vColor;
 layout(location = 7) flat out float vRoughnessOverride;
 // Metres along the face's tangent and bitangent, in the part's own frame:
@@ -49,17 +48,20 @@ void main() {
     vRoughnessOverride = objectTransform.params.x;
     vUv0 = inUv0;
     vUv1 = inUv1;
-    vNormalWorld = normalize(transpose(inverse(model3)) * inNormal);
+    // The cofactors: the inverse transpose, up to a scale that normalizing
+    // takes out again and the sign put back here.
+    mat3 cofactors = mat3(cross(model3[1], model3[2]), cross(model3[2], model3[0]), cross(model3[0], model3[1]));
+    float mirrored = dot(model3[0], cofactors[0]) < 0.0 ? -1.0 : 1.0;
+    vNormalWorld = normalize(cofactors * inNormal) * mirrored;
 
     vec3 tangent = normalize(model3 * inTangent.xyz);
     tangent = normalize(tangent - vNormalWorld * dot(vNormalWorld, tangent));
-    float handedness = inTangent.w * (determinant(model3) < 0.0 ? -1.0 : 1.0);
+    float handedness = inTangent.w * mirrored;
     vTangentWorld = vec4(tangent, handedness);
     vec3 attached = model3 * inPosition;
     vec3 bitangent = normalize(cross(vNormalWorld, tangent)) * handedness;
     vMetricUv = vec2(dot(attached, tangent), dot(attached, bitangent));
 
     vWorldPosition = worldPosition.xyz;
-    vLightSpacePos = ubo.lightViewProj * worldPosition;
     gl_Position = ubo.projection * ubo.view * worldPosition;
 }

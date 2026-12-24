@@ -89,7 +89,8 @@ namespace york::fluid {
             const glm::vec3 gravity = gravity_;
             const auto colliders = std::move(colliders_);
             const float killBelow = killBelow_;
-            const uint32_t absorb = absorbMask_, spray = sprayMask_;
+            const uint32_t absorb = absorbMask_, spray = sprayMask_, waterMask = waterMask_;
+            const auto waters = waters_;
             const uint64_t sequence = sequence_;
             apply(frame);
             dt_ = kept;
@@ -98,6 +99,8 @@ namespace york::fluid {
             killBelow_ = killBelow;
             absorbMask_ = absorb;
             sprayMask_ = spray;
+            waters_ = waters;
+            waterMask_ = waterMask;
             sequence_ = sequence;
         }
     }
@@ -167,6 +170,8 @@ namespace york::fluid {
         killBelow_ = frame.killBelow;
         absorbMask_ = frame.absorbMask;
         sprayMask_ = frame.sprayMask;
+        waters_ = frame.waters;
+        waterMask_ = frame.waterMask;
         sequence_ = frame.sequence;
     }
 
@@ -264,6 +269,8 @@ namespace york::fluid {
         params.colliders = colliders_;
         params.absorbMask = absorbMask_;
         params.sprayMask = sprayMask_;
+        params.waters = waters_;
+        params.waterMask = waterMask_;
         constexpr float kFar = 1.0e9f;
         solver_.removeOutside({-kFar, killBelow_, -kFar}, params.domainMin + glm::vec3{kReach});
         const uint64_t frame = solver_.record(commands, params);

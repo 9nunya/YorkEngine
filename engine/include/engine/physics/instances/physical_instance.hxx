@@ -23,6 +23,12 @@ namespace york::engine {
         void setContinuousCollision(bool enabled);
         void setCanCollide(bool enabled);
         [[nodiscard]] bool canCollide() const noexcept { return canCollide_; }
+        // Whether liquid collides with this body's colliders. A figure whose
+        // skinned MeshParts stand for its surface (the liquid collides with
+        // each bone's skin hull) turns it off on the bone shapes of its
+        // physics rig, which are not the skin.
+        void setFluidCollide(bool enabled) noexcept { fluidCollide_ = enabled; }
+        [[nodiscard]] bool fluidCollide() const noexcept { return fluidCollide_; }
         // Surface friction of every collider on this body, overriding each
         // collider's own material once set. A contact uses the geometric mean
         // of both sides, so two 0.5 surfaces give 0.5.
@@ -67,6 +73,7 @@ namespace york::engine {
         std::optional<float> friction_;
         bool continuousCollision_{};
         bool canCollide_{true};
+        bool fluidCollide_{true};
         std::uint32_t collisionGroup_{};
         std::optional<std::uint32_t> collisionCategory_;
         std::optional<std::uint32_t> collisionMask_;

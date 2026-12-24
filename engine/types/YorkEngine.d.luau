@@ -146,10 +146,14 @@ export type GraphicsSettings = {
     ShadowResolution: number,
     FoliageDetail: number,
     TerrainDetail: number,
+    PixelBudget: number,
+    LampShadowResolution: number,
+    ModelDetail: number,
     Bloom: boolean,
     AmbientOcclusion: boolean,
     Reflections: boolean,
     SunRays: boolean,
+    SoftShadows: boolean,
     MotionBlur: boolean,
     DepthOfField: boolean,
 }
@@ -355,7 +359,8 @@ declare extern type NetworkService with
 end
 
 declare extern type GraphicsService with
-    -- "Low" | "Medium" | "High" | "Ultra" (or "Custom" once edited)
+    -- "Low" | "Medium" | "High" | "Ultra" (or "Custom" once edited);
+    -- "Auto" is accepted too: the one this machine should run smoothly
     function GetPreset(self): string
     function GetPresets(self): { string }
     function ApplyPreset(self, name: string): boolean
@@ -377,7 +382,7 @@ declare extern type GraphicsService with
     function SetTaaFeedback(self, feedback: number): boolean
     function GetSharpness(self): number
     function SetSharpness(self, amount: number): boolean
-    -- "Bloom" | "AmbientOcclusion" | "Reflections" | "SunRays" | "MotionBlur" | "DepthOfField".
+    -- "Bloom" | "AmbientOcclusion" | "Reflections" | "SunRays" | "SoftShadows" | "MotionBlur" | "DepthOfField".
     -- false means never, whatever the scene asks for.
     function GetEffect(self, name: string): boolean
     function SetEffect(self, name: string, enabled: boolean): boolean
@@ -443,6 +448,14 @@ declare extern type World extends YorkInstance with
     -- `ignored`: one Instance to skip, or a CollisionGroup number to skip every
     -- part in that group (a figure's own body).
     function Raycast(self, origin: Vector3, direction: Vector3, maxDistance: number, ignored: (YorkInstance | number)?): RaycastResult?
+    -- One ray per origin along a shared direction. Entry i is what Raycast(origins[i], ...) would
+    -- return, or false for a miss; the array is dense and in input order.
+    function RaycastBatch(self, origins: { Vector3 }, direction: Vector3, maxDistance: number, ignored: (YorkInstance | number)?): { RaycastResult | boolean }
+    -- Each part's local PFrame, in input order: the values reading `part.PFrame` one by one gives.
+    function GetPartFrames(self, parts: { YorkInstance }): { PFrame }
+    -- Applies drive commands in order: entry {motor, stiffness, damping, target?} is
+    -- motor:SetResponse then, when a target is given, motor:SetTarget(target).
+    function SetMotorDrives(self, commands: { { any } }): ()
     -- Body pairs the solver held apart during the last fixed tick, with the
     -- normal impulse (N s) it applied, summed over substeps and contact points.
     -- The normal points from A toward B. Pairs below minimumImpulse are left out.
@@ -611,6 +624,51 @@ end
 -- against the parts and Terrain near it and drawn as one liquid surface.
 -- Its Material says what it is; at most 15 Fluids hold liquid at once.
 -- Without a GPU, emits are accepted and nothing is simulated.
+declare extern type WaterBody extends YorkInstance with
+    -- Centre of the box of water; its top face is the rest level, its
+    -- bottom the bed. Size is x and z across, y the depth in metres.
+    Position: Vector3
+    Size: Vector3
+    -- The liquid (nil: its first FluidMaterial child, else water); its
+    -- density sets the buoyancy.
+    Material: FluidMaterial?
+    -- m/s: the water's own flow (a river's current).
+    Current: Vector3
+    -- Waves come from the wind: speed in m/s at 10 m (0 is flat), the
+    -- direction it blows toward in degrees from +X to +Z, and the fetch
+    -- (metres of open water it crossed; waves grow with it).
+    WindSpeed: number
+    WindDirection: number
+    Fetch: number
+    -- Multiplier on every wave's height, and the seed of their phases.
+    WaveScale: number
+    Seed: number
+    -- Flow simulates the water as a height field: a pond finds its level
+    -- and carries waves; a river is fed FlowRate m^3/s at the side Current
+    -- points away from, runs down a bed falling BedSlope metres a metre
+    -- (Roughness is Manning's n) and leaves by the far side. CellSize is
+    -- the grid in metres (coarser if the water is very large).
+    Flow: boolean
+    -- The bed is the World's Terrain under the water: a sea or lake over real
+    -- ground (it stands where the ground is below its level; waves grow as
+    -- the water shallows and flatten at the shore), or a river that runs
+    -- downhill over it. Without it the bed is flat (or sloped by BedSlope).
+    UseTerrain: boolean
+    CellSize: number
+    FlowRate: number
+    BedSlope: number
+    Roughness: number
+    -- The surface height at (x, z) (rest level, flow and waves), nil off the body.
+    function GetSurfaceHeight(self, x: number, z: number): number?
+    -- Runs the water ahead by `seconds` (0-3600): its waves and, with Flow,
+    -- the height field, as if that long had passed. A river takes minutes to
+    -- establish from still water; call this once so it is already flowing.
+    function Simulate(self, seconds: number): ()
+    -- The water's velocity at a point: current, flow and wave motion.
+    function GetVelocity(self, point: Vector3): Vector3
+    -- Whether a point is under the surface and over the bed.
+    function IsSubmerged(self, point: Vector3): boolean
+end
 declare extern type FluidImpactedSignal with
     function Connect(self, callback: (position: Vector3, normal: Vector3, speed: number, volume: number, hit: YorkInstance?) -> ()): Connection
 end
@@ -716,6 +774,20 @@ declare extern type MotionBlurEffect extends YorkInstance with
     Enabled: boolean
     -- Fraction of the frame the shutter is open (0.5 = 180 degrees).
     Shutter: number
+end
+
+-- The look of film: highlights that fade to white instead of clipping in
+-- colour, a grade, and grain.
+declare extern type FilmEffect extends YorkInstance with
+    Enabled: boolean
+    -- 0..1: how much of the film curve and grade replaces the plain one.
+    Strength: number
+    Contrast: number
+    Saturation: number
+    -- -1..1: cold to warm lights, against the opposite in the shadows.
+    Warmth: number
+    -- 0..1
+    Grain: number
 end
 
 declare extern type Sound extends YorkInstance with
@@ -834,6 +906,9 @@ declare extern type Part extends PositionalInstance with
     CollisionMask: number
     SelfCollide: boolean
     CanCollide: boolean
+    -- Whether liquid collides with this part. Off for the bone shapes of a
+    -- rig whose skinned MeshParts are the surface the liquid should meet.
+    FluidCollide: boolean
     BodyMode: BodyMode
     -- Kinematic parts: move to a world PFrame by the next physics step with
     -- the velocity that motion implies, so what it moves into is pushed.
@@ -841,6 +916,8 @@ declare extern type Part extends PositionalInstance with
     function MoveKinematic(self, target: PFrame): ()
     function ApplyImpulse(self, impulse: Vector3, worldPoint: Vector3?): ()
     function ApplyForce(self, force: Vector3, worldPoint: Vector3?): ()
+    -- The collider becomes the convex hull of these points (local to the part); nil restores the shape's own.
+    function SetHull(self, points: { Vector3 }?): ()
     function SetMass(self, mass: number): ()
     function SetDamping(self, linear: number, angular: number): ()
     function SetContinuousCollision(self, enabled: boolean): ()
@@ -851,10 +928,31 @@ end
 
 -- A model mesh. One with a skin (rigged in Blender, exported as glTF)
 -- deforms with its joints; an Animator under the same rig poses them.
+-- One cell of a wound sheet on the skin round a vertex.
+export type Wound = {
+    Vertex: number, -- GetClosestSkinVertex
+    Width: number, -- m
+    Height: number?, -- m (default Width)
+    Down: Vector3?, -- GetRestDirection; where the cell's bottom edge points
+    Angle: number?, -- rad, turned about the surface after that
+    Shift: number?, -- m its middle lies down from the vertex
+    Cell: { number }?, -- x, y, width, height on the sheet, 0..1 (default all of it)
+    Amount: number?, -- 0..1
+    Wetness: number?, -- 0..1, how much its glossy parts glisten
+    Relief: number?, -- m of height the sheet's full range stands for (within 8 mm each way)
+    Primitive: number?, -- kept to this primitive; default whatever it reaches
+}
+-- Two image assets of one size. Filter: the light the skin still returns
+-- (alpha: height, half is flat). Flesh: what covers it, premultiplied (alpha:
+-- gloss). Resolution: texels of the part's map, one or one per primitive
+-- (default 2048). No Wounds: only loads the images.
+export type WoundSheet = { Filter: string, Flesh: string, Resolution: (number | { number })?, Wounds: { Wound }? }
+
 declare extern type MeshPart extends PositionalInstance with
     Size: Vector3
     Color: Color3
     CanCollide: boolean
+    FluidCollide: boolean
     BodyMode: BodyMode
     RoughnessOverride: number
     -- Stable project asset ID (.yorkasset sidecar). Assign to swap the mesh.
@@ -868,15 +966,47 @@ declare extern type MeshPart extends PositionalInstance with
     -- A stable vertex index and its deformed world-space position and normal.
     function GetClosestSkinVertex(self, point: Vector3): number?
     function GetSkinVertexWorldPFrame(self, vertex: number): PFrame
+    -- Worn on a body (another skinned MeshPart): takes its pose every frame,
+    -- joint by joint by name; nil stops. Parent it to the body as well, so it
+    -- goes where the body goes.
+    function WearOn(self, body: MeshPart?): ()
+    -- Names of the shapes the mesh can be blended toward (glTF morph targets).
+    function GetMorphNames(self): { string }
+    -- Gives this part a shape of its own: each named morph at its weight, the
+    -- rest at 0, nil the mesh as made. Names it has not got are ignored, so
+    -- one table fits a body and all its clothes. Colliders (GetBoneHull),
+    -- wounds and HideUnder follow the new shape; do it before them, as hidden
+    -- skin, cloth, wounds and hand curls start over. For building a character,
+    -- not for every frame.
+    function SetMorphs(self, weights: { [string]: number }?): ()
+    -- The points whose convex hull is the skin a joint carries (the bind-pose vertices it moves by
+    -- at least minWeight, default 0.5), in the joint's own frame: a collider the shape of the mesh.
+    function GetBoneHull(self, joint: string, minWeight: number?): { Vector3 }
     -- Lays a stain into the part's own stain texture (painted through its
     -- first UV set, so skin, garments and props all take it): a soft,
     -- irregular patch `radius` metres around a world point, of albedo `color`,
     -- adding `amount` (0..1, default 1) coverage and `wetness` (0..1,
     -- default 1). Wet stains glisten, spread through absorbent surfaces and
     -- dry. It stays where it landed as the part moves and deforms.
-    function Stain(self, point: Vector3, radius: number, color: Color3, amount: number?, wetness: number?): ()
+    -- `residue` (0..1, default 1) is how much of its coverage is left once
+    -- dry (water 0: it fades away), `clot` (0..1, default 0) how much it
+    -- darkens and browns while drying (blood), `dryRate` (per second,
+    -- default 0.09) how fast it dries.
+    function Stain(self, point: Vector3, radius: number, color: Color3, amount: number?, wetness: number?, residue: number?, clot: number?, dryRate: number?): ()
     -- Wipes every stain on the part.
     function ClearStains(self): ()
+    -- Lays images on the skin (bruises, cuts, bullet holes), replacing every
+    -- one laid before; nil clears them. They multiply into and cover the
+    -- surface, bend its normals, keep still through every pose, and neither
+    -- dry nor spread (that is Stain, drawn over them). Skinned meshes only.
+    function SetWounds(self, sheet: WoundSheet?): ()
+    -- Which primitive (material) of the mesh a skin vertex is on, from 1.
+    function GetSkinVertexPrimitive(self, vertex: number): number
+    -- Whether a garment covers a skin vertex (HideUnder).
+    function IsSkinVertexHidden(self, vertex: number): boolean
+    -- A World direction as the resting mesh has it at a skin vertex: what a
+    -- wound's Down wants, to hang the way gravity pulled when it was dealt.
+    function GetRestDirection(self, vertex: number, direction: Vector3): Vector3
     -- Edge of the stain texture in texels (512 skinned, 256 otherwise by
     -- default); 0 turns stains off.
     StainResolution: number
@@ -1391,11 +1521,13 @@ type InstanceClasses = {
     Grass: Grass,
     Fluid: Fluid,
     FluidMaterial: FluidMaterial,
+    WaterBody: WaterBody,
     BloomEffect: BloomEffect,
     ExposureEffect: ExposureEffect,
     SunRaysEffect: SunRaysEffect,
     DepthOfFieldEffect: DepthOfFieldEffect,
     MotionBlurEffect: MotionBlurEffect,
+    FilmEffect: FilmEffect,
     AmbientOcclusionEffect: AmbientOcclusionEffect,
     ScreenGui: ScreenGui,
     Frame: Frame,

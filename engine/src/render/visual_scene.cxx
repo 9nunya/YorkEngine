@@ -273,6 +273,7 @@ namespace york::engine {
             renderOrder_.push_back(&instance);
             resolveMaterialName(instance);
             itemByInstance_[&instance] = renderable->visualTransform();
+            itemByInstance_[&instance].motionKey = reinterpret_cast<std::uintptr_t>(&instance);
             // Skin and stain residency emit VisualChanged and move a mesh
             // out of the cached cohort before the next snapshot.
             itemByInstance_[&instance].stableSpatialBounds =
@@ -292,6 +293,7 @@ namespace york::engine {
         resolveMaterialName(instance);
         auto next = found->second.renderable->visualTransform();
         const auto &entry = found->second;
+        next.motionKey = reinterpret_cast<std::uintptr_t>(&instance);
         next.stableSpatialBounds = (entry.part && entry.part->bodyMode() == physics::BodyMode::Static) ||
             (entry.meshPart && entry.meshPart->bodyMode() == physics::BodyMode::Static &&
              !entry.meshPart->skin() && entry.meshPart->stainSurface() == 0);

@@ -11,6 +11,7 @@
 #include "render/render_frame.hxx"
 #include "render/shader.hxx"
 #include "render/stain_atlases.hxx"
+#include "render/wound_atlases.hxx"
 #include "compute/kernels.hxx"
 #include "types/fragment_material_params.hxx"
 #include "util/logger.hxx"
@@ -166,7 +167,63 @@ namespace york::render {
         types::UniformRegistry &uniformRegistry)
         : device_{device}, uniformRegistry_{uniformRegistry}, programSpec_{defaultProgram()} {}
 
-    RenderPipeline::~RenderPipeline() = default;
+    RenderPipeline::~RenderPipeline() {
+        {
+            const std::lock_guard lock{variantMutex_};
+            variantStop_ = true;
+        }
+        variantReady_.notify_all();
+        if (variantThread_.joinable())
+            variantThread_.join();
+    }
+
+    vk::Pipeline RenderPipeline::getMaterialPipeline(const SolidVariant &variant) const {
+        // YORK_MATERIAL_VARIANTS=0 draws everything with the general one.
+        static const bool enabled = [] {
+            const char *value = std::getenv("YORK_MATERIAL_VARIANTS");
+            return value == nullptr || value[0] != '0';
+        }();
+        const vk::Pipeline general = variant.blended ? *transparentPipeline_
+            : variant.cut ? *getPipeline() : *solidPipeline_;
+        if (!enabled || variant.kind > 4)
+            return general;
+        const uint32_t key = variant.kind | (variant.maps & 31u) << 3 | uint32_t{variant.relief} << 8 |
+                             uint32_t{variant.marked} << 9 | uint32_t{variant.lite} << 10 |
+                             uint32_t{variant.cut} << 11 | uint32_t{variant.blended} << 12;
+        if (const VkPipeline built = variants_[key].load(std::memory_order_acquire))
+            return built;
+        if (!variantWanted_[key].exchange(true)) {
+            {
+                const std::lock_guard lock{variantMutex_};
+                variantQueue_.push_back(key);
+            }
+            variantReady_.notify_one();
+        }
+        return general;
+    }
+
+    void RenderPipeline::buildVariants() {
+        for (;;) {
+            uint32_t key;
+            {
+                std::unique_lock lock{variantMutex_};
+                variantReady_.wait(lock, [this] { return variantStop_ || !variantQueue_.empty(); });
+                if (variantStop_)
+                    return;
+                key = variantQueue_.front();
+                variantQueue_.pop_front();
+            }
+            const SolidVariant variant{.kind = key & 7u, .maps = key >> 3 & 31u, .relief = (key >> 8 & 1u) != 0,
+                                       .marked = (key >> 9 & 1u) != 0, .lite = (key >> 10 & 1u) != 0,
+                                       .cut = (key >> 11 & 1u) != 0, .blended = (key >> 12 & 1u) != 0};
+            try {
+                builtVariants_.push_back(buildGraphicsPipeline(programSpec_, *pipelineLayout_, variant.blended, &variant));
+                variants_[key].store(static_cast<VkPipeline>(*builtVariants_.back()), std::memory_order_release);
+            } catch (const std::exception &error) {
+                LOG_WARN("material pipeline {} not built, the general one stays: {}", key, error.what());
+            }
+        }
+    }
 
     void RenderPipeline::setProgram(const ShaderProgramSpec &spec) {
         if (spec.name.empty())
@@ -204,8 +261,12 @@ namespace york::render {
         createDescriptorSetLayout();
         createPipelineLayout();
         createShadowPipeline();
+        createVelocityPipeline();
         createGraphicsPipeline(false);
         createGraphicsPipeline(true);
+        constexpr SolidVariant general{.kind = 99};
+        solidPipeline_ = buildGraphicsPipeline(programSpec_, *pipelineLayout_, false, &general);
+        variantThread_ = std::thread{[this] { buildVariants(); }};
     }
 
     std::span<const ShaderMeta> RenderPipeline::engineShaders() {
@@ -246,11 +307,16 @@ namespace york::render {
             {ShaderStage::Fragment, "dof_blur.frag"},
             {ShaderStage::Fragment, "dof_apply.frag"},
             {ShaderStage::Fragment, "motion_blur.frag"},
+            {ShaderStage::Fragment, "motion_tiles.frag"},
+            {ShaderStage::Vertex, "velocity.vert"},
+            {ShaderStage::Fragment, "velocity.frag"},
             {ShaderStage::Fragment, "gtao.frag"},
             {ShaderStage::Fragment, "ao_apply.frag"},
             {ShaderStage::Fragment, "aa.frag"},
             {ShaderStage::Fragment, "aa_present.frag"},
             {ShaderStage::Fragment, "ssr.frag"},
+            {ShaderStage::Fragment, "ssr_apply.frag"},
+            {ShaderStage::Fragment, "gpu_rating.frag"},
             {ShaderStage::Vertex, "fluid_particle.vert"},
             {ShaderStage::Fragment, "fluid_opaque.frag"},
             {ShaderStage::Fragment, "fluid_surface_depth.frag"},
@@ -269,6 +335,8 @@ namespace york::render {
             {ShaderStage::Vertex, "stain/uv.vert"},
             {ShaderStage::Fragment, "stain/mask.frag"},
             {ShaderStage::Fragment, "stain/splat.frag"},
+            {ShaderStage::Vertex, "stain/wound.vert"},
+            {ShaderStage::Fragment, "stain/wound.frag"},
             };
             for (const ShaderMeta &kernel : compute::kernelShaders())
                 all.push_back(kernel);
@@ -462,7 +530,9 @@ namespace york::render {
         const vk::DescriptorSetLayout setLayout = *descriptorSetLayout_;
         const vk::DescriptorSetLayout materialLayout = *materialDescriptorSetLayout_;
         // Set 2: the part's stain atlas (StainAtlases), read by standard.frag.
-        std::array<vk::DescriptorSetLayout, 3> setLayouts{setLayout, materialLayout, *stainDescriptorSetLayout_};
+        // Set 3: its wounds (WoundAtlases).
+        std::array<vk::DescriptorSetLayout, 4> setLayouts{setLayout, materialLayout, *stainDescriptorSetLayout_,
+                                                          *woundDescriptorSetLayout_};
         // Per-object push constants: the model transform (vertex) and a tint
         // (fragment). Material parameters live in each material's
         // descriptor-backed uniform buffer.
@@ -502,8 +572,9 @@ namespace york::render {
         std::vector<vk::DescriptorSetLayoutBinding> bindings{};
         for (const auto &uniformBuffer : uniformRegistry_.getUniformBuffers()) {
             if (uniformBuffer->meta().binding == shadowSamplerBindingInfo.binding || uniformBuffer->meta().binding == 2 ||
-                uniformBuffer->meta().binding == 3)
-                throw std::logic_error("frame descriptor bindings 1-3 are reserved for the shadow, sky and puddle maps");
+                uniformBuffer->meta().binding == 3 || uniformBuffer->meta().binding == 4 ||
+                uniformBuffer->meta().binding == 5)
+                throw std::logic_error("frame descriptor bindings 1-5 are reserved for the shadow, sky, puddle and lamp shadow maps and the light probes");
             if (std::ranges::any_of(bindings, [&uniformBuffer](const auto &binding) {
                     return binding.binding == uniformBuffer->meta().binding;
                 }))
@@ -535,6 +606,21 @@ namespace york::render {
             .stageFlags = vk::ShaderStageFlagBits::eVertex | vk::ShaderStageFlagBits::eFragment,
         });
 
+        // binding 5: the light probes (light_probes.glsl).
+        bindings.push_back(vk::DescriptorSetLayoutBinding{
+            .binding = 5,
+            .descriptorType = vk::DescriptorType::eCombinedImageSampler,
+            .descriptorCount = 1,
+            .stageFlags = vk::ShaderStageFlagBits::eFragment,
+        });
+        // binding 4: the point and spot lights' shadow atlas (lamp_shadow.glsl).
+        bindings.push_back(vk::DescriptorSetLayoutBinding{
+            .binding = 4,
+            .descriptorType = vk::DescriptorType::eCombinedImageSampler,
+            .descriptorCount = 1,
+            .stageFlags = vk::ShaderStageFlagBits::eFragment,
+        });
+
         const vk::DescriptorSetLayoutCreateInfo layoutInfo{
             .bindingCount = static_cast<uint32_t>(bindings.size()),
             .pBindings = bindings.data()
@@ -557,6 +643,12 @@ namespace york::render {
                 .bindingCount = static_cast<uint32_t>(stainBindings.size()),
                 .pBindings = stainBindings.data(),
             });
+        const auto woundBindings = WoundAtlases::sampleBindings();
+        woundDescriptorSetLayout_ = device_.getDevice().createDescriptorSetLayout(
+            vk::DescriptorSetLayoutCreateInfo{
+                .bindingCount = static_cast<uint32_t>(woundBindings.size()),
+                .pBindings = woundBindings.data(),
+            });
     }
 
     void RenderPipeline::createGraphicsPipeline(const bool alphaBlend) {
@@ -572,7 +664,19 @@ namespace york::render {
     vk::raii::Pipeline RenderPipeline::buildGraphicsPipeline(
         const ShaderProgramSpec &spec,
         const vk::PipelineLayout &layout,
-        const bool alphaBlend) {
+        const bool alphaBlend, const SolidVariant *solid) const {
+        // standard.frag's constants; programs without them ignore them.
+        const std::array<uint32_t, 6> constants = solid == nullptr
+            ? std::array<uint32_t, 6>{}
+            : std::array<uint32_t, 6>{!solid->cut && !solid->blended, solid->kind, solid->marked, solid->maps, solid->relief && !solid->lite,
+                                      solid->lite};
+        std::array<vk::SpecializationMapEntry, 6> entries;
+        for (uint32_t id = 0; id < entries.size(); ++id)
+            entries[id] = {.constantID = id, .offset = id * static_cast<uint32_t>(sizeof(uint32_t)),
+                           .size = sizeof(uint32_t)};
+        const vk::SpecializationInfo solidInfo{
+            .mapEntryCount = static_cast<uint32_t>(entries.size()), .pMapEntries = entries.data(),
+            .dataSize = sizeof(constants), .pData = constants.data()};
         std::vector<vk::PipelineShaderStageCreateInfo> shaderStages;
         shaderStages.reserve(spec.shaders.size());
         for (const auto &shader : spec.shaders) {
@@ -589,6 +693,7 @@ namespace york::render {
                 .stage = stage,
                 .module = compiled->module,
                 .pName = "main",
+                .pSpecializationInfo = solid != nullptr && stage == vk::ShaderStageFlagBits::eFragment ? &solidInfo : nullptr,
             });
         }
         if (shaderStages.empty())
@@ -703,10 +808,71 @@ namespace york::render {
         return device_.getDevice().createGraphicsPipeline(nullptr, createInfo);
     }
 
+    void RenderPipeline::createVelocityPipeline() {
+        const vk::DescriptorSetLayout setLayout = *descriptorSetLayout_;
+        constexpr vk::PushConstantRange push{
+            .stageFlags = vk::ShaderStageFlagBits::eVertex, .offset = 0, .size = 2 * sizeof(glm::mat4)};
+        velocityPipelineLayout_ = device_.getDevice().createPipelineLayout(vk::PipelineLayoutCreateInfo{
+            .setLayoutCount = 1, .pSetLayouts = &setLayout, .pushConstantRangeCount = 1, .pPushConstantRanges = &push});
+
+        const std::array stages{
+            vk::PipelineShaderStageCreateInfo{
+                .stage = vk::ShaderStageFlagBits::eVertex, .module = shaderModule("velocity.vert"), .pName = "main"},
+            vk::PipelineShaderStageCreateInfo{
+                .stage = vk::ShaderStageFlagBits::eFragment, .module = shaderModule("velocity.frag"), .pName = "main"},
+        };
+        const std::array vertexBindings{
+            vk::VertexInputBindingDescription{0, sizeof(types::Vertex), vk::VertexInputRate::eVertex},
+            vk::VertexInputBindingDescription{1, sizeof(types::Vertex), vk::VertexInputRate::eVertex},
+        };
+        const std::array attributes{
+            vk::VertexInputAttributeDescription{0, 0, vk::Format::eR32G32B32Sfloat, offsetof(types::Vertex, position)},
+            vk::VertexInputAttributeDescription{1, 1, vk::Format::eR32G32B32Sfloat, offsetof(types::Vertex, position)},
+        };
+        const vk::PipelineVertexInputStateCreateInfo vertexInput{
+            .vertexBindingDescriptionCount = static_cast<uint32_t>(vertexBindings.size()),
+            .pVertexBindingDescriptions = vertexBindings.data(),
+            .vertexAttributeDescriptionCount = static_cast<uint32_t>(attributes.size()),
+            .pVertexAttributeDescriptions = attributes.data()};
+        constexpr vk::PipelineInputAssemblyStateCreateInfo assembly{.topology = vk::PrimitiveTopology::eTriangleList};
+        constexpr vk::PipelineViewportStateCreateInfo viewport{.viewportCount = 1, .scissorCount = 1};
+        // The same surface drawn again: its transform is multiplied out in
+        // another order than the scene's, so pull it a hair toward the eye.
+        const vk::PipelineRasterizationStateCreateInfo raster{
+            .polygonMode = vk::PolygonMode::eFill, .cullMode = vk::CullModeFlagBits::eNone,
+            .frontFace = vk::FrontFace::eCounterClockwise, .depthBiasEnable = true,
+            .depthBiasConstantFactor = -32.0f, .depthBiasSlopeFactor = -1.0f, .lineWidth = 1.0f};
+        constexpr vk::PipelineMultisampleStateCreateInfo multisample{
+            .rasterizationSamples = vk::SampleCountFlagBits::e1};
+        const vk::PipelineDepthStencilStateCreateInfo depth{
+            .depthTestEnable = true, .depthWriteEnable = false, .depthCompareOp = vk::CompareOp::eLessOrEqual,
+            .minDepthBounds = 0.0f, .maxDepthBounds = 1.0f};
+        const vk::PipelineColorBlendAttachmentState attachment{
+            .blendEnable = false,
+            .colorWriteMask = vk::ColorComponentFlagBits::eR | vk::ColorComponentFlagBits::eG};
+        const vk::PipelineColorBlendStateCreateInfo blend{.attachmentCount = 1, .pAttachments = &attachment};
+        constexpr std::array dynamics{vk::DynamicState::eViewport, vk::DynamicState::eScissor};
+        const vk::PipelineDynamicStateCreateInfo dynamic{
+            .dynamicStateCount = static_cast<uint32_t>(dynamics.size()), .pDynamicStates = dynamics.data()};
+        constexpr vk::Format format = kVelocityFormat;
+        const vk::PipelineRenderingCreateInfo rendering{
+            .colorAttachmentCount = 1, .pColorAttachmentFormats = &format, .depthAttachmentFormat = depthFormat_};
+        velocityPipeline_ = device_.getDevice().createGraphicsPipeline(nullptr, vk::GraphicsPipelineCreateInfo{
+            .pNext = &rendering,
+            .stageCount = static_cast<uint32_t>(stages.size()), .pStages = stages.data(),
+            .pVertexInputState = &vertexInput, .pInputAssemblyState = &assembly, .pViewportState = &viewport,
+            .pRasterizationState = &raster, .pMultisampleState = &multisample, .pDepthStencilState = &depth,
+            .pColorBlendState = &blend, .pDynamicState = &dynamic, .layout = *velocityPipelineLayout_});
+    }
+
     void RenderPipeline::createShadowPipeline() {
         const ShaderProgramSpec program = shadowProgram();
         shadowPipeline_ = buildGraphicsPipeline(program, *shadowPipelineLayout_, false);
         LOG_INFO("created '{}' depth-only pipeline using dynamic rendering", program.name);
+        ShaderProgramSpec solidShadow = program;
+        solidShadow.name = "shadow (solid)";
+        solidShadow.shaders.erase(solidShadow.shaders.begin() + 1, solidShadow.shaders.end());
+        solidShadowPipeline_ = buildGraphicsPipeline(solidShadow, *shadowPipelineLayout_, false);
         // Instanced variants (vegetation): same programs, model per instance.
         ShaderProgramSpec instancedShadow = program;
         instancedShadow.name = "shadow (instanced)";

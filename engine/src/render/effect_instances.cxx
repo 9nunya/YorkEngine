@@ -67,4 +67,18 @@ namespace york::engine {
     MotionBlurEffectInstance::MotionBlurEffectInstance(std::string name) : PostEffectInstance{std::move(name)} {}
     void MotionBlurEffectInstance::setShutter(const float value) { shutter_ = checked(value, 0.0f, 1.0f, "Shutter"); }
     void MotionBlurEffectInstance::apply(render::PostProcessSettings &settings) const { settings.motionBlur = shutter_; }
+
+    FilmEffectInstance::FilmEffectInstance(std::string name) : PostEffectInstance{std::move(name)} {}
+    void FilmEffectInstance::setStrength(const float value) { strength_ = checked(value, 0.0f, 1.0f, "Strength"); }
+    void FilmEffectInstance::setContrast(const float value) { contrast_ = checked(value, 0.5f, 2.0f, "Contrast"); }
+    void FilmEffectInstance::setSaturation(const float value) { saturation_ = checked(value, 0.0f, 2.0f, "Saturation"); }
+    void FilmEffectInstance::setWarmth(const float value) { warmth_ = checked(value, -1.0f, 1.0f, "Warmth"); }
+    void FilmEffectInstance::setGrain(const float value) { grain_ = checked(value, 0.0f, 1.0f, "Grain"); }
+    void FilmEffectInstance::apply(render::PostProcessSettings &settings) const {
+        settings.filmStrength = strength_;
+        settings.filmContrast = contrast_;
+        settings.filmSaturation = saturation_;
+        settings.filmWarmth = warmth_;
+        settings.filmGrain = grain_;
+    }
 }

@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <cstdlib>
@@ -7,6 +8,7 @@
 #include <optional>
 #include <string_view>
 #include <cmath>
+#include <cstring>
 #include <iostream>
 #include <memory>
 #include <stdexcept>
@@ -402,6 +404,66 @@ namespace {
               "an Animator under the MeshPart itself drives its joints");
     }
 
+    // Interleaved edits and parent-chain reads give what a fresh full evaluation gives, bit for bit.
+    void testIncrementalJointMatrices() {
+        types::SkinData skin;
+        skin.name = "Chain";
+        skin.skeletonRoot = glm::mat4_cast(glm::angleAxis(0.3f, glm::vec3{0, 1, 0}));
+        constexpr int kJoints = 24;
+        for (int i = 0; i < kJoints; ++i) {
+            decltype(skin.joints)::value_type joint;
+            joint.name = "J" + std::to_string(i);
+            if (i > 0) joint.parent = static_cast<std::uint32_t>((i - 1) / 2); // a binary tree
+            joint.translation = {0.1f * static_cast<float>(i), 0.5f, 0};
+            joint.inverseBind = glm::mat4{1.0f};
+            skin.joints.push_back(joint);
+        }
+        auto source = std::make_shared<SkinnedMeshSource>();
+        source->skeleton = std::make_shared<const Skeleton>(skin);
+        source->vertices = {types::Vertex{{0, 0, 0}, {0, 0, 1}, {0, 0}, {1, 0, 0, 1}}};
+        source->influences = {{.joints = {0, 0, 0, 0}, .weights = {1, 0, 0, 0}}};
+        MeshPartInstance mesh{render::MeshId{1}, "Chain"};
+        mesh.setSkin(source);
+        std::uint32_t state = 12345;
+        const auto next = [&state] { state = state * 1664525u + 1013904223u; return (state >> 8) & 0xffff; };
+        std::vector<JointTransform> locals = source->skeleton->restPose();
+        std::vector<glm::mat4> fresh(kJoints);
+        int reads = 0;
+        for (int step = 0; step < 4000; ++step) {
+            const std::uint32_t edited = next() % kJoints;
+            JointTransform local = locals[edited];
+            local.rotation = glm::angleAxis(static_cast<float>(next() % 628) * 0.01f, glm::vec3{0, 0, 1});
+            local.translation.y += static_cast<float>(next() % 5) * 0.01f;
+            mesh.setJointLocal(edited, local);
+            locals[edited] = local;
+            if (next() % 7 == 0) {
+                mesh.resetPose();
+                locals = source->skeleton->restPose();
+            }
+            // A partial read must leave the other dirty joints pending, not stale.
+            const int reading = 1 + static_cast<int>(next() % 3);
+            for (int r = 0; r < reading; ++r) {
+                const std::uint32_t joint = next() % kJoints;
+                source->skeleton->modelMatrices(locals, fresh);
+                const glm::mat4 got = mesh.jointModelMatrix(joint);
+                if (std::memcmp(&got, &fresh[joint], sizeof got) != 0)
+                    throw std::runtime_error("partial joint matrix differs from a fresh evaluation at step " + std::to_string(step));
+                ++reads;
+            }
+            if (step % 50 == 0) {
+                // Skinning pulls every matrix current.
+                (void)mesh.visualTransform();
+                source->skeleton->modelMatrices(locals, fresh);
+                for (std::uint32_t joint = 0; joint < kJoints; ++joint) {
+                    const glm::mat4 got = mesh.jointModelMatrix(joint);
+                    if (std::memcmp(&got, &fresh[joint], sizeof got) != 0)
+                        throw std::runtime_error("bulk joint matrix differs from a fresh evaluation at step " + std::to_string(step));
+                }
+            }
+        }
+        std::cout << "incremental joint matrices: " << reads << " partial reads equal fresh evaluation\n";
+    }
+
     // A three-joint arm under a rotated Armature, bound at rest (inverse
     // binds are the exact inverses of the rest globals): rest must give the
     // bind pose back, and bending the elbow must move only the forearm.
@@ -430,6 +492,7 @@ namespace {
             return types::Vertex{p, {0, 0, 1}, {0, 0}, {1, 0, 0, 1}};
         };
         source->vertices = {vertex({1, 2, 3}), vertex({-2, 0.5f, 4}), vertex({0.25f, -1, 0})};
+        source->indices = {0, 1, 2};
         source->influences = {
             {.joints = {0, 0, 0, 0}, .weights = {1, 0, 0, 0}},
             {.joints = {1, 0, 0, 0}, .weights = {0.5f, 0.5f, 0, 0}},
@@ -479,6 +542,28 @@ namespace {
         mesh.setStainResolution(0);
         mesh.stain(point, 0.05f, {0.4f, 0.02f, 0.03f});
         check(mesh.pendingStains().empty(), "StainResolution 0 turns stains off");
+
+        // Wounds are laid on the resting shape, whatever the pose.
+        {
+            const auto sheet = std::make_shared<const render::WoundSheet>();
+            const MeshPartInstance::Wound wound{.vertex = 0, .size = {0.1f, 0.2f}, .relief = 0.004f};
+            const std::array resolution{256u};
+            mesh.setWounds(sheet, {&wound, 1}, resolution);
+            const auto first = mesh.visualTransform().wounds;
+            check(first && first->surfaces.size() == 1 && first->surfaces[0].marks.size() == 1 && !first->surfaces[0].indices.empty(),
+                  "a wound marks the triangles round it");
+            const render::WoundMark &mark = first->surfaces[0].marks[0];
+            check(near(mark.centre, source->vertices[0].position * mesh.size(), 1.0e-4f), "it is centred on the resting vertex: " + str(mark.centre));
+            check(std::abs(glm::dot(mark.across, mark.down)) < 1.0e-4f && std::abs(glm::length(mark.down) - 1.0f) < 1.0e-4f, "its axes are square");
+            mesh.setWounds(sheet, {&wound, 1}, resolution);
+            check(mesh.wounds()->revision > first->revision && mesh.wounds()->surface == first->surface, "a change is a new revision");
+            bool refused = false;
+            const MeshPartInstance::Wound outside{.vertex = 1u << 30, .size = {0.1f, 0.1f}};
+            try { mesh.setWounds(sheet, {&outside, 1}, resolution); } catch (const std::out_of_range &) { refused = true; }
+            check(refused, "a vertex the mesh has not got is refused");
+            mesh.setWounds(nullptr, {}, resolution);
+            check(!mesh.visualTransform().wounds, "no sheet clears them");
+        }
         mesh.resetPose();
         mesh.updateSkinning();
 
@@ -494,6 +579,7 @@ namespace {
         const std::size_t hidden = mesh.hideUnder(garment, 0.05f);
         mesh.updateSkinning();
         const auto &colors = mesh.visualTransform().deformedVertices;
+        check(mesh.skinVertexHidden(0) && !mesh.skinVertexHidden(1) && !mesh.skinVertexHidden(1u << 30), "hidden skin can be asked for by vertex");
         check(hidden == 1 && mesh.hiddenVertexCount() == 1, "a garment hides exactly the skin it covers: " +
               std::to_string(hidden));
         check(colors[0].color.a < 0.0f && colors[1].color.a > 0.0f && colors[2].color.a > 0.0f,
@@ -806,6 +892,86 @@ namespace {
         MeshPartInstance body{render::MeshId{2}, "Plain"};
         body.setSkin(plain);
         check(!body.enableCloth() && !body.clothEnabled(), "a mesh without max distances is not cloth");
+    }
+
+    // Two quads folded along a UV seam: the seam's vertices are split in two.
+    std::shared_ptr<SkinnedMeshSource> morphSheet() {
+        types::SkinData skin;
+        skin.joints.push_back({.name = "Root"});
+        auto source = std::make_shared<SkinnedMeshSource>();
+        source->skeleton = std::make_shared<const Skeleton>(skin);
+        const glm::vec4 tangent{1, 0, 0, 1};
+        for (const glm::vec3 p : {glm::vec3{0, 0, 0}, {1, 0, 0}, {1, 1, 0}, {0, 1, 0}, // left quad
+                                  {1, 0, 0}, {2, 0, 0}, {2, 1, 0}, {1, 1, 0}})         // right quad
+            source->vertices.emplace_back(p, glm::vec3{0, 0, 1}, glm::vec2{0}, tangent);
+        source->influences.assign(8, {.joints = {0, 0, 0, 0}, .weights = {1, 0, 0, 0}});
+        source->indices = {0, 1, 2, 0, 2, 3, 4, 5, 6, 4, 6, 7};
+        source->morphs = std::make_shared<const std::vector<types::MorphTargetData>>(std::vector<types::MorphTargetData>{
+            {"ridge", {1, 2, 4, 7}, std::vector<glm::vec3>(4, {0, 0, 0.5f})},
+            {"tall", {2, 3, 6, 7}, std::vector<glm::vec3>(4, {0, 1, 0})}});
+        return source;
+    }
+
+    void testMorphs() {
+        const auto source = morphSheet();
+        MeshPartInstance mesh{render::MeshId{1}, "Face"}, other{render::MeshId{1}, "Other"};
+        mesh.setSkin(source);
+        other.setSkin(source);
+        JointTransform moved = mesh.jointLocal(0);
+        moved.translation = {5, 0, 0};
+        mesh.setJointLocal(0, moved);
+        const std::vector<std::pair<std::string, float>> weights{{"ridge", 0.5f}, {"tall", 1.0f}, {"no such morph", 1.0f}};
+        mesh.setMorphs(weights);
+        const auto shape = [](MeshPartInstance &part) { part.updateSkinning(); return part.visualTransform().deformedVertices; };
+        check(near(shape(mesh)[2].position, {6, 2, 0.25f}), "morphs add up, under the pose the part had: " + str(shape(mesh)[2].position));
+        check(near(shape(other)[2].position, {1, 1, 0}) && near(source->vertices[2].position, {1, 1, 0}),
+              "another part with the same mesh keeps its shape");
+        const glm::vec3 left = shape(mesh)[1].normal, right = shape(mesh)[4].normal;
+        check(near(left, right, 1.0e-5f), "a UV seam stays smooth: " + str(left) + " " + str(right));
+        check(shape(mesh)[0].normal.x < -0.1f && shape(mesh)[5].normal.x > 0.1f, "normals turn with the surface");
+        const glm::vec4 tangent = shape(mesh)[0].tangent;
+        check(std::abs(glm::dot(glm::vec3{tangent}, shape(mesh)[0].normal)) < 1.0e-4f && tangent.w == 1.0f, "tangents stay square to them");
+        check(mesh.boneHullPoints(0).size() >= 4 && std::ranges::any_of(mesh.boneHullPoints(0), [](const glm::vec3 p) { return p.y > 1.9f; }),
+              "colliders are built from the new shape");
+        mesh.setMorphs(std::vector<std::pair<std::string, float>>{{"tall", 1.0f}});
+        check(near(shape(mesh)[2].position, {6, 2, 0}), "weights replace the last ones, never pile up");
+        mesh.setMorphs({});
+        check(near(shape(mesh)[2].position, {6, 1, 0}) && mesh.skin() == source, "no weights restore the mesh");
+        bool refused = false;
+        try { mesh.setMorphs(std::vector<std::pair<std::string, float>>{{"tall", std::nanf("")}}); }
+        catch (const std::invalid_argument &) { refused = true; }
+        check(refused && near(shape(mesh)[2].position, {6, 1, 0}), "a weight that is not a number is refused");
+
+        // Worn on a body, a part takes its pose, whichever of the two goes first.
+        {
+            auto body = std::make_unique<MeshPartInstance>(render::MeshId{1}, "Body");
+            body->setSkin(source);
+            MeshPartInstance shirt{render::MeshId{2}, "Shirt"};
+            shirt.setSkin(morphSheet());
+            shirt.wearOn(body.get());
+            body->setJointLocal(0, moved);
+            shirt.adoptPose();
+            check(near(shape(shirt)[0].position, {5, 0, 0}), "a garment takes its body's pose");
+            shirt.setMorphs(weights);
+            shirt.adoptPose();
+            check(near(shape(shirt)[2].position, {6, 2, 0.25f}), "and keeps to it when reshaped");
+            { MeshPartInstance hat{render::MeshId{3}, "Hat"}; hat.setSkin(source); hat.wearOn(body.get()); }
+            bool looped = false;
+            try { body->wearOn(&shirt); } catch (const std::invalid_argument &) { looped = true; }
+            check(looped, "two parts cannot wear each other");
+            body.reset();
+            shirt.adoptPose();
+            check(shirt.wornOn() == nullptr && near(shape(shirt)[0].position, {5, 0, 0}), "a garment outlives its body");
+        }
+
+        types::VisualAssetBundle bundle;
+        bundle.meshes.emplace_back();
+        bundle.meshes[0].vertices = source->vertices;
+        bundle.meshes[0].morphs = *source->morphs;
+        const auto back = pack::readBundle(pack::cookBundle(bundle));
+        check(back.meshes[0].morphs.size() == 2 && back.meshes[0].morphs[1].name == "tall" &&
+              back.meshes[0].morphs[1].vertices == bundle.meshes[0].morphs[1].vertices &&
+              back.meshes[0].morphs[1].offsets == bundle.meshes[0].morphs[1].offsets, "morphs survive packing");
     }
 
     void testCookRoundTrip(const types::VisualAssetBundle &bundle) {
@@ -1565,11 +1731,13 @@ int main(int argc, char **argv) {
         testCamera();
         testSinkChanges();
         testBindPose();
+        testIncrementalJointMatrices();
         testIncrementalDrawPackets();
         testDrawPacketListenerLifetime();
         testStains();
         testHandCurl();
         testCloth();
+        testMorphs();
         const types::VisualAssetBundle bundle = assets::GltfImporter{}.load(YORK_ANIMATION_TEST_DATA "/simple_skin.gltf");
         testSkinning(bundle);
         testAnimatorOnMesh(bundle);

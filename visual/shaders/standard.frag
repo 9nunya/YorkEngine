@@ -5,7 +5,6 @@ layout(location = 1) in vec2 vUv1;
 layout(location = 2) in vec3 vNormalWorld;
 layout(location = 3) in vec4 vTangentWorld;
 layout(location = 4) in vec3 vWorldPosition;
-layout(location = 5) in vec4 vLightSpacePos;
 layout(location = 6) in vec4 vColor;
 layout(location = 7) flat in float vRoughnessOverride;
 layout(location = 8) in vec2 vMetricUv;
@@ -18,6 +17,18 @@ layout(set = 0, binding = 1) uniform sampler2D shadowMap;
 layout(set = 0, binding = 2) uniform sampler2D skyMap;
 
 #include "lighting.glsl"
+#include "light_probes.glsl"
+
+// Set for draws that can have no holes (RenderPipeline::getSolidPipeline).
+// A shader that may discard makes a tile-based GPU shade every surface behind
+// the one in front; without it only the nearest is.
+layout(constant_id = 0) const bool kSolid = false;
+// What a draw's material uses, so its pipeline carries nothing else
+// (RenderPipeline::getMaterialPipeline). The defaults leave it to the material.
+layout(constant_id = 1) const uint kKind = 99u;   // material.unlit
+layout(constant_id = 2) const bool kMarked = true; // stains or wounds
+layout(constant_id = 3) const uint kMaps = 31u;   // which maps it has, by binding
+layout(constant_id = 4) const bool kRelief = true; // parallax
 
 layout(set = 1, binding = 0) uniform sampler2D baseColorMap;
 layout(set = 1, binding = 1) uniform sampler2D metallicRoughnessMap;
@@ -53,10 +64,16 @@ layout(set = 1, binding = 5, std140) uniform MaterialParams {
 layout(push_constant) uniform ObjectTransform {
     mat4 model;
     vec4 color;  // per-object tint
-    vec4 params; // x roughness override, y stain absorbency (MeshParts; other draws have no stain)
+    vec4 params; // x roughness override, y stain absorbency (MeshParts; other draws have no stain), z bit 0 open water,
+                 // bits 1-16 the lights that do not reach it, w 1 = scenery that stays put
 } objectTransform;
 
+uint materialKind() {
+    return kKind == 99u ? material.unlit : kKind;
+}
+
 #include "stain.glsl"
+#include "wounds.glsl"
 
 layout(location = 0) out vec4 fragColor;
 // The image-lit (ambient) part of fragColor, for ambient occlusion to take
@@ -130,6 +147,46 @@ vec2 rainRipples(vec2 p, float time, float rain) {
         slope += dprofile * amplitude * (d / max(dist, 1.0e-4)) * 26.0 * scale * 0.0035;
     }
     return slope;
+}
+
+// Rain on scenery (ubo.weather). Damp, porous ground darkens and turns
+// glossier; with more water it stands in the low places as puddles, mirror
+// flat but for the drops landing in them. What the sky cannot reach stays
+// dry: the baked occlusion says how much of it a point sees.
+// `flatNormal` is the surface without its fine relief. Returns how much of
+// the point is standing water.
+float applyWetness(vec3 position, vec3 flatNormal, float occlusion, inout vec3 albedo, inout float roughness,
+                   inout float metallic, inout vec3 normal) {
+    float wet = ubo.weather.x * smoothstep(0.02, 0.16, occlusion);
+    if (wet <= 0.0)
+        return 0.0;
+    // Rain falls down: walls get what runs and splashes on them.
+    float up = clamp(flatNormal.y, 0.0, 1.0);
+    float soak = wet * mix(0.35, 1.0, smoothstep(0.1, 0.7, up));
+    // Smooth materials (paint, glass, metal) take no water in.
+    float porous = clamp((roughness - 0.35) / 0.4, 0.0, 1.0) * (1.0 - metallic);
+    albedo *= mix(1.0, 0.5, porous * soak);
+    // The film over the ground is uneven: matte and shiny patches.
+    float film = valueNoise(position.xz * 1.7) * 0.6 + valueNoise(position.xz * 6.3) * 0.4;
+    roughness = mix(roughness, mix(0.6, 0.3, film), soak * 0.85);
+    normal = normalize(mix(normal, flatNormal, 0.35 * soak));
+
+    float level = smoothstep(0.985, 0.998, up);
+    if (level <= 0.0)
+        return 0.0;
+    float hollow = valueNoise(position.xz * 0.42 + 11.3) * 0.62 + valueNoise(position.xz * 1.35 + 4.1) * 0.28
+                 + valueNoise(position.xz * 5.1) * 0.10;
+    float edge = mix(0.95, 0.5, wet);
+    float puddle = level * smoothstep(edge, edge + 0.07, hollow) * smoothstep(0.1, 0.4, wet);
+    if (puddle > 0.0) {
+        vec2 slope = ubo.weather.y > 0.0 ? rainRipples(position.xz, ubo.weather.z, ubo.weather.y) : vec2(0.0);
+        vec3 water = normalize(vec3(-slope.x, 1.0, -slope.y));
+        albedo *= mix(1.0, 0.6, puddle);
+        roughness = mix(roughness, 0.045, puddle);
+        metallic *= 1.0 - puddle;
+        normal = normalize(mix(normal, water, puddle));
+    }
+    return puddle;
 }
 
 vec2 selectedUv(uint setIndex) {
@@ -390,7 +447,7 @@ void main() {
     float translucency = 0.0;
     vec3 emissive = vec3(0.0);
     bool skin = false;
-    if (material.unlit == 4u) {
+    if (materialKind() == 4u) {
         // A Terrain's layered ground.
         vec3 groundAlbedo, groundNormal;
         terrainSurface(N, groundAlbedo, groundNormal, roughness, occlusion);
@@ -417,50 +474,60 @@ void main() {
     // map's alpha, moves every map's lookup so relief self-occludes.
     vec2 normalUv = transformedUv(selectedUv(material.textureTexCoordSets0.z), material.normalTransform);
     vec2 shift = vec2(0.0);
-    if (material.emissiveFactor.w > 0.0)
+    if (kRelief && material.emissiveFactor.w > 0.0)
         shift = parallaxShift(normalUv, normalize(ubo.cameraPosition.xyz - vWorldPosition), T, B, N,
                               material.emissiveFactor.w);
 
     vec2 baseColorUv = transformedUv(selectedUv(material.textureTexCoordSets0.x), material.baseColorTransform) + shift;
-    baseColor = texture(baseColorMap, baseColorUv) * material.baseColorFactor * objectTransform.color * vColor;
+    baseColor = ((kMaps & 1u) != 0u ? texture(baseColorMap, baseColorUv) : vec4(1.0)) * material.baseColorFactor * objectTransform.color * vColor;
     // Averaged mips lose cut-out coverage (needles and leaves thin away
     // with distance); scaling alpha by the mip level keeps it.
     // Skin a garment covers carries a negative vertex alpha (MeshPart
     // HideUnder): cut halfway between covered and uncovered vertices, under
     // the garment's edge. Tested together with the alpha cut-out, after the
     // texture lookups (a separate early discard blew the HDR image out).
-    if (vColor.a < 0.0 || (material.alphaMode == 1u &&
-        baseColor.a * (1.0 + max(textureQueryLod(baseColorMap, baseColorUv).x, 0.0) * 0.25) < material.alphaCutoff))
+    if (!kSolid && (vColor.a < 0.0 || (material.alphaMode == 1u &&
+        baseColor.a * (1.0 + max(textureQueryLod(baseColorMap, baseColorUv).x, 0.0) * 0.25) < material.alphaCutoff)))
         discard;
 
-    vec3 tangentNormal = texture(normalMap, normalUv + shift).xyz * 2.0 - 1.0;
-    tangentNormal.xy *= material.normalScale;
     // The surface before its fine relief (skin's scattered light sees this).
     smoothN = N;
-    N = normalize(mat3(T, B, N) * tangentNormal);
+    if ((kMaps & 4u) != 0u) {
+        vec3 tangentNormal = texture(normalMap, normalUv + shift).xyz * 2.0 - 1.0;
+        tangentNormal.xy *= material.normalScale;
+        N = normalize(mat3(T, B, N) * tangentNormal);
+    }
 
-    vec4 metallicRoughness = texture(metallicRoughnessMap, transformedUv(
-        selectedUv(material.textureTexCoordSets0.y), material.metallicRoughnessTransform) + shift);
+    vec4 metallicRoughness = vec4(1.0);
+    if ((kMaps & 2u) != 0u)
+        metallicRoughness = texture(metallicRoughnessMap, transformedUv(
+            selectedUv(material.textureTexCoordSets0.y), material.metallicRoughnessTransform) + shift);
     metallic = clamp(material.metallicFactor * metallicRoughness.b, 0.0, 1.0);
     roughness = clamp(vRoughnessOverride >= 0.0 ? vRoughnessOverride : material.roughnessFactor * metallicRoughness.g, 0.04, 1.0);
-    vec4 occlusionSample = texture(occlusionMap, transformedUv(
-        selectedUv(material.textureTexCoordSets0.w), material.occlusionTransform) + shift);
+    vec4 occlusionSample = vec4(1.0);
+    if ((kMaps & 8u) != 0u)
+        occlusionSample = texture(occlusionMap, transformedUv(
+            selectedUv(material.textureTexCoordSets0.w), material.occlusionTransform) + shift);
     occlusion = mix(1.0, occlusionSample.r, clamp(material.occlusionStrength, 0.0, 1.0));
     // Skin: light scatters under the surface. Its occlusion map's G (flag
     // bit 1) says how thin it is: ears, fingers and nostrils glow red when
     // lit from behind.
-    skin = material.unlit == 3u;
+    skin = materialKind() == 3u;
     translucency = skin
         ? ((material.textureTexCoordSets1.w & 2u) != 0u ? occlusionSample.g : 0.0)
         : 0.0;
-    emissive = texture(emissiveMap, transformedUv(
-        selectedUv(material.textureTexCoordSets1.x), material.emissiveTransform) + shift).rgb * material.emissiveFactor.rgb;
+    if ((kMaps & 16u) != 0u)
+        emissive = texture(emissiveMap, transformedUv(
+            selectedUv(material.textureTexCoordSets1.x), material.emissiveTransform) + shift).rgb * material.emissiveFactor.rgb;
 
     }
 
-    applyStain(vUv0, objectTransform.params.y, baseColor.rgb, roughness);
+    if (kMarked) {
+        applyWounds(vUv0, vWorldPosition, baseColor.rgb, roughness, N, occlusion);
+        applyStain(vUv0, objectTransform.params.y, baseColor.rgb, roughness);
+    }
 
-    if (material.unlit == 1u) {
+    if (materialKind() == 1u) {
         // Linear HDR radiance; exposure and tonemapping happen in the post pass.
         fragColor = vec4(baseColor.rgb + emissive, baseColor.a);
         ambientColor = vec4(0.0);
@@ -470,10 +537,16 @@ void main() {
         return;
     }
 
+    // Only scenery holds water: a moving part would swim through the pattern.
+    float puddle = objectTransform.params.w > 0.5
+        ? applyWetness(vWorldPosition, normalize(vNormalWorld) * (gl_FrontFacing ? 1.0 : -1.0), occlusion,
+                       baseColor.rgb, roughness, metallic, N)
+        : 0.0;
+
     vec3 V = normalize(ubo.cameraPosition.xyz - vWorldPosition);
     float nDotV = max(dot(N, V), 0.0);
     // Skin reflects a little less than most dielectrics (index ~1.4).
-    vec3 f0 = skin ? vec3(0.028) : mix(vec3(0.04), baseColor.rgb, metallic);
+    vec3 f0 = skin ? vec3(0.028) : mix(vec3(mix(0.04, 0.02, puddle)), baseColor.rgb, metallic);
     // Red light travels furthest under skin before it comes back out, blue
     // the least: per channel, the diffuse sees a blurrier surface and wraps
     // further past the terminator, and shadow edges bleed red.
@@ -486,7 +559,26 @@ void main() {
         skinNb = normalize(mix(N, smoothN, kSkinBlur.b));
     }
     vec3 directLighting = vec3(0.0);
-    for (uint index = 0u; index < ubo.counts.x; ++index) {
+    bool foliage = materialKind() == 2u;
+    // What every light of this pixel shares.
+    float geometryK = (roughness + 1.0) * (roughness + 1.0) / 8.0;
+    float maskingV = nDotV > 1.0e-4 ? 0.25 / (nDotV * (1.0 - geometryK) + geometryK) : 0.0;
+    vec3 diffuseColor = baseColor.rgb * (1.0 - metallic) / kPi;
+    // Light this weak cannot be told from none. Not on a mirror, where a far
+    // lamp is still a bright spot.
+    float faint = roughness > 0.25 ? uintBitsToFloat(ubo.counts.z) : 0.0;
+    // The sun's shadow comes first, on its own: with it and the lamps' in one
+    // loop the shader needs far more registers and runs at half the speed.
+    float sunVisibility = 1.0;
+    if (ubo.counts.y != 0u) {
+        float facing = dot(N, ubo.lights[ubo.counts.y - 1u].directionRange.xyz);
+        if (facing > 0.0 || foliage || skin)
+            sunVisibility = sampleShadow(vWorldPosition, abs(facing), facing < 0.0 ? -N : N);
+    }
+    // Bits of the lights that can reach this object.
+    uint reaching = ((1u << ubo.counts.x) - 1u) & ~(uint(max(objectTransform.params.z, 0.0) + 0.5) >> 1);
+    for (; reaching != 0u; reaching &= reaching - 1u) {
+        uint index = uint(findLSB(reaching));
         LightData light = ubo.lights[index];
         vec3 L;
         float attenuation;
@@ -495,14 +587,19 @@ void main() {
 
         float rawNDotL = dot(N, L);
         float nDotL = max(rawNDotL, 0.0);
-        bool shadowLight = isShadowLight(index);
-        bool foliage = material.unlit == 2u;
         if (nDotL <= 0.0 && !foliage && !skin)
+            continue;
+        vec3 radiance = light.colorIntensity.rgb * light.colorIntensity.a * attenuation;
+        if (max(radiance.r, max(radiance.g, radiance.b)) * (foliage || skin ? 1.0 : nDotL) <= faint)
             continue;
         // One shadow lookup serves both the lit face and, for foliage, the
         // light through it. It leans toward the light, off whichever face
         // the light is on, so a leaf never shadows itself.
-        float visibility = shadowLight ? sampleShadow(vWorldPosition, abs(rawNDotL), rawNDotL < 0.0 ? -N : N) : 1.0;
+        float visibility = isShadowLight(index) ? sunVisibility
+            : light.spotAndShadow.w > 0.5
+            ? kLite ? lampShadowHard(light, vWorldPosition, rawNDotL < 0.0 ? -N : N, abs(rawNDotL))
+            : lampShadow(light, vWorldPosition, rawNDotL < 0.0 ? -N : N, abs(rawNDotL), shadowNoise() * 6.2831853)
+            : 1.0;
         // Thin double-sided surfaces (leaves, needles, grass blades) let
         // light through: lit from behind they glow with their own colour,
         // most of all looking toward the light.
@@ -512,13 +609,11 @@ void main() {
             float back = max(-rawNDotL, 0.0);
             float forward = pow(clamp(dot(V, -L), 0.0, 1.0), 8.0);
             float transmission = back * 0.3 + forward * 0.5 + 0.08;
-            vec3 radianceThrough = light.colorIntensity.rgb * light.colorIntensity.a * attenuation;
             // Light through a leaf is filtered by it twice over: deeper and
             // more saturated than its surface colour.
-            directLighting += baseColor.rgb * baseColor.rgb * radianceThrough * transmission * visibility / kPi;
+            directLighting += baseColor.rgb * baseColor.rgb * radiance * transmission * visibility / kPi;
         }
         if (skin) {
-            vec3 radiance = light.colorIntensity.rgb * light.colorIntensity.a * attenuation;
             vec3 nDotLc = vec3(dot(skinNr, L), dot(skinNg, L), dot(skinNb, L));
             vec3 wrapped = clamp((nDotLc + kSkinWrap) / (1.0 + kSkinWrap), 0.0, 1.0);
             vec3 shadowC = pow(vec3(max(visibility, 0.0)), vec3(0.55, 0.85, 1.0));
@@ -544,21 +639,26 @@ void main() {
             continue;
         vec3 H = normalize(V + L);
         float nDotH = max(dot(N, H), 0.0);
-        float hDotV = max(dot(H, V), 0.0);
-        vec3 F = fresnelSchlick(hDotV, f0);
-        float D = distributionGgx(nDotH, roughness);
-        float G = geometrySchlickGgx(nDotV, roughness) * geometrySchlickGgx(nDotL, roughness);
-        vec3 specular = D * G * F / max(4.0 * nDotV * nDotL, 1.0e-5);
-        vec3 diffuseWeight = (vec3(1.0) - F) * (1.0 - metallic);
-        vec3 diffuse = diffuseWeight * baseColor.rgb / kPi;
-
-        vec3 radiance = light.colorIntensity.rgb * light.colorIntensity.a * attenuation;
-        directLighting += (diffuse + specular) * radiance * nDotL * visibility;
+        vec3 F = fresnelSchlick(max(dot(H, V), 0.0), f0);
+        // Specular times nDotL: Smith's two masking terms with the cosines
+        // of the denominator divided out.
+        float specular = distributionGgx(nDotH, roughness) * maskingV * nDotL /
+                         (nDotL * (1.0 - geometryK) + geometryK);
+        directLighting += ((vec3(1.0) - F) * diffuseColor * nDotL + F * specular) * radiance * visibility;
     }
 
     vec3 ambient = ubo.ambientColor.rgb * baseColor.rgb * (1.0 - metallic) * occlusion;
-    // The share of the sky's specular light this pixel already reflects;
-    // the screen-space reflections replace exactly this much of it.
+    if (ubo.probeOrigin.w > 0.0) {
+        // Not dimmed by the baked occlusion: that is how much sky gets in,
+        // and a cellar sees none of it but all of its own lamps.
+        vec3 mirrored;
+        vec3 bounced = bouncedLight(vWorldPosition, skin ? skinNg : N, reflect(-V, N), mirrored);
+        vec2 gloss = environmentBrdf(roughness, nDotV);
+        ambient += bounced / kPi * baseColor.rgb * (1.0 - metallic)
+                 + mirrored / kPi * (f0 * gloss.x + gloss.y) * roughness;
+    }
+    // The share of what a mirror here would show that this pixel reflects,
+    // for the screen-space reflections.
     float reflectionShare = 0.0;
     if (ubo.atmosphere.w > 0.0) {
         // Image lighting from the sky: a coarse mip approximates the
@@ -567,6 +667,10 @@ void main() {
         float maxMip = float(textureQueryLevels(skyMap) - 1);
         vec3 irradiance = textureLod(skyMap, skyMapUv(skin ? skinNg : N), max(maxMip - 1.0, 0.0)).rgb * kPi;
         vec3 R = reflect(-V, N);
+        // Open water reflects the sky only: a steep wave's reflection would
+        // dip below the horizon, where the sky model paints ground.
+        if ((uint(max(objectTransform.params.z, 0.0) + 0.5) & 1u) != 0u)
+            R.y = abs(R.y);
         vec3 prefiltered = textureLod(skyMap, skyMapUv(R), roughness * max(maxMip - 1.0, 0.0)).rgb;
         vec2 brdf = environmentBrdf(roughness, nDotV);
         float horizon = clamp(1.0 + dot(R, N), 0.0, 1.0);
@@ -576,13 +680,16 @@ void main() {
         // One scalar channel holds the share, so the per-channel F term is
         // taken at its luminance (nearly constant for dielectrics).
         float reflectance = dot(f0 * brdf.x + brdf.y, vec3(0.2126, 0.7152, 0.0722));
-        reflectionShare = occlusion * max(reflectance, 0.0) * horizon * horizon;
+        reflectionShare = max(reflectance, 0.0) * horizon * horizon;
     }
     vec3 color = ambient + directLighting + emissive;
     // Linear HDR radiance; exposure and tonemapping happen in the post pass.
     fragColor = vec4(max(color, vec3(0.0)), baseColor.a);
     ambientColor = vec4(max(ambient, vec3(0.0)), 1.0);
     // The surface as screen-space reflections see it: rg the world normal
-    // (octahedral), b roughness, a the share of sky light it reflects.
-    surfaceOut = vec4(octEncode(N), roughness, reflectionShare);
+    // (octahedral), b the occlusion its sky light was dimmed by in 15 steps
+    // plus its roughness (times 0.96, so it never reaches the next step), a
+    // the share of a reflected ray's light it sends to the eye.
+    surfaceOut = vec4(octEncode(N), floor(clamp(occlusion, 0.0, 1.0) * 15.0 + 0.5) + clamp(roughness, 0.0, 1.0) * 0.96,
+                      reflectionShare);
 }

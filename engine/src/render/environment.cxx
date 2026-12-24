@@ -96,6 +96,7 @@ namespace york::engine {
         if (auto *sky = dynamic_cast<SkyInstance *>(&instance)) add(skies_, sky);
         else if (auto *atmosphere = dynamic_cast<AtmosphereInstance *>(&instance)) add(atmospheres_, atmosphere);
         else if (auto *clouds = dynamic_cast<CloudsInstance *>(&instance)) add(clouds_, clouds);
+        else if (auto *probes = dynamic_cast<LightProbesInstance *>(&instance)) add(probes_, probes);
         else if (auto *effect = dynamic_cast<PostEffectInstance *>(&instance)) add(effects_, effect);
     }
 
@@ -103,6 +104,7 @@ namespace york::engine {
         erase(skies_, instance);
         erase(atmospheres_, instance);
         erase(clouds_, instance);
+        erase(probes_, instance);
         erase(effects_, instance);
     }
 
@@ -165,6 +167,9 @@ namespace york::engine {
             settings.fogAlbedo = air->fogColor();
             settings.volumetricStrength = air->lightShafts();
             settings.volumetricDistance = air->fogDistance();
+            settings.lampGlow = air->lampGlow();
+            settings.wetness = air->wetness();
+            settings.rain = air->rain();
         }
         if (layer != nullptr && layer->enabled()) {
             settings.clouds = true;
@@ -174,6 +179,12 @@ namespace york::engine {
             settings.cloudThickness = layer->thickness();
             settings.cloudColor = layer->color();
         }
+        for (const LightProbesInstance *probes : probes_)
+            if (probes->enabled() && probes->volume()) {
+                settings.probes = probes->volume();
+                settings.probeStrength = probes->strength();
+                break;
+            }
         settings.cloudOffset = cloudOffset_;
         settings.wind = world_.globalWind();
 

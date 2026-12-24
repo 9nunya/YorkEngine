@@ -117,6 +117,8 @@ namespace york::engine::physics {
     };
 
     struct RigidBody {
+        // Scratch for the simulation's wake traversals: equals the traversal generation when visited.
+        std::uint32_t wakeMark{0};
         BodyMode mode{BodyMode::Static};
         PFrame worldPose{};
         glm::vec3 linearVelocity{0.0f};

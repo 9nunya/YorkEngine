@@ -2,6 +2,8 @@
 // walls and the frame's colliders. The including kernel declares the Params
 // block P. Shared by g2p.comp (the bulk) and spray_step.comp (the spray).
 
+#include "mpm/hull.glsl"
+
 // The surface (wall or collider) nearest to `x`: its distance, outward
 // normal, velocity, friction, stickiness, and id (kEmpty for walls).
 struct Contact {
@@ -28,7 +30,7 @@ Contact nearestSurface(vec3 x, float range) {
             continue;
         Collider collider = P.colliders[c];
         vec3 n;
-        float d = colliderDistance(collider, x, n);
+        float d = colliderSurface(collider, x, n);
         if (d < best.distance)
             best = Contact(d, n, colliderVelocityAt(collider, x), collider.extents.w, collider.velocity.w, c);
     }

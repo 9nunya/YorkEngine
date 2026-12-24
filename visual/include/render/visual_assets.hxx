@@ -10,6 +10,7 @@
 #include <utility>
 #include <vector>
 
+#include "render/render_pipeline.hxx"
 #include "render/texture_image.hxx"
 #include "render/resource_id.hxx"
 #include "types/mesh.hxx"
@@ -54,6 +55,8 @@ namespace york::render {
         [[nodiscard]] const types::Mesh &mesh(MeshId id) const;
         [[nodiscard]] const types::SceneMaterialData &material(MaterialId id) const;
         [[nodiscard]] const vk::DescriptorSet &materialDescriptorSet(MaterialId id) const;
+        // What the material uses of standard.frag (all but whether it is marked).
+        [[nodiscard]] const RenderPipeline::SolidVariant &materialVariant(MaterialId id) const;
         [[nodiscard]] const vk::DescriptorSet &fallbackDescriptorSet() const
             { return *fallbackDescriptorSet_; }
 
@@ -63,6 +66,7 @@ namespace york::render {
             vk::raii::DeviceMemory parameterMemory{nullptr};
             vk::raii::Buffer parameterBuffer{nullptr};
             vk::raii::DescriptorSet descriptorSet{nullptr};
+            RenderPipeline::SolidVariant variant;
         };
 
         void createFallbackResources();

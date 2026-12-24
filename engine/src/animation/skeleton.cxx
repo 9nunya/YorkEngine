@@ -1,6 +1,11 @@
 #include "engine/animation/skeleton.hxx"
 
+#include <cmath>
+#include <functional>
 #include <stdexcept>
+#include <string_view>
+
+#include <glm/gtc/quaternion.hpp>
 
 namespace york::engine {
     Skeleton::Skeleton(const types::SkinData &skin)
@@ -53,10 +58,13 @@ namespace york::engine {
                                  const std::span<glm::mat4> out) const {
         if (locals.size() != jointCount() || out.size() != jointCount())
             throw std::invalid_argument("skeleton pose size does not match its joint count");
-        for (const uint32_t joint : order_) {
-            const glm::mat4 local = locals[joint].matrix();
-            out[joint] = parents_[joint] ? out[*parents_[joint]] * local : skeletonRoot_ * local;
-        }
+        for (const uint32_t joint : order_)
+            out[joint] = modelOf(locals[joint], parents_[joint] ? &out[*parents_[joint]] : nullptr);
+    }
+
+    glm::mat4 Skeleton::modelOf(const JointTransform &local, const glm::mat4 *parentModel) const {
+        const glm::mat4 matrix = local.matrix();
+        return parentModel != nullptr ? *parentModel * matrix : skeletonRoot_ * matrix;
     }
 
     void Skeleton::skinMatrices(const std::span<const glm::mat4> model, const std::span<glm::mat4> out) const {
@@ -106,5 +114,69 @@ namespace york::engine {
                                                                : glm::vec3{bind.tangent},
                                        bind.tangent.w};
         }
+    }
+
+    namespace {
+        struct PositionHash {
+            std::size_t operator()(const glm::vec3 &p) const noexcept {
+                const std::hash<float> h;
+                return h(p.x) * 73856093u ^ h(p.y) * 19349663u ^ h(p.z) * 83492791u;
+            }
+        };
+
+        // Area-weighted normal of each welded point.
+        std::vector<glm::vec3> surfaceNormals(const std::vector<types::Vertex> &vertices, const std::vector<uint32_t> &indices,
+                                              const std::vector<uint32_t> &pointOf, const std::size_t points) {
+            std::vector<glm::vec3> normals(points, glm::vec3{0.0f});
+            for (std::size_t i = 0; i + 2 < indices.size(); i += 3) {
+                const glm::vec3 &a = vertices[indices[i]].position;
+                const glm::vec3 face = glm::cross(vertices[indices[i + 1]].position - a, vertices[indices[i + 2]].position - a);
+                for (int k = 0; k < 3; ++k) normals[pointOf[indices[i + k]]] += face;
+            }
+            return normals;
+        }
+    }
+
+    std::shared_ptr<const SkinnedMeshSource> morphed(const SkinnedMeshSource &source,
+                                                     const std::span<const std::pair<std::string, float>> weights) {
+        auto result = std::make_shared<SkinnedMeshSource>(source);
+        for (const auto &[name, weight] : weights)
+            if (!std::isfinite(weight)) throw std::invalid_argument("a morph weight must be finite");
+        if (!source.morphs) return result;
+        std::unordered_map<std::string_view, const types::MorphTargetData *> byName;
+        for (const types::MorphTargetData &morph : *source.morphs) byName.emplace(morph.name, &morph);
+        bool any = false;
+        for (const auto &[name, weight] : weights) {
+            const auto found = byName.find(name);
+            if (found == byName.end() || weight == 0.0f) continue;
+            const types::MorphTargetData &morph = *found->second;
+            for (std::size_t i = 0; i < morph.vertices.size(); ++i) {
+                result->vertices.at(morph.vertices[i]).position += morph.offsets[i] * weight;
+            }
+            any = true;
+        }
+        if (!any) return result;
+        // Corners split for UVs or hard edges sit at one place: weld them, and
+        // turn each authored normal by how its point's surface turned.
+        std::unordered_map<glm::vec3, uint32_t, PositionHash> welded;
+        welded.reserve(source.vertices.size());
+        std::vector<uint32_t> pointOf(source.vertices.size());
+        for (std::size_t i = 0; i < source.vertices.size(); ++i)
+            pointOf[i] = welded.emplace(source.vertices[i].position, static_cast<uint32_t>(welded.size())).first->second;
+        const auto before = surfaceNormals(source.vertices, source.indices, pointOf, welded.size());
+        const auto after = surfaceNormals(result->vertices, source.indices, pointOf, welded.size());
+        for (std::size_t i = 0; i < result->vertices.size(); ++i) {
+            const glm::vec3 from = before[pointOf[i]], to = after[pointOf[i]];
+            const float lengths = glm::length(from) * glm::length(to);
+            if (from == to || !(lengths > 1.0e-20f)) continue;
+            // The shortest turn; a surface folded right over has none to give.
+            const glm::quat turn{1.0f + glm::dot(from, to) / lengths, glm::cross(from, to) / lengths};
+            if (glm::dot(turn, turn) < 1.0e-6f) continue;
+            const glm::quat rotation = glm::normalize(turn);
+            types::Vertex &vertex = result->vertices[i];
+            vertex.normal = glm::normalize(rotation * vertex.normal);
+            vertex.tangent = glm::vec4{rotation * glm::vec3{vertex.tangent}, vertex.tangent.w};
+        }
+        return result;
     }
 }

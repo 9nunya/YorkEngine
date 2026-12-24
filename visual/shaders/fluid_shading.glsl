@@ -101,7 +101,7 @@ vec3 shadeLiquid(vec2 uv, vec3 P, vec3 N, vec3 V, float forward, float thickness
         float wrapped = clamp((rawNoL + 0.5) / 1.5, 0.0, 1.0);
         if (wrapped <= 0.0)
             continue;
-        float visibility = isShadowLight(index) ? sampleShadow(shadowPoint, abs(rawNoL), N) : 1.0;
+        float visibility = lightVisibility(index, light, shadowPoint, abs(rawNoL), N);
         vec3 radiance = light.colorIntensity.rgb * light.colorIntensity.a * attenuation * visibility;
         diffuseLight += radiance * wrapped / kPi;
         float NoL = max(rawNoL, 0.0);

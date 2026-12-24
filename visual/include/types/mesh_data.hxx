@@ -28,6 +28,8 @@ namespace york::types {
         // Empty for a static mesh; otherwise one entry per vertex. Kept out
         // of Vertex so static meshes and the GPU vertex layout are unchanged.
         std::vector<SkinVertex> skin;
+        // Shapes a skinned MeshPart can take (MeshPart SetMorphs).
+        std::vector<MorphTargetData> morphs;
         // Keep open borders fixed in every LOD level. Needed where meshes tile
         // (terrain chunks: a border that moved would open a crack). Others
         // (scanned props, whose open borders and seams otherwise stop the

@@ -360,6 +360,7 @@ namespace york::editor {
             const std::string module = it->path().lexically_relative(sourceRoot).generic_string();
             const std::string source = engine::scene::readFile(it->path());
             Luau::CompileOptions options;
+            options.optimizationLevel = 2;
             options.mutableGlobals = engine::luauMutableGlobals();
             const std::string bytecode = Luau::compile(source, options, {});
             if (!bytecode.empty() && bytecode[0] == 0) {

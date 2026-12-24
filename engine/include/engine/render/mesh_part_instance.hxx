@@ -6,6 +6,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "engine/animation/skeleton.hxx"
@@ -40,6 +41,23 @@ namespace york::engine {
         [[nodiscard]] const std::shared_ptr<const SkinnedMeshSource> &skin() const noexcept { return skin_; }
         [[nodiscard]] bool skinned() const noexcept { return skin_ != nullptr; }
         void setSkin(std::shared_ptr<const SkinnedMeshSource> skin);
+        // Reshapes this part alone: its mesh's morph targets blended at these
+        // weights (every other at 0; none at all restores the mesh). Colliders,
+        // wounds, hidden skin and cloth then all see the new shape. The pose
+        // is kept; hidden skin, cloth, wounds and hand curls start over, as
+        // they were worked out on the old shape. Meant for when a character is
+        // built, not for every frame. Unknown names are ignored.
+        void setMorphs(std::span<const std::pair<std::string, float>> weights);
+
+        // Worn on `body`, a skinned part: takes its pose every frame, joint by
+        // joint by name (its own joints the body has not got stay as they
+        // are). Clothes, hair and eyes then need no posing of their own. Null
+        // stops. Either part may be destroyed first. Position follows as for
+        // any other child: parent the garment to the body for that.
+        void wearOn(MeshPartInstance *body);
+        [[nodiscard]] MeshPartInstance *wornOn() const noexcept { return wornOn_; }
+        // Copies the body's pose if it moved since the last copy.
+        void adoptPose();
 
         [[nodiscard]] std::optional<uint32_t> findJoint(std::string_view name) const;
         [[nodiscard]] const JointTransform &jointLocal(uint32_t joint) const { return pose_.at(joint); }
@@ -56,6 +74,22 @@ namespace york::engine {
         // Closest deformed surface vertex to a world point, and its world frame.
         [[nodiscard]] std::optional<uint32_t> closestSkinVertex(glm::vec3 point);
         [[nodiscard]] PFrame skinVertexWorldPFrame(uint32_t vertex);
+        // Points whose convex hull is the shape of the skin a joint carries: the bind-pose
+        // vertices it moves by at least `minWeight`, in the joint's own frame (times Size).
+        // Cut down to the extreme point along a fixed set of directions, so a few dozen at most.
+        // A collider built from them is the visible mesh's own shape for that bone.
+        [[nodiscard]] std::vector<glm::vec3> boneHullPoints(uint32_t joint, float minWeight = 0.5f) const;
+        // The skin one joint carries as a convex solid for liquid to collide with:
+        // the bind-pose vertices it moves by at least half, bounded by their extreme
+        // along 26 directions, as planes (xyz unit normal, w offset) in the joint's own
+        // frame (times Size). `radius` holds the points from the joint's origin. Built
+        // once per skin and Size; joints carrying fewer than four vertices have none.
+        struct BoneHull {
+            uint32_t joint{};
+            float radius{};
+            std::vector<glm::vec4> planes;
+        };
+        [[nodiscard]] const std::vector<BoneHull> &boneHulls() const;
         // Hides this skin wherever `garment` (a skinned part on the same
         // skeleton, so sharing this bind space) covers it: a vertex is
         // covered when the line along its normal crosses a garment triangle
@@ -66,6 +100,8 @@ namespace york::engine {
         std::size_t hideUnder(const MeshPartInstance &garment, float reach = 0.05f);
         void showHidden(const MeshPartInstance *garment);
         [[nodiscard]] std::size_t hiddenVertexCount() const noexcept;
+        // Whether a garment covers this skin vertex (hideUnder).
+        [[nodiscard]] bool skinVertexHidden(uint32_t vertex) const noexcept;
         // Deform a hand whose bind-space joint Y runs from wrist to fingers.
         // Distances are metres; direction chooses which side the fingers curl toward.
         void setHandCurl(std::string_view joint, float amount, float direction = 1.0f);
@@ -126,7 +162,8 @@ namespace york::engine {
         // skinned part it is moved onto the nearest surface vertex. Queued
         // until the next rendered frame takes it (takeStains). Ignored while
         // StainResolution is 0.
-        void stain(glm::vec3 worldPoint, float radius, glm::vec3 color, float amount = 1.0f, float wetness = 1.0f);
+        void stain(glm::vec3 worldPoint, float radius, glm::vec3 color, float amount = 1.0f, float wetness = 1.0f,
+                   float residue = 1.0f, float clot = 0.0f, float dryRate = 0.09f);
         // Wipes the atlas (and anything still queued) on the next frame.
         void clearStains();
         // Unique, nonzero once the part was first stained; 0 before.
@@ -153,6 +190,32 @@ namespace york::engine {
 
         [[nodiscard]] render::RenderItem visualTransform() const override;
 
+        // ---- Wounds --------------------------------------------------------
+        // One image cell laid on the skin round a vertex. Unlike a stain it is
+        // placed on the resting shape, so it holds still through every pose.
+        struct Wound {
+            uint32_t vertex{0};
+            glm::vec2 size{0.0f};        // m
+            glm::vec3 down{0.0f, -1.0f, 0.0f}; // resting direction the cell's bottom points
+            float angle{0.0f};           // rad, turned about the surface after that
+            float shift{0.0f};           // m its middle lies down from the vertex
+            glm::vec4 cell{0.0f, 0.0f, 1.0f, 1.0f};
+            float amount{1.0f};
+            float wetness{1.0f};
+            float relief{0.0f};          // m
+            std::optional<uint32_t> primitive; // kept to this one; none: whatever it reaches
+        };
+        // Replaces every wound. `resolutions` is the map size per primitive
+        // (the last one stands for the rest). No wounds clears them; a sheet
+        // with none still loads its images, ready for the first.
+        void setWounds(std::shared_ptr<const render::WoundSheet> sheet, std::span<const Wound> wounds,
+                       std::span<const uint32_t> resolutions);
+        [[nodiscard]] const std::shared_ptr<const render::WoundLayer> &wounds() const noexcept { return wounds_; }
+        // A world direction as the resting mesh has it at a skin vertex.
+        [[nodiscard]] glm::vec3 restDirection(uint32_t vertex, glm::vec3 worldDirection);
+        // Which primitive (0-based) of the mesh a skin vertex belongs to.
+        [[nodiscard]] uint32_t skinVertexPrimitive(uint32_t vertex) const;
+
         // Fired when the queue goes from empty to holding a stain or a clear.
         Event<> StainsPending;
 
@@ -165,13 +228,30 @@ namespace york::engine {
     private:
         void updateModelMatrices();
 
+        MeshPartInstance *wornOn_{nullptr};
+        std::vector<MeshPartInstance *> wearers_; // parts whose wornOn_ is this one
+        // Per own joint, the body's joint of that name (or none), for this pair of skeletons.
+        std::vector<std::optional<uint32_t>> wornJoints_;
+        const Skeleton *wornSkeleton_{nullptr};
+        std::uint64_t adopted_{0}; // the body's revisionClock_ last copied
+
         render::MeshId mesh_;
         std::string meshAsset_;
         std::optional<LocalBounds> meshBounds_;
         std::shared_ptr<const SkinnedMeshSource> skin_;
+        std::shared_ptr<const SkinnedMeshSource> unmorphed_; // the mesh's own shape while setMorphs replaces it
         std::vector<JointTransform> pose_;
         std::vector<glm::mat4> modelMatrices_;
+        // Per joint: the revision of its local transform, the one its matrix was last built
+        // from, the parent's model revision it was built against, and its own model revision.
+        // A matrix is rebuilt only when its local or its parent's model changed.
+        std::vector<std::uint64_t> localRevision_, builtLocalRevision_, builtParentRevision_, modelRevision_;
+        std::uint64_t revisionClock_{0};
+        void evaluateJoint(uint32_t joint);
         std::vector<glm::mat4> skinMatrices_;
+        mutable std::vector<BoneHull> boneHulls_;
+        mutable glm::vec3 boneHullSize_{0.0f};
+        mutable bool boneHullsBuilt_{false};
         std::vector<types::Vertex> deformed_;
         std::vector<types::Vertex> handVertices_;
         // Per hiding garment (by address, never dereferenced): its covered
@@ -191,6 +271,10 @@ namespace york::engine {
         std::optional<float> stainAbsorbency_;
         std::vector<render::StainImpact> pendingStains_;
         bool stainClear_{false};
+        std::shared_ptr<const render::WoundLayer> wounds_;
+        uint64_t woundSurface_{0};
+        struct WoundGrid;
+        std::shared_ptr<const WoundGrid> woundGrid_;
 
         struct Cloth;
         std::unique_ptr<Cloth> cloth_;

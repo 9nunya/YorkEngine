@@ -138,6 +138,33 @@ namespace york::engine {
     private:
         float shutter_{0.5f};
     };
+
+    // The look of film: highlights that roll off to white instead of
+    // clipping in colour, a grade, and grain.
+    class FilmEffectInstance final : public PostEffectInstance {
+    public:
+        explicit FilmEffectInstance(std::string name = "Film");
+        // 0..1: how much of the film curve and grade replaces the plain one.
+        [[nodiscard]] float strength() const noexcept { return strength_; }
+        void setStrength(float value);
+        [[nodiscard]] float contrast() const noexcept { return contrast_; }
+        void setContrast(float value);
+        [[nodiscard]] float saturation() const noexcept { return saturation_; }
+        void setSaturation(float value);
+        // -1..1: cold to warm lights, against the opposite in the shadows.
+        [[nodiscard]] float warmth() const noexcept { return warmth_; }
+        void setWarmth(float value);
+        [[nodiscard]] float grain() const noexcept { return grain_; }
+        void setGrain(float value);
+        void apply(render::PostProcessSettings &settings) const override;
+
+    private:
+        float strength_{1.0f};
+        float contrast_{1.1f};
+        float saturation_{1.1f};
+        float warmth_{0.0f};
+        float grain_{0.25f};
+    };
 }
 
 #endif // YORK_ENGINE_EFFECT_INSTANCES_HXX

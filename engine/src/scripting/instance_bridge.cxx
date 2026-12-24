@@ -35,6 +35,7 @@
 #include "engine/render/landscape_instances.hxx"
 #include "engine/render/material_library.hxx"
 #include "engine/fluid/fluid_instance.hxx"
+#include "engine/fluid/water_body.hxx"
 #include "engine/render/light_instance.hxx"
 #include "engine/render/part_instance.hxx"
 #include "lua.h"
@@ -334,6 +335,52 @@ namespace york::engine {
             return 1;
         }
 
+        static WaterBodyInstance &requireWater(lua_State *state) {
+            auto *water = dynamic_cast<WaterBodyInstance *>(requireInstance(state, 1));
+            if (!water) luaL_error(state, "method does not apply to this Instance");
+            return *water;
+        }
+
+        // WaterBody:GetSurfaceHeight(x, z): the water's surface there (rest
+        // level, flow and waves), or nil where the body is not.
+        static int waterGetSurfaceHeight(lua_State *state) {
+            const WaterBodyInstance &water = requireWater(state);
+            const float x = checkFinite(state, 2), z = checkFinite(state, 3);
+            if (!water.covers(x, z)) { lua_pushnil(state); return 1; }
+            lua_pushnumber(state, water.surfaceHeight(x, z));
+            return 1;
+        }
+
+        // WaterBody:Simulate(seconds): runs the water ahead (its waves' clock and,
+        // with Flow, the height field), as if that long had passed: a river that
+        // should already be flowing when a scene starts. At most an hour.
+        static int waterSimulate(lua_State *state) {
+            WaterBodyInstance &water = requireWater(state);
+            const float seconds = checkFinite(state, 2);
+            if (seconds < 0.0f || seconds > 3600.0f) luaL_argerror(state, 2, "seconds must be 0..3600");
+            constexpr float kStep = 1.0f / 60.0f;
+            float left = seconds;
+            while (left > 0.0f) {
+                const float step = std::min(left, kStep);
+                water.advance(step);
+                left -= step;
+            }
+            return 0;
+        }
+
+        // WaterBody:GetVelocity(point): the water's velocity there (current,
+        // flow and the waves' orbital motion); zero outside the water.
+        static int waterGetVelocity(lua_State *state) {
+            pushVector(state, requireWater(state).velocityAt(checkVector(state, 2)));
+            return 1;
+        }
+
+        // WaterBody:IsSubmerged(point): whether the point is under the surface.
+        static int waterIsSubmerged(lua_State *state) {
+            lua_pushboolean(state, requireWater(state).submerged(checkVector(state, 2)));
+            return 1;
+        }
+
         static int terrainGetNormal(lua_State *state) {
             auto *terrain = dynamic_cast<TerrainInstance *>(requireInstance(state, 1));
             if (!terrain) luaL_error(state, "method does not apply to this Instance");
@@ -538,6 +585,11 @@ namespace york::engine {
             if (dynamic_cast<TerrainInstance *>(&instance) != nullptr) {
                 if (key == "GetHeight") { pushMethod(state, terrainGetHeight, "GetHeight"); return true; }
                 if (key == "GetNormal") { pushMethod(state, terrainGetNormal, "GetNormal"); return true; }
+            } else if (dynamic_cast<WaterBodyInstance *>(&instance) != nullptr) {
+                if (key == "GetSurfaceHeight") { pushMethod(state, waterGetSurfaceHeight, "GetSurfaceHeight"); return true; }
+                if (key == "Simulate") { pushMethod(state, waterSimulate, "Simulate"); return true; }
+                if (key == "GetVelocity") { pushMethod(state, waterGetVelocity, "GetVelocity"); return true; }
+                if (key == "IsSubmerged") { pushMethod(state, waterIsSubmerged, "IsSubmerged"); return true; }
             } else if (dynamic_cast<ForestInstance *>(&instance) != nullptr) {
                 if (key == "GetTreesNear") { pushMethod(state, forestGetTreesNear, "GetTreesNear"); return true; }
                 if (key == "PlaceTree") { pushMethod(state, forestPlaceTree, "PlaceTree"); return true; }
@@ -696,6 +748,32 @@ namespace york::engine {
             return 0;
         }
 
+        // part:SetHull(points): the body's collider becomes the convex hull of these points (local
+        // to the part). `part:SetHull(nil)` goes back to the shape's own.
+        static int setHull(lua_State *state) {
+            auto *physical = dynamic_cast<PhysicalInstance *>(requireInstance(state, 1));
+            if (!physical) luaL_error(state, "Instance has no collider");
+            if (lua_isnoneornil(state, 2)) {
+                physical->useDefaultColliders();
+                return 0;
+            }
+            luaL_checktype(state, 2, LUA_TTABLE);
+            physics::Shapes::ConvexHull hull;
+            const int count = lua_objlen(state, 2);
+            for (int index = 1; index <= count; ++index) {
+                lua_rawgeti(state, 2, index);
+                const float *v = luaL_checkvector(state, -1);
+                hull.points.push_back({v[0], v[1], v[2]});
+                lua_pop(state, 1);
+            }
+            if (hull.points.size() < 4) luaL_error(state, "a hull needs at least four points");
+            physics::Collider collider;
+            collider.geometry = std::move(hull);
+            try { physical->setColliders({collider}); }
+            catch (const std::invalid_argument &error) { luaL_error(state, "%s", error.what()); }
+            return 0;
+        }
+
         static int setMass(lua_State *state) {
             auto *physical = dynamic_cast<PhysicalInstance *>(requireInstance(state, 1));
             if (!physical) luaL_error(state, "Instance has no mass");
@@ -850,6 +928,134 @@ namespace york::engine {
             return 1;
         }
 
+        // World:RaycastBatch(origins, direction, maxDistance, ignored?) -> { RaycastResult | false }:
+        // one ray per origin, same direction, results in input order. Each entry is
+        // what Raycast would return for that origin (false for a miss).
+        // World:GetPartFrames(parts): each part's local PFrame, in input order, from one call.
+        static int getPartFrames(lua_State *state) {
+            requireInstance(state, 1);
+            luaL_checktype(state, 2, LUA_TTABLE);
+            const int count = lua_objlen(state, 2);
+            lua_createtable(state, count, 0);
+            for (int index = 1; index <= count; ++index) {
+                lua_rawgeti(state, 2, index);
+                auto *positional = dynamic_cast<PositionalInstance *>(requireInstance(state, -1));
+                if (positional == nullptr) luaL_error(state, "parts[%d] has no PFrame", index);
+                lua_pop(state, 1);
+                scripting::detail::pushPFrame(state, positional->localPFrame());
+                lua_rawseti(state, -2, index);
+            }
+            return 1;
+        }
+
+        // World:SetMotorDrives(commands): each entry {motor, stiffness, damping, target?} calls
+        // setResponse and then setTarget (only when a target is given), in order. An entry that
+        // fails stops the batch, with the earlier entries already applied, as separate calls would.
+        static int setMotorDrives(lua_State *state) {
+            requireInstance(state, 1);
+            luaL_checktype(state, 2, LUA_TTABLE);
+            const int count = lua_objlen(state, 2);
+            for (int index = 1; index <= count; ++index) {
+                lua_rawgeti(state, 2, index);
+                if (!lua_istable(state, -1)) luaL_error(state, "commands[%d] must be a table", index);
+                const auto motor = [&] {
+                    lua_rawgeti(state, -1, 1);
+                    auto *found = dynamic_cast<MotorConstraint *>(requireInstance(state, -1));
+                    if (found == nullptr) luaL_error(state, "commands[%d][1] must be a MotorConstraint", index);
+                    lua_pop(state, 1);
+                    return found;
+                };
+                (void)motor(); // the receiver is checked before the arguments, as in a method call
+                lua_rawgeti(state, -1, 2);
+                const double stiffness = luaL_checknumber(state, -1);
+                lua_pop(state, 1);
+                lua_rawgeti(state, -1, 3);
+                const double damping = luaL_checknumber(state, -1);
+                lua_pop(state, 1);
+                const auto apply = [&](auto &&change) {
+                    try {
+                        change();
+                    } catch (const std::invalid_argument &error) {
+                        luaL_error(state, "commands[%d]: %s", index, error.what());
+                    }
+                };
+                apply([&] { motor()->setResponse(static_cast<float>(stiffness), static_cast<float>(damping)); });
+                // Setting the response notifies listeners, which may destroy the motor: look
+                // it up again, and only now read the target, as a second call would.
+                lua_rawgeti(state, -1, 4);
+                const bool hasTarget = !lua_isnoneornil(state, -1);
+                lua_pop(state, 1);
+                if (hasTarget) {
+                    MotorConstraint *live = motor();
+                    lua_rawgeti(state, -1, 4);
+                    const PFrame target = scripting::detail::checkPFrame(state, -1);
+                    lua_pop(state, 1);
+                    apply([&] { live->setTarget(target); });
+                }
+                lua_pop(state, 1);
+            }
+            return 0;
+        }
+
+        static int raycastBatch(lua_State *state) {
+            Impl &bridge = from(state);
+            requireInstance(state, 1);
+            if (!bridge.simulation) luaL_error(state, "physics simulation is unavailable");
+            luaL_checktype(state, 2, LUA_TTABLE);
+            const glm::vec3 direction = checkVector(state, 3);
+            const float distance = static_cast<float>(luaL_checknumber(state, 4));
+            if (glm::length(direction) <= 1e-6f) luaL_error(state, "ray direction must be nonzero");
+            if (!std::isfinite(distance) || distance <= 0.0f)
+                luaL_error(state, "ray distance must be finite and positive");
+            physics::QueryFilter filter{.includeSensors = false};
+            if (lua_type(state, 5) == LUA_TNUMBER) {
+                const double group = lua_tonumber(state, 5);
+                if (!(group >= 0.0 && group <= 4294967295.0) || group != std::floor(group))
+                    luaL_error(state, "ignored CollisionGroup must be a whole non-negative number");
+                filter.ignoreGroup = static_cast<std::uint32_t>(group);
+            } else if (!lua_isnoneornil(state, 5)) {
+                auto *ignored = dynamic_cast<PhysicalInstance *>(requireInstance(state, 5));
+                if (ignored) {
+                    const auto handle = bridge.simulation->bodyFor(*ignored);
+                    if (handle) filter.ignore = *handle;
+                }
+            }
+            const int count = lua_objlen(state, 2);
+            std::vector<glm::vec3> origins;
+            origins.reserve(static_cast<std::size_t>(count));
+            for (int index = 1; index <= count; ++index) {
+                lua_rawgeti(state, 2, index);
+                if (lua_type(state, -1) != LUA_TVECTOR) luaL_error(state, "origins[%d] must be a Vector3", index);
+                origins.push_back(checkVector(state, -1));
+                lua_pop(state, 1);
+            }
+            std::vector<std::optional<physics::QueryHit>> hits(origins.size());
+            try {
+                bridge.simulation->rayCastBatch(origins, glm::normalize(direction), distance, filter, hits);
+            } catch (const std::invalid_argument &error) {
+                luaL_error(state, "%s", error.what());
+            }
+            lua_createtable(state, count, 0);
+            for (int index = 0; index < count; ++index) {
+                const auto &hit = hits[static_cast<std::size_t>(index)];
+                if (!hit) {
+                    lua_pushboolean(state, 0);
+                } else {
+                    lua_createtable(state, 0, 4);
+                    pushVector(state, hit->point);
+                    lua_setfield(state, -2, "Position");
+                    pushVector(state, hit->normal);
+                    lua_setfield(state, -2, "Normal");
+                    lua_pushnumber(state, hit->distance);
+                    lua_setfield(state, -2, "Distance");
+                    bridge.push(state, bridge.instanceForBody(hit->body));
+                    lua_setfield(state, -2, "Instance");
+                }
+                lua_rawseti(state, -2, index + 1);
+            }
+            return 1;
+        }
+
         // World:GetContacts(minimumImpulse?) -> { {A, B, Position, Normal, Impulse} }
         // for every body pair the solver held apart during the last fixed tick.
         static int contacts(lua_State *state) {
@@ -962,6 +1168,7 @@ namespace york::engine {
             else if (key == "ApplyImpulse") bridge.pushMethod(state, applyImpulse, "ApplyImpulse");
             else if (key == "ApplyForce") bridge.pushMethod(state, applyForce, "ApplyForce");
             else if (key == "MoveKinematic") bridge.pushMethod(state, moveKinematic, "MoveKinematic");
+            else if (key == "SetHull") bridge.pushMethod(state, setHull, "SetHull");
             else if (key == "SetMass") bridge.pushMethod(state, setMass, "SetMass");
             else if (key == "SetDamping") bridge.pushMethod(state, setDamping, "SetDamping");
             else if (key == "SetContinuousCollision") bridge.pushMethod(state, setContinuousCollision, "SetContinuousCollision");
@@ -969,7 +1176,8 @@ namespace york::engine {
                 auto *positional = dynamic_cast<PositionalInstance *>(instance);
                 if (!positional) luaL_error(state, "Instance has no PFrame");
                 scripting::detail::pushPFrame(state, key == "PFrame" ? positional->localPFrame() : positional->worldPFrame());
-            } else if (key == "Position") {
+            } else if (key == "Position" && !dynamic_cast<WaterBodyInstance *>(instance)) {
+                // (A WaterBody's own Position comes from the registry below.)
                 auto *positional = dynamic_cast<PositionalInstance *>(instance);
                 if (!positional) luaL_error(state, "Instance has no Position");
                 pushVector(state, positional->localPFrame().position);
@@ -1044,6 +1252,12 @@ namespace york::engine {
                 else lua_pushnumber(state, key == "NearPlane" ? camera->nearPlane() : camera->farPlane());
             } else if (key == "Raycast" && dynamic_cast<World *>(instance)) {
                 bridge.pushMethod(state, raycast, "Raycast");
+            } else if (key == "RaycastBatch" && dynamic_cast<World *>(instance)) {
+                bridge.pushMethod(state, raycastBatch, "RaycastBatch");
+            } else if (key == "GetPartFrames" && dynamic_cast<World *>(instance)) {
+                bridge.pushMethod(state, getPartFrames, "GetPartFrames");
+            } else if (key == "SetMotorDrives" && dynamic_cast<World *>(instance)) {
+                bridge.pushMethod(state, setMotorDrives, "SetMotorDrives");
             } else if (key == "GetContacts" && dynamic_cast<World *>(instance)) {
                 bridge.pushMethod(state, contacts, "GetContacts");
             } else if (!scripting::detail::pushConstraintMethod(state, *instance, key) &&
@@ -1186,7 +1400,10 @@ namespace york::engine {
                 catch (const std::invalid_argument &error) { luaL_error(state, "%s", error.what()); }
                 return 0;
             }
-            if (key == "Position" || (key == "Size" && dynamic_cast<BasePart *>(instance))) {
+            // A non-positional class with its own Position (WaterBody) is set
+            // through the registry below.
+            if ((key == "Position" && !dynamic_cast<WaterBodyInstance *>(instance)) ||
+                (key == "Size" && dynamic_cast<BasePart *>(instance))) {
                 const glm::vec3 value = checkVector(state, 3);
                 try {
                     if (key == "Position") {

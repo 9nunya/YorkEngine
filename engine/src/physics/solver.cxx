@@ -38,6 +38,7 @@ namespace york::engine::physics::detail {
             glm::vec3 normalAngularA;
             glm::vec3 normalAngularB;
             float normalMass;
+            glm::vec3 normalResponse; // K n: relative point velocity per unit normal impulse
         };
 
         // Matrix representation of cross(offset, vector).
@@ -91,6 +92,7 @@ namespace york::engine::physics::detail {
                 item.effectiveMass = glm::mat3{contact.a->inverseMass + contact.b->inverseMass} -
                                      crossA * item.angularImpulseA - crossB * item.angularImpulseB;
                 item.normalMass = inverseEffectiveMass(item, contact.normal);
+                if (scratch.options.contactResponse) item.normalResponse = item.effectiveMass * contact.normal;
                 item.normalAngularA = item.angularImpulseA * contact.normal;
                 item.normalAngularB = item.angularImpulseB * contact.normal;
                 prepared.push_back(item);
@@ -104,9 +106,13 @@ namespace york::engine::physics::detail {
 
             if (body.mode == BodyMode::Dynamic) {
                 body.linearVelocity += (gravity + body.force * body.inverseMass) * deltaTime;
-                body.angularVelocity += worldInverseInertia(body) * body.torque * deltaTime;
-                body.linearVelocity /= 1.0f + body.linearDamping * deltaTime;
-                body.angularVelocity /= 1.0f + body.angularDamping * deltaTime;
+                // Zero torque adds exactly zero, and zero damping divides by exactly one.
+                if (body.torque != glm::vec3{0.0f})
+                    body.angularVelocity += worldInverseInertia(body) * body.torque * deltaTime;
+                if (body.linearDamping != 0.0f)
+                    body.linearVelocity /= 1.0f + body.linearDamping * deltaTime;
+                if (body.angularDamping != 0.0f)
+                    body.angularVelocity /= 1.0f + body.angularDamping * deltaTime;
             }
 
             // Integrate the center of mass, then recover the body's origin after rotation.
@@ -151,25 +157,46 @@ namespace york::engine::physics::detail {
         class CacheIndex {
         public:
             explicit CacheIndex(const ContactCache &cache) : cache_{cache} {
-                order_.resize(cache.size());
-                for (std::size_t index = 0; index < cache.size(); ++index) order_[index] = index;
-                std::stable_sort(order_.begin(), order_.end(), [&cache](std::size_t left, std::size_t right) {
-                    return key(cache[left]) < key(cache[right]);
-                });
+                // Open-addressed table of pair -> first cached contact, with `next_`
+                // chaining the rest of the pair in cache order (filled back to front).
+                std::size_t capacity = 16;
+                while (capacity < cache.size() * 2) capacity <<= 1;
+                mask_ = capacity - 1;
+                heads_.assign(capacity, kEmpty);
+                next_.assign(cache.size(), kEmpty);
+                for (std::size_t index = cache.size(); index-- > 0;) {
+                    const BodyPair pair = key(cache[index]);
+                    std::size_t slot = hash(pair) & mask_;
+                    while (heads_[slot] != kEmpty && !(key(cache[heads_[slot]]) == pair)) slot = (slot + 1) & mask_;
+                    next_[index] = heads_[slot];
+                    heads_[slot] = index;
+                }
             }
             // Calls visit(contact) for each cached contact between a and b, in cache order.
             template <typename Visit>
             void forPair(const RigidBody *a, const RigidBody *b, Visit &&visit) const {
                 const BodyPair wanted{a, b};
-                auto at = std::lower_bound(order_.begin(), order_.end(), wanted, [this](std::size_t index, const BodyPair &pair) {
-                    return key(cache_[index]) < pair;
-                });
-                for (; at != order_.end() && key(cache_[*at]) == wanted; ++at) visit(cache_[*at]);
+                std::size_t slot = hash(wanted) & mask_;
+                while (heads_[slot] != kEmpty) {
+                    if (key(cache_[heads_[slot]]) == wanted) {
+                        for (std::size_t at = heads_[slot]; at != kEmpty; at = next_[at]) visit(cache_[at]);
+                        return;
+                    }
+                    slot = (slot + 1) & mask_;
+                }
             }
         private:
+            static constexpr std::size_t kEmpty = ~std::size_t{0};
             static BodyPair key(const Contact &contact) { return {contact.a, contact.b}; }
+            static std::size_t hash(const BodyPair &pair) {
+                const auto x = reinterpret_cast<std::uintptr_t>(pair.first) * 0x9E3779B97F4A7C15ull;
+                const auto y = reinterpret_cast<std::uintptr_t>(pair.second) * 0xC2B2AE3D27D4EB4Full;
+                return static_cast<std::size_t>((x ^ (y >> 29)) >> 17);
+            }
             const ContactCache &cache_;
-            std::vector<std::size_t> order_;
+            std::size_t mask_{};
+            std::vector<std::size_t> heads_;
+            std::vector<std::size_t> next_;
         };
 
         void preventStaticTunneling(const std::vector<SolverBody> &bodies,
@@ -226,8 +253,14 @@ namespace york::engine::physics::detail {
                                           const SuppressedPairs &suppressed, Workers &workers,
                                           bool useSimd, const CacheIndex &cache, SubstepCache &scratch) {
             auto &pointers = scratch.pointers;
-            const bool firstStep = scratch.byBody.empty();
+            bool firstStep = scratch.byBody.empty();
+            if (!firstStep && (scratch.pointers.size() != bodies.size() ||
+                               !std::equal(bodies.begin(), bodies.end(), scratch.pointers.begin(),
+                                           [](const SolverBody &entry, const RigidBody *pointer) { return entry.body == pointer; })))
+                firstStep = true; // the body list changed without an epoch bump: rebuild
             if (firstStep) {
+                ++scratch.staticRebuilds;
+                scratch.builtEpoch = scratch.epoch;
                 pointers.clear();
                 pointers.reserve(bodies.size());
                 scratch.movingBounds.clear();
@@ -360,6 +393,11 @@ namespace york::engine::physics::detail {
             targets.reserve(contactsFound.size());
             for (std::size_t index = 0; index < contactsFound.size(); ++index) {
                 const Contact &contact = contactsFound[index];
+                // Without restitution the target is +0 for every finite velocity.
+                if (contact.restitution == 0.0f) {
+                    targets.push_back(0.0f);
+                    continue;
+                }
                 const auto &offsets = prepared[index];
                 const glm::vec3 relative = velocityAtOffset(*contact.b, offsets.offsetB) -
                                            velocityAtOffset(*contact.a, offsets.offsetA);
@@ -369,7 +407,8 @@ namespace york::engine::physics::detail {
             return targets;
         }
 
-        void solveContactVelocity(Contact &contact, const PreparedContact &prepared, float restitutionTarget) {
+        void solveContactVelocity(Contact &contact, const PreparedContact &prepared, float restitutionTarget,
+                                  bool response) {
             RigidBody &a = *contact.a;
             RigidBody &b = *contact.b;
             const glm::vec3 offsetA = prepared.offsetA;
@@ -393,7 +432,13 @@ namespace york::engine::physics::detail {
             }
             if (contact.friction == 0.0f) return;
 
-            relative = velocityAtOffset(b, offsetB) - velocityAtOffset(a, offsetA);
+            if (response) {
+                // The normal impulse moved the contact's relative velocity by K n dlambda.
+                relative += prepared.normalResponse * normalChange;
+                ++experimentCounters().responseFrictionSolves;
+            } else {
+                relative = velocityAtOffset(b, offsetB) - velocityAtOffset(a, offsetA);
+            }
             const glm::vec3 tangent = relative - contact.normal * glm::dot(relative, contact.normal);
             const float tangentSpeedSquared = glm::dot(tangent, tangent);
             if (tangentSpeedSquared <= 1e-12f)
@@ -513,6 +558,7 @@ namespace york::engine::physics::detail {
                     for (std::size_t index = first; index < end; ++index) {
                         const Contact &contact = contactsFound[index];
                         const float correction = 0.35f * std::max(contact.penetration - 0.002f, 0.0f) / divisor;
+                        if (correction == 0.0f) continue;  // adds a signed zero at most
                         contact.a->worldPose.position -= contact.normal * correction * contact.a->inverseMass;
                         contact.b->worldPose.position += contact.normal * correction * contact.b->inverseMass;
                     }
@@ -633,6 +679,45 @@ namespace york::engine::physics::detail {
         }
     }
 
+    void WakeFrontier::clear() {
+        links_.clear();
+        frontier_.clear();
+    }
+
+    bool WakeFrontier::active(const RigidBody &body) {
+        return (body.mode == BodyMode::Dynamic && !body.sleeping) ||
+               (body.mode == BodyMode::Kinematic &&
+                (glm::length2(body.linearVelocity) > 0.0f || glm::length2(body.angularVelocity) > 0.0f));
+    }
+
+    void WakeFrontier::wake(RigidBody &body) {
+        if (!body.sleeping) return;
+        body.sleeping = false;
+        body.sleepTime = 0.0f;
+        frontier_.push_back(&body);
+    }
+
+    void WakeFrontier::add(RigidBody &a, RigidBody &b) {
+        if (active(a)) wake(b);
+        else if (active(b)) wake(a);
+        else if (a.sleeping && b.sleeping) links_.emplace_back(&a, &b);
+    }
+
+    void WakeFrontier::spread() {
+        // Links are only worth indexing once something woke; a dormant world stops here.
+        if (frontier_.empty() || links_.empty()) return;
+        const std::size_t count = links_.size();
+        links_.reserve(count * 2);
+        for (std::size_t at = 0; at < count; ++at) links_.emplace_back(links_[at].second, links_[at].first);
+        std::sort(links_.begin(), links_.end(), [](const auto &left, const auto &right) { return before(left, right.first); });
+        for (std::size_t at = 0; at < frontier_.size(); ++at) {
+            const RigidBody *body = frontier_[at];
+            for (auto link = std::lower_bound(links_.begin(), links_.end(), body, before);
+                 link != links_.end() && link->first == body; ++link)
+                wake(*link->second);
+        }
+    }
+
     void updateSleeping(const std::vector<SolverBody> &bodies, const ContactCache &contacts,
                         const std::vector<SolverConstraint *> &constraints,
                         glm::vec3 gravity, float deltaTime) {
@@ -721,39 +806,25 @@ namespace york::engine::physics::detail {
         diagnostics.contactPoints += contactsFound.size();
         for (const Contact &contact : contactsFound)
             diagnostics.maxPenetration = std::max(diagnostics.maxPenetration, contact.penetration);
-        // A contact with an awake body transfers activity through the whole stack.
-        // Repeat because contacts are in stable pair order, not graph order.
-        bool wokeBody;
-        do {
-            wokeBody = false;
-            for (const Contact &contact : contactsFound) {
-                const auto active = [](const RigidBody &body) {
-                    return (body.mode == BodyMode::Dynamic && !body.sleeping) ||
-                           (body.mode == BodyMode::Kinematic &&
-                            (glm::length2(body.linearVelocity) > 0.0f || glm::length2(body.angularVelocity) > 0.0f));
-                };
-                if (!contact.a->sleeping && !contact.b->sleeping)
-                    continue;
-                // Only sleeping contacts need this lookup. Scanning the cache for
-                // every active contact made waking a stack quadratic per substep.
-                bool newPair = !active(*contact.a) && !active(*contact.b);
-                if (newPair) {
-                    cacheIndex.forPair(contact.a, contact.b, [&](const Contact &old) {
-                        if (old.colliderA == contact.colliderA && old.colliderB == contact.colliderB) newPair = false;
-                    });
-                }
-                if (contact.a->sleeping && (active(*contact.b) || newPair)) {
-                    contact.a->sleeping = false;
-                    contact.a->sleepTime = 0.0f;
-                    wokeBody = true;
-                }
-                if (contact.b->sleeping && (active(*contact.a) || newPair)) {
-                    contact.b->sleeping = false;
-                    contact.b->sleepTime = 0.0f;
-                    wokeBody = true;
+        // A contact with an awake body transfers activity through the whole stack, and a
+        // contact that was not there before wakes whoever sleeps on either side of it.
+        scratch.wakes.clear();
+        for (const Contact &contact : contactsFound) {
+            if (!contact.a->sleeping && !contact.b->sleeping)
+                continue;
+            if (!WakeFrontier::active(*contact.a) && !WakeFrontier::active(*contact.b)) {
+                bool known = false;
+                cacheIndex.forPair(contact.a, contact.b, [&](const Contact &old) {
+                    known = known || (old.colliderA == contact.colliderA && old.colliderB == contact.colliderB);
+                });
+                if (!known) {
+                    scratch.wakes.wake(*contact.a);
+                    scratch.wakes.wake(*contact.b);
                 }
             }
-        } while (wokeBody);
+            scratch.wakes.link(*contact.a, *contact.b);
+        }
+        scratch.wakes.spread();
         // Keep dormant contacts for island bookkeeping and event-independent wakeup,
         // but do not prepare or solve them until a connected body becomes active.
         std::vector<Contact> dormant;
@@ -766,6 +837,7 @@ namespace york::engine::physics::detail {
         scratch.massFrames.resize(bodies.size());
         scratch.massFrameReady.assign(bodies.size(), 0);
         const std::vector<PreparedContact> prepared = prepareContacts(contactsFound, scratch);
+        const bool response = scratch.options.contactResponse;
         const std::vector<float> targets = restitutionTargets(contactsFound, prepared);
         if (!contactsFound.empty()) warmStart(contactsFound, cache, cacheIndex, prepared);
         for (SolverConstraint *constraint : constraints) {
@@ -775,6 +847,7 @@ namespace york::engine::physics::detail {
             constraint->swingImpulse = 0.0f;
             constraint->motorImpulse = 0.0f;
             constraint->forceApplied = false;
+            constraint->drivesSolved = 0;
             // Pre-fill shared endpoints on the calling thread before any island jobs.
             massFrame(*constraint->a, scratch);
             massFrame(*constraint->b, scratch);
@@ -795,10 +868,10 @@ namespace york::engine::physics::detail {
             for (unsigned iteration = 0; iteration < iterations; ++iteration) {
                 if (indices) {
                     for (const std::size_t index : *indices)
-                        solveContactVelocity(contactsFound[index], prepared[index], targets[index]);
+                        solveContactVelocity(contactsFound[index], prepared[index], targets[index], response);
                 } else {
                     for (std::size_t index = 0; index < contactsFound.size(); ++index)
-                        solveContactVelocity(contactsFound[index], prepared[index], targets[index]);
+                        solveContactVelocity(contactsFound[index], prepared[index], targets[index], response);
                 }
                 for (SolverConstraint *constraint : iteration == 0 ? group : iterative)
                     solveConstraint(*constraint, deltaTime);
@@ -813,12 +886,12 @@ namespace york::engine::physics::detail {
                     for (std::size_t island = begin; island < end; ++island)
                         for (unsigned iteration = 0; iteration < iterations; ++iteration)
                             for (const std::size_t index : islands[island])
-                                solveContactVelocity(contactsFound[index], prepared[index], targets[index]);
+                                solveContactVelocity(contactsFound[index], prepared[index], targets[index], response);
                 });
             } else {
                 for (unsigned iteration = 0; iteration < iterations; ++iteration)
                     for (std::size_t index = 0; index < contactsFound.size(); ++index)
-                        solveContactVelocity(contactsFound[index], prepared[index], targets[index]);
+                        solveContactVelocity(contactsFound[index], prepared[index], targets[index], response);
             }
         } else {
             // Ragdolls: each figure (with whatever it is touching) is an island.

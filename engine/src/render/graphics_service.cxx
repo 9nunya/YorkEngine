@@ -1,6 +1,7 @@
 #include "engine/render/graphics_service.hxx"
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <cmath>
 #include <stdexcept>
@@ -41,9 +42,22 @@ namespace york::engine {
                 std::vector<GraphicsSettings> p;
                 //                name      AA        scale shadow foliage terrain  AO     refl   rays   bloom
                 p.push_back(make("Low",    AA::FXAA, 0.0f, 1024, 0.15f, 0.2f,  false, false, false, false));
-                p.push_back(make("Medium", AA::FXAA, 0.0f, 2048, 0.25f, 0.3f,  true,  false, false, true));
+                p.back().pixelBudget = 0.95f;   // 1280x720
+                p.back().lampShadowResolution = 2048;
+                p.back().modelDetail = 0.4f;
+                p.back().softShadows = false;
+                p.back().depthOfField = false;
+                p.push_back(make("Medium", AA::TAA,  0.0f, 2048, 0.25f, 0.3f,  true,  false, false, true));
+                p.back().pixelBudget = 1.45f;   // 1600x900
+                p.back().lampShadowResolution = 2048;
+                p.back().modelDetail = 0.7f;
                 p.push_back(make("High",   AA::TAA,  0.0f, 2048, 0.3f,  0.35f, true,  true,  true,  true));
-                GraphicsSettings ultra = make("Ultra", AA::TAA, 1.0f, 4096, 1.0f, 1.0f, true, true, true, true);
+                p.back().pixelBudget = 2.1f;    // 1920x1080
+                // Blurs what moves, not only the view, so a fast hand reads as fast.
+                p.back().motionBlur = true;
+                GraphicsSettings ultra = make("Ultra", AA::TAA, 0.0f, 4096, 1.0f, 1.0f, true, true, true, true);
+                ultra.pixelBudget = 0.0f;
+                ultra.modelDetail = 1.5f;
                 ultra.taaFeedback = 0.92f;
                 ultra.motionBlur = true;
                 p.push_back(ultra);
@@ -56,6 +70,8 @@ namespace york::engine {
         std::string nameFor(GraphicsSettings settings) {
             for (const GraphicsSettings &preset : presets()) {
                 settings.preset = preset.preset;
+                // Auto fits this to the machine.
+                settings.pixelBudget = preset.pixelBudget;
                 if (settings == preset)
                     return preset.preset;
             }
@@ -93,14 +109,71 @@ namespace york::engine {
     }
 
     bool GraphicsService::applyPreset(const std::string_view name) {
-        const auto preset = presetSettings(name);
-        if (!preset)
-            return false;
-        commit(*preset);
+        if (lower(name) != "auto") {
+            const auto preset = presetSettings(name);
+            if (preset)
+                commit(*preset);
+            return preset.has_value();
+        }
+        Pick pick;
+        {
+            const std::scoped_lock lock{mutex_};
+            pick = detected_;
+        }
+        GraphicsSettings settings = *presetSettings(pick.preset);
+        settings.pixelBudget = pick.pixelBudget;
+        commit(std::move(settings));
         return true;
     }
 
+    void GraphicsService::setDetectedPreset(const Pick &pick) {
+        if (const auto preset = presetSettings(pick.preset)) {
+            const std::scoped_lock lock{mutex_};
+            detected_ = {preset->preset, pick.pixelBudget};
+        }
+    }
+
+    GraphicsService::Pick GraphicsService::presetFor(const render::GpuRating &gpu, const double pixels,
+                                                      const int refreshHz) {
+        // A little over 1280x720, so rounding never scales that.
+        constexpr double kFewest = 0.95;
+        const double screen = pixels * 1.0e-6;
+        if (gpu.passMs <= 0.0)
+            return gpu.integrated && !gpu.tiled ? Pick{"Low", static_cast<float>(kFewest)} : Pick{"High", 2.1f};
+        // What a hard frame (an alley at night, wet, eight lamps) takes with
+        // each preset on an M1 Pro: a part that does not grow with the picture,
+        // and one per million pixels rendered. Another GPU takes as many times
+        // longer as it did for the rating pass; one that shades covered
+        // surfaces too (anything but Apple's) about a third more on top.
+        constexpr double kReferencePassMs = 0.44;
+        constexpr double kOutputMs = 0.3;   // per million pixels of the screen
+        // `fewest`: with less than this, the next preset down looks better.
+        struct Cost { const char *name; double fixedMs, perMegapixelMs, mostMs, fewest; };
+        constexpr std::array costs{Cost{"Ultra", 2.0, 9.0, 8.0, 2.0}, Cost{"High", 1.5, 6.3, 100.0, 1.25},
+                                   Cost{"Medium", 1.2, 4.8, 100.0, kFewest}};
+        // Under 3 GB of its own a card runs out before it runs slow.
+        const bool small = !gpu.integrated && gpu.memory < 3'000'000'000ull;
+        const double slower = gpu.passMs / kReferencePassMs * (gpu.tiled ? 1.0 : 1.35);
+        // Every refresh of the screen with a little to spare, else 80 a second.
+        const double everyRefresh = 920.0 / std::max(refreshHz > 0 ? refreshHz : 80, 60);
+        for (const double wantedMs : {everyRefresh, 12.5})
+            for (const Cost &cost : costs) {
+                if (small && std::string_view{cost.name} != "Medium")
+                    continue;
+                const double affords = (std::min(wantedMs, cost.mostMs) / slower - cost.fixedMs - kOutputMs * screen) /
+                                       cost.perMegapixelMs;
+                if (affords >= screen)
+                    return {cost.name, 0.0f};
+                if (affords >= cost.fewest)
+                    return {cost.name, static_cast<float>(affords)};
+            }
+        return {"Low", static_cast<float>(kFewest)};
+    }
+
     void GraphicsService::setSettings(GraphicsSettings settings) {
+        settings.pixelBudget = settings.pixelBudget <= 0.0f ? 0.0f : std::clamp(settings.pixelBudget, 0.2f, 50.0f);
+        settings.lampShadowResolution = std::clamp(settings.lampShadowResolution, 1024u, 8192u);
+        settings.modelDetail = std::clamp(settings.modelDetail, 0.1f, 4.0f);
         settings.renderScale = settings.renderScale <= 0.0f ? 0.0f : std::clamp(settings.renderScale, 0.25f, 1.0f);
         settings.shadowResolution = settings.shadowResolution == 0 ? 0 : std::clamp(settings.shadowResolution, 512u, 8192u);
         settings.foliageDetail = std::clamp(settings.foliageDetail, 0.1f, 1.0f);
@@ -203,6 +276,7 @@ namespace york::engine {
             if (name == "reflections") return &s.reflections;
             if (name == "sunrays") return &s.sunRays;
             if (name == "motionblur") return &s.motionBlur;
+            if (name == "softshadows") return &s.softShadows;
             if (name == "depthoffield" || name == "dof") return &s.depthOfField;
             return nullptr;
         }

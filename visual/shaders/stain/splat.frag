@@ -12,6 +12,7 @@ struct Impact {
     vec4 pointRadius; // centre (metres, model space scaled), radius (m)
     vec4 colorAmount; // linear albedo, coverage added at the centre
     vec4 wetSeed;     // x wetness, y noise seed
+    vec4 dryParams;   // x residue left once dry, y clot, z dry rate (share of 0.1 per second)
 };
 
 layout(std430, set = 0, binding = 0) readonly buffer Impacts {
@@ -50,6 +51,7 @@ void main() {
     vec3 color = vec3(0.0);
     float coverage = 0.0;
     float wet = 0.0;
+    vec3 dry = vec3(0.0);
     for (uint i = 0u; i < splat.range.y; ++i) {
         Impact impact = impacts[splat.range.x + i];
         float radius = max(impact.pointRadius.w, 1.0e-5);
@@ -76,10 +78,16 @@ void main() {
         float added = clamp(impact.colorAmount.w * falloff, 0.0, 1.0);
         color = impact.colorAmount.rgb * added + color * (1.0 - added);
         coverage = added + coverage * (1.0 - added);
-        wet = max(wet, impact.wetSeed.x * falloff);
+        float laid = impact.wetSeed.x * falloff;
+        // How it dries is the strongest laid here's (the wetness image blends
+        // with max, so a texel keeps the highest of each channel across
+        // impacts).
+        if (laid > 0.0 || added > 0.0)
+            dry = max(dry, impact.dryParams.xyz);
+        wet = max(wet, laid);
     }
     if (coverage <= 0.0 && wet <= 0.0)
         discard;
     outColor = vec4(color, coverage);
-    outWet = vec4(wet);
+    outWet = vec4(wet, dry);
 }

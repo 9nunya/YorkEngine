@@ -546,9 +546,9 @@ namespace york::editor {
 
     // ---- the panel ------------------------------------------------------------------------
 
-    void EditorApp::drawViewport() {
-        Panel &state = panel("viewport");
-        if (contactConnections_.empty()) {
+    void EditorApp::syncContactListeners(const bool wanted) {
+        if (wanted == !contactConnections_.empty()) return;
+        if (wanted) {
             // Contacts arrive during simulation steps; keep the latest set.
             const auto collect = [this](const engine::physics::ContactEvent &event) {
                 if (viewport_.contacts.size() < 512)
@@ -556,9 +556,18 @@ namespace york::editor {
             };
             contactConnections_.push_back(engine_.simulation().ContactBegin.connect(collect));
             contactConnections_.push_back(engine_.simulation().ContactPersist.connect(collect));
+        } else {
+            for (auto &connection : contactConnections_) connection.disconnect();
+            contactConnections_.clear();
+            viewport_.contacts.clear();
         }
+    }
+
+    void EditorApp::drawViewport() {
+        Panel &state = panel("viewport");
         if (!state.visible) {
             viewport_.hovered = viewport_.focused = false;
+            syncContactListeners(false);
             return;
         }
         ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, {0.0f, 0.0f});
@@ -566,6 +575,7 @@ namespace york::editor {
         ImGui::PopStyleVar();
         if (!open) {
             viewport_.hovered = viewport_.focused = false;
+            syncContactListeners(false);
             ImGui::End();
             return;
         }
@@ -577,9 +587,11 @@ namespace york::editor {
         ui_.sceneViewport(size);
         viewport_.hovered = ImGui::IsItemHovered();
         if (size.x < 2.0f || size.y < 2.0f) {
+            syncContactListeners(false);
             ImGui::End();
             return;
         }
+        syncContactListeners(session_ != nullptr && session_->debugDraw.contacts);
 
         // Assets dropped onto the scene become MeshParts where they land.
         if (ImGui::BeginDragDropTarget()) {

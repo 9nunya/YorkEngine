@@ -12,6 +12,7 @@ layout(location = 0) out vec4 outFog;
 
 layout(set = 0, binding = 1) uniform sampler2D shadowMap;
 layout(set = 0, binding = 2) uniform sampler2D skyMap;
+#include "lamp_shadow.glsl"
 layout(set = 1, binding = 0) uniform sampler2D sceneDepth;
 // The previous frame's fog buffer (the other slot), reprojected and blended
 // so a 16-step march denoises over time instead of shimmering.
@@ -87,6 +88,59 @@ vec4 aerialPerspective(vec3 dir, float distance, vec3 camera) {
     return vec4(inscatter, dot(transmittance, vec3(0.2126, 0.7152, 0.0722)));
 }
 
+// The haze every point and spot light hangs in, along the view ray out to
+// `reach`. A lamp's glow piles up where the ray passes nearest to it, so the
+// samples are spread evenly by angle as seen from the lamp (Kulla and
+// Fajardo's equiangular sampling) instead of along the ray: few are needed.
+vec3 lampHaze(vec3 camera, vec3 dir, float reach, float jitter) {
+    const int samples = 3;
+    vec3 sum = vec3(0.0);
+    for (uint index = 0u; index < ubo.counts.x; ++index) {
+        LightData light = ubo.lights[index];
+        uint kind = uint(max(light.positionType.w, 0.0) + 0.5);
+        float range = light.directionRange.w > 0.0 ? light.directionRange.w : 60.0;
+        if (kind == 0u || light.colorIntensity.a <= 0.0)
+            continue;
+        vec3 toLamp = light.positionType.xyz - camera;
+        float along = dot(toLamp, dir);
+        float miss2 = max(dot(toLamp, toLamp) - along * along, 0.0);
+        if (miss2 >= range * range)
+            continue;
+        float halfChord = sqrt(range * range - miss2);
+        float near = max(along - halfChord, 0.0);
+        float far = min(along + halfChord, reach);
+        if (far <= near)
+            continue;
+        float miss = max(sqrt(miss2), 0.06);
+        float thetaNear = atan(near - along, miss);
+        float thetaFar = atan(far - along, miss);
+        float total = 0.0;
+        for (int i = 0; i < samples; ++i) {
+            float theta = mix(thetaNear, thetaFar, (float(i) + jitter) / float(samples));
+            float t = clamp(along + miss * tan(theta), near, far);
+            vec3 p = camera + dir * t;
+            vec3 fromLamp = p - light.positionType.xyz;
+            float distance2 = max(dot(fromLamp, fromLamp), miss * miss);
+            float away = sqrt(distance2);
+            vec3 beam = fromLamp / away;
+            float fade = clamp(1.0 - away / range, 0.0, 1.0);
+            float cone = kind == 2u
+                ? smoothstep(light.spotAndShadow.y, light.spotAndShadow.x, dot(beam, normalize(light.directionRange.xyz)))
+                : 1.0;
+            if (cone <= 0.0)
+                continue;
+            float density = fogDensity(p.y);
+            // 1 / distance2 of the lamp's falloff cancels against the
+            // sampling density, miss / (angle * distance2).
+            total += fade * fade * cone * density * exp(-density * t) * phaseHg(dot(-beam, dir), 0.35)
+                   * lampShadowTap(light, p);
+        }
+        sum += light.colorIntensity.rgb * light.colorIntensity.a * total * (thetaFar - thetaNear)
+             / (miss * float(samples));
+    }
+    return sum;
+}
+
 void main() {
     vec2 screenUv = gl_FragCoord.xy * volumetric.params.xy;
     float depth = textureLod(sceneDepth, screenUv, 0.0).r;
@@ -139,6 +193,12 @@ void main() {
     }
     vec3 scattered = albedo * (lightRadiance * (sunWeight * phase * shafts)
                                 + ambient * ((1.0 - transmittance) / (4.0 * kFogPi)));
+    if (ubo.cloudColor.a > 0.0)
+        scattered += albedo * ubo.cloudColor.a * lampHaze(camera, dir, marchDistance, jitter);
+    // Air thick enough to glow more also hides more: without this a far lamp
+    // or a lit window shone through the haze as if there were none.
+    if (ubo.cloudColor.a > 1.0)
+        transmittance *= exp(-(ubo.cloudColor.a - 1.0) * opticalDepth(camera, camera + dir * marchDistance));
 
     // Beyond the marched range: the rest of the fog to the surface (or to a
     // far horizon), unshadowed, in closed form.
@@ -165,7 +225,9 @@ void main() {
     vec2 prevUv = reprojectUv(surface, onScreen);
     if (!reset && onScreen) {
         vec4 history = texture(fogHistory, prevUv);
-        float disagree = distance(history.rgb, current.rgb) + abs(history.a - current.a);
+        // Relative where it is bright, or a lamp's glow would never settle.
+        float disagree = distance(history.rgb, current.rgb) / (1.0 + max(history.g, current.g))
+                       + abs(history.a - current.a);
         float weight = disagree > 0.3 ? 1.0 : 0.15;
         outFog = mix(history, current, weight);
     } else {

@@ -35,6 +35,7 @@ namespace york::types {
                const uint32_t materialIndexOffset)
         : primitives_{validatedPrimitives(data, materialIndexOffset)},
           lods_{std::move(build.lods)},
+          shadow_{std::move(build.shadow)},
           geometry_{data.vertices, build.indices, device} {
         // LOD primitives were copied from the unshifted data; apply the same
         // material offset LOD 0 got.

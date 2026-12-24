@@ -1,10 +1,16 @@
 #ifndef YORK_RENDER_PIPELINE_HXX
 #define YORK_RENDER_PIPELINE_HXX
 
+#include <array>
+#include <atomic>
+#include <condition_variable>
+#include <deque>
 #include <filesystem>
 #include <functional>
+#include <mutex>
 #include <optional>
 #include <span>
+#include <thread>
 #include <vector>
 
 #include "device.hxx"
@@ -24,6 +30,25 @@ namespace york::render {
 
         [[nodiscard]] inline const vk::raii::Pipeline &getPipeline() const
             { return pipeline_; }
+        // The opaque pipeline without the alpha cut-out, for draws that have no
+        // holes: hidden surfaces then cost nothing on a tile-based GPU.
+        [[nodiscard]] inline const vk::raii::Pipeline &getSolidPipeline() const
+            { return solidPipeline_; }
+        // The same cut down to one kind of material: standard.frag holds every
+        // kind (ground, skin, leaves, relief), and what a pixel does not use
+        // still costs it registers, most of all on integrated GPUs. Built in
+        // the background the first time it is asked for; until it is ready
+        // the general one is returned, which draws the same picture.
+        struct SolidVariant {
+            uint32_t kind{0};   // FragmentMaterialParams::unlit, 0..4
+            uint32_t maps{31};  // bit per material map it has
+            bool relief{true};  // parallax
+            bool marked{true};  // carries stains or wounds
+            bool lite{false};   // single shadow lookups, no parallax (the Low preset)
+            bool cut{false};    // may have holes (alpha cut-out, HideUnder)
+            bool blended{false}; // glass, decals
+        };
+        [[nodiscard]] vk::Pipeline getMaterialPipeline(const SolidVariant &variant) const;
         [[nodiscard]] inline const vk::raii::Pipeline &getTransparentPipeline() const
             { return transparentPipeline_; }
         [[nodiscard]] inline const vk::raii::PipelineLayout &getPipelineLayout() const
@@ -43,6 +68,8 @@ namespace york::render {
         static constexpr vk::Format kSurfaceFormat = vk::Format::eR16G16B16A16Sfloat;
         // Colour targets of the opaque scene pass.
         static constexpr uint32_t kOpaqueTargets = 3;
+        // Screen motion of the parts that move by themselves (uv).
+        static constexpr vk::Format kVelocityFormat = vk::Format::eR16G16Sfloat;
         // Every shader the engine itself loads, by file name: what a packed
         // game must carry and what initialize() compiles besides the program.
         [[nodiscard]] static std::span<const ShaderMeta> engineShaders();
@@ -64,8 +91,17 @@ namespace york::render {
         [[nodiscard]] inline const vk::raii::DescriptorSetLayout &getStainDescriptorSetLayout() const
             { return stainDescriptorSetLayout_; }
         // Built-in depth-only program used to render the light-space shadow map.
+        // Draws kVelocityFormat over the finished depth (velocity.vert):
+        // vertex binding 0 this frame's vertices, 1 last frame's.
+        [[nodiscard]] inline const vk::raii::Pipeline &getVelocityPipeline() const
+            { return velocityPipeline_; }
+        [[nodiscard]] inline const vk::raii::PipelineLayout &getVelocityPipelineLayout() const
+            { return velocityPipelineLayout_; }
         [[nodiscard]] inline const vk::raii::Pipeline &getShadowPipeline() const
             { return shadowPipeline_; }
+        // Casters without holes: no fragment shader and no material.
+        [[nodiscard]] inline const vk::raii::Pipeline &getSolidShadowPipeline() const
+            { return solidShadowPipeline_; }
         // Instanced opaque/masked and shadow programs (InstanceBatch).
         [[nodiscard]] inline const vk::raii::Pipeline &getInstancedPipeline() const
             { return instancedPipeline_; }
@@ -119,10 +155,12 @@ namespace york::render {
         void createPipelineLayout();
         void createGraphicsPipeline(bool alphaBlend);
         void createShadowPipeline();
+        void createVelocityPipeline();
         [[nodiscard]] vk::raii::Pipeline buildGraphicsPipeline(
             const ShaderProgramSpec &spec,
             const vk::PipelineLayout &layout,
-            bool alphaBlend);
+            bool alphaBlend, const SolidVariant *solid = nullptr) const;
+        void buildVariants();
         void createDescriptorSetLayout();
 
         bool didCompileShader(std::string_view name);
@@ -134,13 +172,29 @@ namespace york::render {
         vk::raii::DescriptorSetLayout descriptorSetLayout_{nullptr};
         vk::raii::DescriptorSetLayout materialDescriptorSetLayout_{nullptr};
         vk::raii::DescriptorSetLayout stainDescriptorSetLayout_{nullptr};
+        // Set 3: WoundAtlases.
+        vk::raii::DescriptorSetLayout woundDescriptorSetLayout_{nullptr};
         vk::raii::PipelineLayout pipelineLayout_{nullptr};
         vk::raii::PipelineLayout shadowPipelineLayout_{nullptr};
         types::UniformRegistry &uniformRegistry_;
         // we only need the ub metas chud
         vk::raii::Pipeline pipeline_{nullptr};
+        vk::raii::Pipeline solidPipeline_{nullptr};
+        // One slot per possible SolidVariant.
+        static constexpr std::size_t kVariants = 8192;
+        mutable std::array<std::atomic<VkPipeline>, kVariants> variants_{};
+        mutable std::array<std::atomic<bool>, kVariants> variantWanted_{};
+        std::vector<vk::raii::Pipeline> builtVariants_;
+        mutable std::deque<uint32_t> variantQueue_;
+        mutable std::mutex variantMutex_;
+        mutable std::condition_variable variantReady_;
+        bool variantStop_{false};
+        std::thread variantThread_;
         vk::raii::Pipeline transparentPipeline_{nullptr};
         vk::raii::Pipeline shadowPipeline_{nullptr};
+        vk::raii::Pipeline solidShadowPipeline_{nullptr};
+        vk::raii::PipelineLayout velocityPipelineLayout_{nullptr};
+        vk::raii::Pipeline velocityPipeline_{nullptr};
         vk::raii::Pipeline instancedPipeline_{nullptr};
         vk::raii::Pipeline grassPipeline_{nullptr};
         vk::raii::Pipeline opaqueGrassPipeline_{nullptr};

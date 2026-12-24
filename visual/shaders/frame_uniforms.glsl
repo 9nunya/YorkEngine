@@ -42,6 +42,13 @@ layout(set = 0, binding = 0) uniform FrameUniforms {
     // x/z of texel 0, z 1 / map width in metres, w metres per texel.
     vec4 weather;
     vec4 liquidStainArea;
+    // Shadow tiles of the point and spot lights (lamp_shadow.glsl).
+    mat4 lampViewProj[16];
+    vec4 lampParams[16];
+    // Light probes (light_probes.glsl): xyz the first one, w strength (0 none);
+    // xyz how many along each axis, w 1 / their spacing.
+    vec4 probeOrigin;
+    vec4 probeSize;
 } ubo;
 
 // Where cascade `c`'s [0,1] shadow uv lands in the 2x2 atlas.

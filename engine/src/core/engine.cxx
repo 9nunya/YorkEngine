@@ -1,6 +1,10 @@
+#include "engine/physics/detail/workers.hxx"
+#include "engine/render/machine_rating.hxx"
 #include "engine/core/engine.hxx"
 #include "engine/net/crypto.hxx"
 
+#include <filesystem>
+#include <cmath>
 #include <algorithm>
 #include <array>
 #include <cstdio>
@@ -31,12 +35,14 @@
 #include "engine/animation/animation_document.hxx"
 #include "engine/assets/process_memory.hxx"
 #include "engine/audio/audio_assets.hxx"
+#include "assets/image_decode.hxx"
 #include "engine/project/asset_database.hxx"
 #include "engine/render/mesh_part_instance.hxx"
 #include "engine/pack/cooked_assets.hxx"
 #include "engine/render/graphics_service.hxx"
 #include "engine/ui/gui_object.hxx"
 #include "engine/ui/shell_service.hxx"
+#include "engine/fluid/water_body.hxx"
 #include "engine/render/primitive_meshes.hxx"
 #include "engine/render/vegetation_assets.hxx"
 #include "engine/scene/scene_document.hxx"
@@ -65,13 +71,26 @@ namespace york::engine {
             void add(const Section section, const double ms) { sections_[section] += ms; }
 
             void endFrame(const double frameMs) {
-                frameMs_.push_back(frameMs);
-                const auto now = std::chrono::steady_clock::now();
-                if (now - lastReport_ < std::chrono::seconds{1})
-                    return;
                 static constexpr const char *kNames[kSections] = {
                     "poll", "submit", "assets", "joinWait", "gather", "simJob",
                     "physics", "fluids", "heartbeat", "animation", "preRender", "audio", "ui", "prepareRender"};
+                frameMs_.push_back(frameMs);
+                const auto now = std::chrono::steady_clock::now();
+                ++frame_;
+                // An average hides a stutter: every frame over
+                // YORK_FRAME_SPIKES milliseconds says where its time went.
+                const double took = std::chrono::duration<double, std::milli>(now - lastFrame_).count();
+                lastFrame_ = now;
+                if (spikeMs_ > 0.0 && took > spikeMs_) {
+                    std::fprintf(stderr, "[spike] frame %llu took %.1f ms |", static_cast<unsigned long long>(frame_), took);
+                    for (int i = 0; i < kSections; ++i)
+                        if (const double ms = sections_[i] - before_[i]; ms > 0.3)
+                            std::fprintf(stderr, " %s %.1f", kNames[i], ms);
+                    std::fprintf(stderr, "\n");
+                }
+                before_ = sections_;
+                if (now - lastReport_ < std::chrono::seconds{1})
+                    return;
                 const double n = static_cast<double>(frameMs_.size());
                 std::vector<double> sorted = frameMs_;
                 std::sort(sorted.begin(), sorted.end());
@@ -85,15 +104,24 @@ namespace york::engine {
                     std::fprintf(stderr, " %s %.2f", kNames[i], sections_[i] / n);
                 std::fprintf(stderr, "\n");
                 sections_.fill(0.0);
+                before_.fill(0.0);
                 frameMs_.clear();
                 lastReport_ = now;
             }
 
         private:
-            CpuFrameProfiler() : enabled_{std::getenv("YORK_FRAME_TIMING") != nullptr} {}
+            CpuFrameProfiler() : enabled_{std::getenv("YORK_FRAME_TIMING") != nullptr} {
+                if (const char *spikes = std::getenv("YORK_FRAME_SPIKES"); spikes != nullptr) {
+                    spikeMs_ = std::strtod(spikes, nullptr);
+                    enabled_ = enabled_ || spikeMs_ > 0.0;
+                }
+            }
 
             bool enabled_;
-            std::array<double, kSections> sections_{};
+            double spikeMs_{0.0};
+            std::uint64_t frame_{0};
+            std::array<double, kSections> sections_{}, before_{};
+            std::chrono::steady_clock::time_point lastFrame_{std::chrono::steady_clock::now()};
             std::vector<double> frameMs_;
             std::chrono::steady_clock::time_point lastReport_{std::chrono::steady_clock::now()};
         };
@@ -269,6 +297,7 @@ namespace york::engine {
           simulation_{world_},
           landscape_{world_, &simulation_},
           fluids_{world_, simulation_},
+          waters_{world_, simulation_},
           inputDevice_{window_ ? std::make_unique<input::WindowInputDevice>(window_->input(), window_->gamepad()) : nullptr},
           offscreenInput_{config.offscreen && !config.headless ? std::make_unique<OffscreenInput>() : nullptr},
           scripting_{std::make_unique<LuauRuntime>(world_, simulation_, config.scriptExecutionBudget)},
@@ -416,8 +445,12 @@ namespace york::engine {
             return scriptCapture(camera, width, height, includeUi);
         });
         graphics_->setCaptureDirectory(config.fileSystemRoot);
-        autoRenderScale_ = config.renderScale <= 0.0f;
-        if (!config.graphicsPreset.empty() && graphics_->applyPreset(config.graphicsPreset)) {
+        // YORK_GRAPHICS=Low|Medium|High|Ultra|Auto overrides the host's choice.
+        const char *forcedPreset = std::getenv("YORK_GRAPHICS");
+        const std::string startPreset = forcedPreset != nullptr && *forcedPreset != '\0' && !config.graphicsPreset.empty()
+            ? forcedPreset : config.graphicsPreset;
+        autoGraphics_ = startPreset == "Auto" || startPreset == "auto";
+        if (!startPreset.empty() && graphics_->applyPreset(startPreset)) {
             // a named preset wins
         } else {
             GraphicsSettings seed = graphics_->settings();
@@ -448,25 +481,49 @@ namespace york::engine {
         platform::boot::mark("engine: services + scripting bound");
     }
 
+    void Engine::detectGraphicsPreset() {
+        if (!autoGraphics_ || graphics_ == nullptr || !visualEngine_)
+            return;
+        const render::GpuRating rating = machineRating(*visualEngine_);
+        double pixels = 1280.0 * 720.0;
+        int refresh = 0;
+        if (window_) {
+            // A game's window starts small and is then made to fill the screen.
+            const GLFWvidmode *mode = glfwGetVideoMode(glfwGetPrimaryMonitor());
+            const auto [width, height] = window_->framebufferSize();
+            refresh = mode != nullptr ? mode->refreshRate : 0;
+            pixels = std::max(static_cast<double>(width) * height,
+                              mode != nullptr ? static_cast<double>(mode->width) * mode->height : 0.0);
+        }
+        const GraphicsService::Pick pick = GraphicsService::presetFor(rating, pixels, refresh);
+        graphics_->setDetectedPreset(pick);
+        // Unless something already chose.
+        if (graphics_->settings() == *GraphicsService::presetSettings("High"))
+            graphics_->applyPreset("Auto");
+        std::cerr << "[graphics] " << rating.device << ": " << rating.passMs << " ms rating, preset " << pick.preset << ", up to "
+                  << (pick.pixelBudget > 0.0f ? pick.pixelBudget : pixels * 1.0e-6) << " million pixels" << '\n';
+        applyGraphicsChanges();
+    }
+
     void Engine::applyGraphicsChanges() {
         if (graphics_ == nullptr || !visualEngine_)
             return;
         GraphicsSettings settings;
-        if (!graphics_->consumeChange(settings))
-            return;
+        const auto pixels = window_ ? window_->framebufferSize() : std::pair{0, 0};
+        if (!graphics_->consumeChange(settings)) {
+            // The automatic scale follows the window's size.
+            if (pixels == scaledFor_)
+                return;
+            settings = graphics_->settings();
+        }
+        scaledFor_ = pixels;
         float renderScale = settings.renderScale;
-        if (!window_ && renderScale <= 0.0f) renderScale = 1.0f;
         if (renderScale <= 0.0f) {
-            // Auto: render at the window's size in points, not its backing
-            // pixels; the tonemap upscales to the Retina framebuffer.
-            int pointsWidth = 0, pointsHeight = 0;
-            if (GLFWwindow *native = window_->nativeHandle())
-                glfwGetWindowSize(native, &pointsWidth, &pointsHeight);
-            const auto [pixelsWidth, pixelsHeight] = window_->framebufferSize();
-            // 90% of one pixel per point: the tonemap's linear upscale hides
-            // the difference, and it keeps the GPU clear of a 120 Hz budget.
-            renderScale = pixelsWidth > 0 && pointsWidth > 0
-                ? 0.9f * static_cast<float>(pointsWidth) / static_cast<float>(pixelsWidth) : 1.0f;
+            // Auto: as many pixels as the window has, up to the budget; the
+            // picture is scaled up from there. A 720p window never is.
+            const float count = static_cast<float>(pixels.first) * static_cast<float>(pixels.second) * 1.0e-6f;
+            renderScale = window_ && settings.pixelBudget > 0.0f && count > settings.pixelBudget
+                ? std::max(std::sqrt(settings.pixelBudget / count), 0.25f) : 1.0f;
         }
         // YORK_RENDER_SCALE, YORK_SHADOW_SIZE, YORK_FOLIAGE_SCALE and
         // YORK_TERRAIN_DETAIL still override these inside the renderer.
@@ -474,6 +531,9 @@ namespace york::engine {
         if (std::getenv("YORK_FRAME_TIMING"))
             std::cerr << "[frame] graphics preset " << settings.preset << " render scale " << visualEngine_->renderScale() << '\n';
         visualEngine_->setShadowMapSize(settings.shadowResolution);
+        visualEngine_->setLite(!settings.softShadows);
+        visualEngine_->setLampShadowSize(settings.lampShadowResolution);
+        visualEngine_->setLodPixelError(1.5f / std::max(settings.modelDetail, 0.1f));
         landscape_.setFoliageLodScale(settings.foliageDetail);
         landscape_.setTerrainDetailScale(settings.terrainDetail);
     }
@@ -509,6 +569,7 @@ namespace york::engine {
         scripting_->setSceneLoader([this](std::string_view name) { requestScene(name); });
         scripting_->setAnimationClips([this](std::string_view key) { return animationClip(key); });
         scripting_->setMotionDatabases([this](std::string_view assetId) { return motionDatabase(assetId); });
+        scripting_->setWoundSheets([this](std::string_view filter, std::string_view flesh) { return woundSheet(filter, flesh); });
         scripting_->setPropertyContext(propertyContext());
     }
 
@@ -902,6 +963,9 @@ namespace york::engine {
             source->vertices = mesh.vertices;
             source->influences = mesh.skin;
             source->indices = mesh.indices;
+            source->primitives = mesh.primitives;
+            if (!mesh.morphs.empty())
+                source->morphs = std::make_shared<const std::vector<types::MorphTargetData>>(mesh.morphs);
             result[object.meshIndex] = std::move(source);
         }
         return result;
@@ -1022,6 +1086,30 @@ namespace york::engine {
             reportDiagnostic("cannot load animation asset " + std::string{assetId} + ": " + error.what());
             return nullptr;
         }
+    }
+
+    std::shared_ptr<const render::WoundSheet> Engine::woundSheet(const std::string_view filter, const std::string_view flesh) {
+        const std::pair key{std::string{filter}, std::string{flesh}};
+        if (const auto found = woundSheets_.find(key); found != woundSheets_.end())
+            return found->second;
+        const auto image = [this](const std::string &assetId) {
+            std::string bytes;
+            if (pack_) {
+                const std::string *data = pack_->find(std::string{pack::kImagePrefix} + assetId);
+                if (data == nullptr)
+                    throw std::runtime_error("no image asset '" + assetId + "'");
+                bytes = *data;
+            } else {
+                const auto read = audio::fileProvider(assetLocator_)(assetId);
+                if (!read)
+                    throw std::runtime_error("no image asset '" + assetId + "'");
+                bytes = *read;
+            }
+            return assets::decodeImage(assetId, {}, std::vector<std::uint8_t>{bytes.begin(), bytes.end()});
+        };
+        auto sheet = std::make_shared<const render::WoundSheet>(render::WoundSheet{image(key.first), image(key.second)});
+        woundSheets_.emplace(key, sheet);
+        return sheet;
     }
 
     std::shared_ptr<const MotionDatabase> Engine::motionDatabase(const std::string_view assetId) {
@@ -1265,7 +1353,7 @@ namespace york::engine {
                 // Simplifying a mesh into its levels of detail is the slow half of an upload and
                 // pure CPU work: do it here, on this thread, not on the one that owns the GPU.
                 for (types::MeshData &mesh : bundle->meshes)
-                    if (mesh.generateLods && mesh.skin.empty() && !mesh.vertices.empty())
+                    if (mesh.generateLods && !mesh.vertices.empty())
                         mesh.lodBuild = std::make_shared<const types::MeshLodBuild>(types::buildMeshLods(mesh));
                 const std::scoped_lock lock{preparedMutex_};
                 prepared_[id] = std::make_shared<types::VisualAssetBundle>(std::move(*bundle));
@@ -1507,6 +1595,7 @@ namespace york::engine {
         platform::boot::mark("engine: initialize begin");
         loading_->enter(LoadingService::Phase::Renderer, "Starting the renderer");
         if (visualEngine_) visualEngine_->initialize();
+        detectGraphicsPreset();
         platform::boot::mark("engine: renderer initialized");
         loading_->enter(LoadingService::Phase::Materials, "Preparing materials");
 
@@ -1527,6 +1616,30 @@ namespace york::engine {
         const render::SceneAssetHandles materialHandles = uploadVisual(buildMaterialBundle());
         materials_.bind(materialHandles.materials);
         platform::boot::mark("engine: procedural materials uploaded");
+        // One grid every WaterBody lays its surface on, wearing the standing-
+        // water material (a Blend water shader is the renderer's later work).
+        {
+            types::VisualAssetBundle water;
+            water.name = "YorkEngine water surface";
+            water.meshes.push_back(WaterBodyInstance::surfaceGridMesh());
+            const render::SceneAssetHandles surface = uploadVisual(water);
+            waters_.setSurface(surface.meshes.at(0), materials_.id(SurfaceMaterial::Puddle));
+        }
+        // Liquid that goes under the surface of open water joins it.
+        fluids_.setWater(
+            [this] {
+                std::vector<::york::fluid::StepParams::Water> regions;
+                for (const WaterBodyInstance::Plane &plane : waters_.regions())
+                    regions.push_back({.min = plane.min, .max = plane.max, .level = plane.level,
+                                       .slopeX = plane.slopeX, .slopeZ = plane.slopeZ});
+                return regions;
+            },
+            [this](const glm::vec3 position, const std::uint64_t units) { waters_.absorb(position, units); });
+        waters_.setFocus([this]() -> std::optional<glm::vec3> {
+            const CameraInstance *camera = observer_ != nullptr ? observer_->currentCamera() : nullptr;
+            if (camera == nullptr || camera->isDestroyed()) return std::nullopt;
+            return camera->worldPosition();
+        });
         // Photographic materials from assets/materials, decoded and uploaded
         // the first time a script names one. Absent assets leave only the
         // procedural set; YORK_PROCEDURAL_MATERIALS=1 forces that.
@@ -1695,6 +1808,9 @@ namespace york::engine {
         if (windowService != nullptr)
             windowService->beginDeferred();
         deferWindowQueries_ = true;
+        // Played, not tested or edited: smooth motion over exact poses.
+        const char *blend = std::getenv("YORK_BLEND_TICKS");
+        blendTicks_ = blend == nullptr || blend[0] != '0';
         // From here on scripts never wait for an asset (the boot was allowed to).
         setAsyncAssets(defaultAssetThreads() > 0);
         startSimWorker();
@@ -2009,6 +2125,8 @@ namespace york::engine {
 
     void Engine::step(const float deltaSeconds, const StepOptions options) {
         initialize();
+        // Last frame's picture is taken: everything back where the physics has it.
+        simulation_.showTicked();
         // Scripts hear about loading phases on the thread that runs them.
         if (options.runScripts)
             loading_->pump();
@@ -2033,6 +2151,7 @@ namespace york::engine {
             const CpuSection timed{CpuFrameProfiler::Fluids};
             fluids_.update(deltaSeconds * simulation_.timeScale());
         }
+        waters_.update();
         if (options.runScripts) {
             const CpuSection timed{CpuFrameProfiler::Heartbeat};
             scripting_->heartbeat(deltaSeconds);
@@ -2047,6 +2166,8 @@ namespace york::engine {
                 // The day clock, cloud drift and gusts run with the game too.
                 environment_.update(deltaSeconds * simulation_.timeScale());
             }
+            if (blendTicks_ && options.simulate)
+                simulation_.showBetweenTicks();
             // Animated poses are final for this frame; scripts may now correct
             // them (foot IK, look-at) without the Animators overwriting it.
             if (options.runScripts) {
@@ -2211,7 +2332,6 @@ namespace york::engine {
         snapshot.hasUi = false;
         // Stable entries in snapshot.items belong to this slot and can be
         // reused even though its live backing stores are rewritten below.
-        snapshot.deformedStore.clear();
         snapshot.stainImpactStore.clear();
         snapshot.batches.clear();
         snapshot.transformStore.clear();
@@ -2295,8 +2415,10 @@ namespace york::engine {
 
         // Deep-copy the items and re-point each deformedVertices span into the
         // snapshot's own store (the sim worker rewrites the live deformed data
-        // next frame). The store is reserved to the exact total first, so it
-        // never reallocates and the spans we set below stay valid.
+        // next frame). The store is grown to the exact total first, so it
+        // never reallocates and the spans we set below stay valid. The bodies
+        // of a crowd are megabytes and nothing else runs meanwhile, so the
+        // copies are left to the skinning threads.
         const auto prefix = sceneItems.size();
         const auto revision = visualScene_.packetRevision();
         const bool cached = VisualScene::usePersistentPackets() && snapshot.packetRevision == revision &&
@@ -2323,16 +2445,23 @@ namespace york::engine {
             deformedTotal += item.deformedVertices.size();
             impactTotal += item.stainImpacts.size();
         }
-        snapshot.deformedStore.reserve(deformedTotal);
+        // Never shrunk: a resize would clear what is about to be overwritten.
+        if (snapshot.deformedStore.size() < deformedTotal)
+            snapshot.deformedStore.resize(deformedTotal);
+        std::size_t deformedUsed = 0;
+        deformedCopies_.clear();
         snapshot.stainImpactStore.reserve(impactTotal);
         for (std::size_t i = 0; i < count; ++i) {
             auto &item = snapshot.items[index(i)];
             if (!item.deformedVertices.empty()) {
-                const auto offset = snapshot.deformedStore.size();
-                snapshot.deformedStore.insert(snapshot.deformedStore.end(),
-                                              item.deformedVertices.begin(), item.deformedVertices.end());
-                item.deformedVertices = std::span<const types::Vertex>{
-                    snapshot.deformedStore.data() + offset, item.deformedVertices.size()};
+                types::Vertex *const to = snapshot.deformedStore.data() + deformedUsed;
+                deformedUsed += item.deformedVertices.size();
+                // In pieces, so one large body does not hold up the rest.
+                constexpr std::size_t kPiece = 4096;
+                for (std::size_t at = 0; at < item.deformedVertices.size(); at += kPiece)
+                    deformedCopies_.emplace_back(item.deformedVertices.subspan(
+                        at, std::min(kPiece, item.deformedVertices.size() - at)), to + at);
+                item.deformedVertices = std::span<const types::Vertex>{to, item.deformedVertices.size()};
             }
             if (!item.stainImpacts.empty()) {
                 const auto offset = snapshot.stainImpactStore.size();
@@ -2342,6 +2471,15 @@ namespace york::engine {
                     snapshot.stainImpactStore.data() + offset, item.stainImpacts.size()};
             }
         }
+
+        const auto copyPieces = [this](const std::size_t begin, const std::size_t end) {
+            for (std::size_t i = begin; i < end; ++i)
+                std::ranges::copy(deformedCopies_[i].first, deformedCopies_[i].second);
+        };
+        if (auto *workers = animation_.workers(); workers != nullptr && deformedCopies_.size() > 1)
+            workers->parallelFor(deformedCopies_.size(), copyPieces);
+        else
+            copyPieces(0, deformedCopies_.size());
 
         // Same for instance batches: copy the transforms the Landscape keeps
         // only until its next build into the snapshot's own store.

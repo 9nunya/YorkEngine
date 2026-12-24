@@ -1,64 +1,26 @@
 #version 450
 
-// Screen-space reflections, added onto the opaque scene after ambient
-// occlusion and before the fog. Smooth surfaces reflect what is on screen;
-// where the ray leaves the screen the sky map stands in, which the surface's
-// image lighting already contains, so nothing is added there. The pass adds
-// what the ray found less the sky light the surface already reflected: on a
-// hit the pre-existing sky specular is replaced (and the sum may be negative
-// per channel), on a miss it is left exactly as it was.
+// Screen-space reflections at half resolution: what the mirror ray of every
+// other pixel meets on screen. rgb is the light found there times how much of
+// it counts (fading at the screen's edge), a that share. An a below 0 marks a
+// pixel that does not reflect at all; ssr_apply.frag passes over those.
 
 layout(location = 0) in vec2 vUv;
 layout(location = 0) out vec4 outColor;
 
-// The scene as lit so far (a copy), the opaque depth, the surface the pass
-// reflects in (rg octahedral normal, b roughness, a share of image light),
-// and the sky map that stood in before this pass.
+// The scene as lit so far, the opaque depth, the surface the pass reflects in
+// (rg octahedral normal, b occlusion step + roughness, a reflectance).
 layout(set = 0, binding = 0) uniform sampler2D sceneColor;
-layout(set = 0, binding = 1) uniform sampler2D depthMap;
-layout(set = 0, binding = 2) uniform sampler2D surfaceMap;
-layout(set = 0, binding = 3) uniform sampler2D skyMap;
 
-layout(push_constant) uniform Reflection {
-    vec4 projection;   // P[0][0], P[1][1], P[2][2], P[3][2]
-    vec4 viewToWorld0; // columns of the camera rotation
-    vec4 viewToWorld1;
-    vec4 viewToWorld2;
-    vec4 params;       // xy 1 / size, z frame, w sky light intensity
-    vec4 params2;      // x strength, y max ray length (m)
-} reflection;
+#include "ssr_common.glsl"
 
-#include "sky_map.glsl"
-
-const int kMaxSteps = 48;
-
-vec3 octDecode(vec2 e) {
-    vec3 n = vec3(e, 1.0 - abs(e.x) - abs(e.y));
-    if (n.z < 0.0)
-        n.xy = (1.0 - abs(n.yx)) *
-               vec2(n.x >= 0.0 ? 1.0 : -1.0, n.y >= 0.0 ? 1.0 : -1.0);
-    return normalize(n);
-}
-
-// Forward distance (metres, along -Z) of a depth-buffer sample.
-float forwardDepth(float d) {
-    // perspectiveRH_ZO: z = P[3][2] / (-d - P[2][2]) is negative in front of
-    // the camera.
-    return -reflection.projection.w / (d + reflection.projection.z);
-}
-
-vec3 viewPosition(vec2 uv, float d) {
-    float w = forwardDepth(d);
-    vec2 ndc = vec2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
-    return vec3(ndc.x * w / reflection.projection.x,
-                ndc.y * w / reflection.projection.y, -w);
-}
+const int kMaxSteps = 24;
 
 // The uv of a view-space point, and its forward distance.
 vec2 projectToUv(vec3 p, out float w) {
     w = -p.z;
-    return vec2(0.5 + 0.5 * reflection.projection.x * p.x / w,
-                0.5 - 0.5 * reflection.projection.y * p.y / w);
+    return vec2(0.5 + 0.5 * (reflection.projection.x * p.x / w - reflection.params2.z),
+                0.5 - 0.5 * (reflection.projection.y * p.y / w - reflection.params2.w));
 }
 
 float interleavedGradientNoise(vec2 pixel, float frame) {
@@ -67,40 +29,26 @@ float interleavedGradientNoise(vec2 pixel, float frame) {
 }
 
 void main() {
-    vec4 surface = textureLod(surfaceMap, vUv, 0.0);
-    // Grass, unlit materials, and anything with no image light to replace.
-    if (surface.a <= 0.0) {
-        outColor = vec4(0.0);
+    // Half pixels lie between four of the scene's: stand on one of them.
+    vec2 at = (floor(vUv / reflection.params.xy + 1.0e-3) + 0.5) * reflection.params.xy;
+    vec4 surface = textureLod(surfaceMap, at, 0.0);
+    float d = textureLod(depthMap, at, 0.0).r;
+    // Leave before paying for a march nothing would show.
+    if (reflectionStrength(surface) <= 0.0 || d >= 1.0) {
+        outColor = vec4(0.0, 0.0, 0.0, -1.0);
         return;
     }
-    float d = textureLod(depthMap, vUv, 0.0).r;
-    if (d >= 1.0) {
-        outColor = vec4(0.0);
-        return;
-    }
-
-    vec3 N = octDecode(surface.rg);
-    // The surface stores the world normal; the view basis turns it (and the
-    // reflected ray) into the space the depth buffer lives in.
-    vec3 Nv = vec3(dot(reflection.viewToWorld0.xyz, N),
-                   dot(reflection.viewToWorld1.xyz, N),
-                   dot(reflection.viewToWorld2.xyz, N));
-
-    vec3 origin = viewPosition(vUv, d);
+    float roughness = reflectionRoughness(surface);
+    vec3 Nv = viewNormal(surface);
+    vec3 origin = viewPosition(at, d);
     vec3 incident = normalize(origin);
     if (dot(Nv, -incident) <= 0.0) {
         outColor = vec4(0.0);
         return;
     }
-    vec3 ray = normalize(reflect(incident, Nv));
-
-    float roughness = clamp(surface.b, 0.0, 1.0);
-    vec3 worldRay = mat3(reflection.viewToWorld0.xyz, reflection.viewToWorld1.xyz,
-                         reflection.viewToWorld2.xyz) * ray;
-    // The same prefiltered sky sample standard.frag added to the ambient:
-    // this is what the reflection replaces.
-    float maxMip = float(textureQueryLevels(skyMap) - 1);
-    vec3 sky = textureLod(skyMap, skyMapUv(worldRay), roughness * max(maxMip - 1.0, 0.0)).rgb;
+    vec3 ray = mirrorRay(incident, Nv);
+    vec3 surfacePoint = origin;
+    origin += Nv * (0.004 - origin.z * 0.0015);
 
     // Only as far as the ray stays in front of the near plane.
     float maxDistance = max(reflection.params2.y, 1.0);
@@ -115,19 +63,20 @@ void main() {
     }
     float unused;
     vec2 endUv = projectToUv(end, unused);
+    vec2 startUv = projectToUv(origin, unused);
 
     // Leave the march where it leaves the screen; a ray that ends in sky has
     // no better answer than the sky light already there.
-    vec2 delta = endUv - vUv;
+    vec2 delta = endUv - startUv;
     float exit = 1.0;
     if (delta.x > 1.0e-6)
-        exit = min(exit, (1.0 - vUv.x) / delta.x);
+        exit = min(exit, (1.0 - startUv.x) / delta.x);
     else if (delta.x < -1.0e-6)
-        exit = min(exit, -vUv.x / delta.x);
+        exit = min(exit, -startUv.x / delta.x);
     if (delta.y > 1.0e-6)
-        exit = min(exit, (1.0 - vUv.y) / delta.y);
+        exit = min(exit, (1.0 - startUv.y) / delta.y);
     else if (delta.y < -1.0e-6)
-        exit = min(exit, -vUv.y / delta.y);
+        exit = min(exit, -startUv.y / delta.y);
     if (exit <= 0.0) {
         outColor = vec4(0.0);
         return;
@@ -141,48 +90,75 @@ void main() {
     float invW0 = 1.0 / w0;
     float invW1 = 1.0 / w1;
     float previous = 0.0;
+    float previousW = w0;
 
     for (int i = 0; i < steps; ++i) {
         float s = (float(i) + jitter) / float(steps) * exit;
-        vec2 uv = mix(vUv, endUv, s);
+        vec2 uv = mix(startUv, endUv, s);
         // Perspective-correct: 1 / w is linear in screen space.
         float w = 1.0 / mix(invW0, invW1, s);
         float sceneDepth = textureLod(depthMap, uv, 0.0).r;
         if (sceneDepth >= 1.0) {
             previous = s;
+            previousW = w;
             continue;
         }
         float sceneW = forwardDepth(sceneDepth);
         float gap = w - sceneW;
         float bias = 0.02 + sceneW * 0.0015;
         float thickness = min(max(0.3, sceneW * 0.02), 4.0);
-        if (gap > bias && gap < thickness) {
+        // The ray went behind something within this step. A long step passes
+        // a wall by more than any thickness, so where the step began counts.
+        if (gap > bias && min(previousW, w) < sceneW + thickness) {
             // Refine the crossing between the last clear step and this one.
             float lo = previous;
             float hi = s;
             for (int r = 0; r < 5; ++r) {
                 float mid = 0.5 * (lo + hi);
-                float midScene = textureLod(depthMap, mix(vUv, endUv, mid), 0.0).r;
+                float midScene = textureLod(depthMap, mix(startUv, endUv, mid), 0.0).r;
                 float midW = 1.0 / mix(invW0, invW1, mid);
                 if (midScene < 1.0 && midW - forwardDepth(midScene) > bias)
                     hi = mid;
                 else
                     lo = mid;
             }
-            vec2 hitUv = mix(vUv, endUv, hi);
+            vec2 hitUv = mix(startUv, endUv, hi);
+            // Truly there, and not the flat ground the ray set out from.
+            float foundDepth = textureLod(depthMap, hitUv, 0.0).r;
+            vec3 found = viewPosition(hitUv, foundDepth);
+            float behind = 1.0 / mix(invW0, invW1, hi) + found.z;
+            if (foundDepth >= 1.0 || behind > thickness || dot(found - surfacePoint, Nv) < 0.015 - surfacePoint.z * 0.002) {
+                previous = s;
+                previousW = w;
+                continue;
+            }
             vec2 edge = smoothstep(vec2(0.0), vec2(0.02), hitUv) *
                         (1.0 - smoothstep(vec2(0.98), vec2(1.0), hitUv));
             float fade = edge.x * edge.y;
-            // Sharp screen hits on rough surfaces look like smeared noise:
-            // hand those pixels back to their prefiltered sky reflection.
-            float smoothness = 1.0 - smoothstep(0.35, 0.75, roughness);
-            float weight = surface.a * reflection.params.w *
-                           clamp(reflection.params2.x, 0.0, 2.0) * smoothness * fade;
-            vec3 hit = textureLod(sceneColor, hitUv, 0.0).rgb;
-            outColor = vec4(weight * (hit - sky), 0.0);
+            // A rough surface gathers a cone of the scene, wider the further
+            // the ray went. A lamp in it is held back, or a few taps of so
+            // bright a spot sparkle instead of glowing.
+            float hitW = 1.0 / mix(invW0, invW1, hi);
+            vec3 hitPoint = origin + ray * ((hitW - w0) / (abs(ray.z) > 1.0e-3 ? -ray.z : 1.0e-3));
+            float travelled = min(abs(ray.z) > 1.0e-3 ? distance(hitPoint, origin) : 5.0, maxDistance);
+            float cone = roughness * roughness * travelled * reflection.projection.y * 0.5 / hitW;
+            float spin = jitter * 6.2831853;
+            vec3 hit = vec3(0.0);
+            const int taps = 4;
+            for (int k = 0; k < taps; ++k) {
+                float r = sqrt((float(k) + 0.5) / float(taps)) * min(cone, 0.08);
+                float a = float(k) * 2.3999632 + spin;
+                // Reflections off flat ground stretch up the screen.
+                vec2 offset = vec2(cos(a) * 0.5 * reflection.projection.x / reflection.projection.y, sin(a)) * r;
+                vec3 tap = max(textureLod(sceneColor, hitUv + offset, 0.0).rgb, vec3(0.0));
+                hit += tap * min(1.0, 12.0 / max(max(tap.r, tap.g), max(tap.b, 1.0e-4)));
+            }
+            hit /= float(taps);
+            outColor = vec4(hit * fade, fade);
             return;
         }
         previous = s;
+        previousW = w;
     }
     // No hit: the sky light already on the surface stays as it is.
     outColor = vec4(0.0);

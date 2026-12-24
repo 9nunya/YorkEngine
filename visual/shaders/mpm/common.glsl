@@ -57,9 +57,17 @@ const uint kImpactStruck = 0u;
 const uint kImpactFilm = 1u;
 const uint kImpactSprayDeposit = 2u;
 const uint kImpactSprayAbsorbed = 3u;
+const uint kImpactSmear = 4u;
+// Liquid that went under the surface of open water (water.glsl): it left the
+// solver there. Its `particle` word holds its volume in whole spray units
+// (kSprayVolumeUnit), for the WaterBody to take exactly.
+const uint kImpactWater = 5u;
 
 // Particle flags (attrib.y).
 const uint kFlagContact = 1u; // touching a collider or wall: impacts only on arrival
+// Bits 8-31: how much of its own volume the particle has left on surfaces as
+// smears, in 1/kSmearScale of its rest volume (g2p.comp smear()).
+const uint kSmearScale = 16777215u;
 
 struct Header {
     vec4 origin;    // xyz grid origin (m), w cell size h (m)
@@ -74,6 +82,10 @@ struct Header {
     vec4 tuning;    // x viscous CFL safety, y drawn radius (m), z contact band (m), w removed-material mask (uint bits)
     vec4 spray;     // x break-up material mask (uint bits), y spray hash cell (m), z break-up speed (m/s), w max break-ups (uint bits)
     uvec4 sprayCounts; // x spray drops uploaded this frame, y spray capacity, z drops per broken-up particle, w volume units per bulk particle
+    // Open water (water.glsl): up to kMaxWaters bodies whose surface takes liquid.
+    vec4 waterInfo;    // x body count (uint bits), y materials that sink into it (uint bits), z depth below the surface at which liquid joins it (m)
+    vec4 waterRect[4]; // xmin, zmin, xmax, zmax (m)
+    vec4 waterPlane[4];// the surface: x level at the rectangle's centre (m), y slope along x, z slope along z
 };
 
 struct Material {
@@ -88,7 +100,7 @@ struct Collider {
     vec4 extents;  // xyz shape size (see ColliderShape), w friction
     vec4 velocity; // xyz linear (m/s), w stickiness
     vec4 angular;  // xyz angular (rad/s)
-    uvec4 meta;    // x shape: 0 sphere, 1 box, 2 capsule, 3 plane; y 1 when a settled film on it may be absorbed
+    uvec4 meta;    // x shape: 0 sphere, 1 box, 2 capsule, 3 plane, 4 hull (hull.glsl; z first plane, w count); y bit 0 a settled film on it may be absorbed, bit 1 liquid sliding on it leaves smears
 };
 
 // Quadratic B-spline weights over the 3 nodes from `base`, fx = x/h - base

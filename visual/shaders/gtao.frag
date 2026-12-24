@@ -15,23 +15,29 @@ vec3 viewPosition(vec2 uv, float d) {
     return p.xyz / p.w;
 }
 
+// The centre of the depth texel a nearest tap at `uv` reads. Half resolution
+// centres fall exactly on the corner of four full resolution texels: placing
+// the tap's depth at `uv` instead tilts every flat floor by up to half a
+// texel, a different way in each row, which shows as bands.
+vec2 depthTexel(vec2 uv) {
+    vec2 size = vec2(textureSize(depth, 0));
+    return (floor(uv * size + 1.0e-3) + 0.5) / size;
+}
+
 vec3 viewPosition(vec2 uv) {
+    uv = depthTexel(uv);
     return viewPosition(uv, textureLod(depth, uv, 0.0).r);
 }
 
 void main() {
-    float d = textureLod(depth, vUv, 0.0).r;
+    vec2 here = depthTexel(vUv);
+    float d = textureLod(depth, here, 0.0).r;
     if (d >= 1.0) {
         outOcclusion = vec4(0.0);
         return;
     }
     vec2 texel = cinematic.extra.zw;
-    // The projection is constant across the stencil. Reuse its unprojected
-    // origin and depth column, then advance along one unprojected ray.
-    vec4 rayOrigin = cinematic.reprojection * vec4(vUv.x * 2.0 - 1.0, 1.0 - vUv.y * 2.0, 0.0, 1.0);
-    vec4 depthAxis = cinematic.reprojection[2];
-    vec4 homogeneous = rayOrigin + depthAxis * d;
-    vec3 P = homogeneous.xyz / homogeneous.w;
+    vec3 P = viewPosition(here, d);
     float radius = cinematic.amounts.x;
     // The radius on screen, as a fraction of its height.
     float screenRadius = min(radius * cinematic.lens.z * 0.5 / max(-P.z, 0.01), 0.12);
@@ -41,10 +47,10 @@ void main() {
     }
     // Normal from the depth: of each pair of neighbours, the nearer in
     // depth, so silhouettes do not bend it.
-    vec3 right = viewPosition(vUv + vec2(texel.x, 0.0)) - P;
-    vec3 left = P - viewPosition(vUv - vec2(texel.x, 0.0));
-    vec3 down = viewPosition(vUv + vec2(0.0, texel.y)) - P;
-    vec3 up = P - viewPosition(vUv - vec2(0.0, texel.y));
+    vec3 right = viewPosition(here + vec2(texel.x, 0.0)) - P;
+    vec3 left = P - viewPosition(here - vec2(texel.x, 0.0));
+    vec3 down = viewPosition(here + vec2(0.0, texel.y)) - P;
+    vec3 up = P - viewPosition(here - vec2(0.0, texel.y));
     vec3 dx = abs(right.z) < abs(left.z) ? right : left;
     vec3 dy = abs(down.z) < abs(up.z) ? down : up;
     vec3 N = normalize(cross(dy, dx));
@@ -65,17 +71,14 @@ void main() {
     const mat2 turn = mat2(0.5, 0.8660254, -0.8660254, 0.5);
     for (int i = 0; i < directions; ++i) {
         vec2 radialStep = direction * scale;
-        vec4 rayStep = 2.0 * (radialStep.x * cinematic.reprojection[0] - radialStep.y * cinematic.reprojection[1]);
         for (int j = 0; j < steps; ++j) {
             float t = (float(j) + jitter) / float(steps);
             t *= t;
             float stepFraction = t + pixelStep;
-            vec2 uv = vUv + radialStep * stepFraction;
+            vec2 uv = here + radialStep * stepFraction;
             if (any(lessThan(uv, vec2(0.0))) || any(greaterThan(uv, vec2(1.0))))
                 break;
-            float sampleDepth = textureLod(depth, uv, 0.0).r;
-            vec4 samplePoint = rayOrigin + rayStep * stepFraction + depthAxis * sampleDepth;
-            vec3 v = samplePoint.xyz / samplePoint.w - P;
+            vec3 v = viewPosition(uv) - P;
             float distance2 = dot(v, v);
             float falloff = clamp(1.0 - distance2 * inverseRadius2, 0.0, 1.0);
             occlusion += max(dot(N, v) * inversesqrt(max(distance2, 1.0e-6)) - 0.08, 0.0) * falloff;

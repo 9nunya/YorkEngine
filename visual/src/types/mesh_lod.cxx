@@ -13,10 +13,40 @@ namespace york::types {
     MeshLodBuild buildMeshLods(const MeshData &data) {
         MeshLodBuild build;
         build.indices = data.indices;
-        // Skinned vertices are deformed per frame from weights simplification
-        // does not see; leave them at full detail.
-        if (!data.generateLods || !data.skin.empty() || data.vertices.empty())
+        if (!data.generateLods || data.vertices.empty())
             return build;
+        // Skinned vertices are deformed per frame from weights simplification
+        // does not see: what is looked at keeps its full detail, and only the
+        // shadow, a silhouette on the ground, is made simpler.
+        if (!data.skin.empty()) {
+            MeshLod shadow;
+            const float *positions = &data.vertices.front().position.x;
+            bool reduced = false;
+            for (const MeshPrimitiveData &primitive : data.primitives) {
+                std::vector<uint32_t> welded(primitive.indexCount), simple(primitive.indexCount);
+                meshopt_generateShadowIndexBuffer(welded.data(), data.indices.data() + primitive.firstIndex,
+                                                  primitive.indexCount, positions, data.vertices.size(),
+                                                  sizeof(glm::vec3), sizeof(Vertex));
+                float error = 0.0f;
+                simple.resize(meshopt_simplify(simple.data(), welded.data(), welded.size(), positions,
+                                               data.vertices.size(), sizeof(Vertex),
+                                               std::max<size_t>(primitive.indexCount / 5 / 3 * 3, 300), 0.01f, 0, &error));
+                if (simple.size() < 3)
+                    simple = std::move(welded);
+                meshopt_optimizeVertexCache(simple.data(), simple.data(), simple.size(), data.vertices.size());
+                MeshPrimitiveData made = primitive;
+                made.firstIndex = static_cast<uint32_t>(build.indices.size());
+                made.indexCount = static_cast<uint32_t>(simple.size());
+                reduced |= made.indexCount < primitive.indexCount;
+                build.indices.insert(build.indices.end(), simple.begin(), simple.end());
+                shadow.primitives.push_back(made);
+            }
+            if (reduced)
+                build.shadow = std::move(shadow);
+            else
+                build.indices = data.indices;
+            return build;
+        }
 
         constexpr uint32_t kMinIndices = 360;  // 120 triangles
         struct Step { float ratio; float error; };

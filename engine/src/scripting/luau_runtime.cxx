@@ -48,6 +48,7 @@
 #include "lua.h"
 #include "lualib.h"
 #include "luacode.h"
+#include "luacodegen.h"
 
 namespace {
     // Opt-in sampling profiler (YORK_LUAU_PROFILE=1): a thread raises a flag
@@ -125,8 +126,10 @@ namespace york::engine {
 
         // Debug level 2 keeps local names so the editor debugger can show and
         // evaluate them; it adds debug info only and does not change codegen.
-        lua_CompileOptions &compileOptions() {
-            static lua_CompileOptions options = [] {
+        // Level 1: level 2 inlines, and a small function would go missing from
+        // error traces and breakpoints. Packed games are compiled with it.
+        lua_CompileOptions compileOptions() {
+            static const lua_CompileOptions options = [] {
                 lua_CompileOptions defaults{};
                 defaults.optimizationLevel = 1;
                 defaults.debugLevel = 2;
@@ -155,6 +158,10 @@ namespace york::engine {
             state = luaL_newstate();
             if (!state) throw std::bad_alloc{};
             luaL_openlibs(state);
+            // YORK_LUAU_NATIVE=0 keeps every script on the interpreter.
+            const char *wanted = std::getenv("YORK_LUAU_NATIVE");
+            native = (wanted == nullptr || wanted[0] != '0') && luau_codegen_supported() != 0;
+            if (native) luau_codegen_create(state);
             lua_callbacks(state)->userdata = this;
             // print() goes to the host (the editor's Output panel) when one
             // is attached, and to stdout otherwise, one line per call.
@@ -342,9 +349,10 @@ namespace york::engine {
             if (running) throw std::logic_error("Luau runtime cannot execute recursively");
             seal();
             const std::string name{sourceName.empty() ? "script.luau" : sourceName};
+            lua_CompileOptions options = compileOptions();
             size_t bytecodeSize = 0;
             std::unique_ptr<char, decltype(&std::free)> bytecode{
-                luau_compile(source.data(), source.size(), &compileOptions(), &bytecodeSize), &std::free};
+                luau_compile(source.data(), source.size(), &options, &bytecodeSize), &std::free};
             if (!bytecode) throw std::bad_alloc{};
 
             lua_State *thread = lua_newthread(state);
@@ -356,7 +364,7 @@ namespace york::engine {
             if (status == LUA_OK) {
                 registerChunk(thread, name);
                 running = true;
-                deadline = std::chrono::steady_clock::now() + budget;
+                deadline = std::chrono::steady_clock::now() + loadBudget();
                 status = lua_pcall(thread, 0, 0, 1);
                 running = false;
             }
@@ -443,7 +451,7 @@ namespace york::engine {
             const bool nested = running;
             if (!nested) {
                 running = true;
-                deadline = std::chrono::steady_clock::now() + budget;
+                deadline = std::chrono::steady_clock::now() + loadBudget();
             }
             loading.push_back(key);
             if (status == LUA_OK)
@@ -482,7 +490,7 @@ namespace york::engine {
             if (status == LUA_OK) {
                 registerChunk(thread, std::string{name});
                 running = true;
-                deadline = std::chrono::steady_clock::now() + budget;
+                deadline = std::chrono::steady_clock::now() + loadBudget();
                 status = lua_pcall(thread, 0, 0, 1);
                 running = false;
             }
@@ -557,9 +565,10 @@ namespace york::engine {
             } else {
                 if (std::find(loading.begin(), loading.end(), key) != loading.end())
                     throw std::runtime_error("cyclic require of '" + name + "'");
+                lua_CompileOptions options = compileOptions();
                 size_t bytecodeSize = 0;
                 std::unique_ptr<char, decltype(&std::free)> bytecode{
-                    luau_compile(builtin.source.data(), builtin.source.size(), &compileOptions(), &bytecodeSize),
+                    luau_compile(builtin.source.data(), builtin.source.size(), &options, &bytecodeSize),
                     &std::free};
                 if (!bytecode) throw std::bad_alloc{};
                 lua_State *module = lua_newthread(thread);
@@ -572,7 +581,7 @@ namespace york::engine {
                 const bool nested = running;
                 if (!nested) {
                     running = true;
-                    deadline = std::chrono::steady_clock::now() + budget;
+                    deadline = std::chrono::steady_clock::now() + loadBudget();
                 }
                 loading.push_back(key);
                 if (status == LUA_OK)
@@ -627,9 +636,10 @@ namespace york::engine {
             if (const RunContext context = scriptRunContext(source); !runsIn(context, activeContexts))
                 throw std::runtime_error("'" + location.name + "' is " + std::string{runContextName(context)} +
                                          "-only and cannot be required in this run");
+            lua_CompileOptions options = compileOptions();
             size_t bytecodeSize = 0;
             std::unique_ptr<char, decltype(&std::free)> bytecode{
-                luau_compile(source.data(), source.size(), &compileOptions(), &bytecodeSize), &std::free};
+                luau_compile(source.data(), source.size(), &options, &bytecodeSize), &std::free};
             if (!bytecode) throw std::bad_alloc{};
 
             lua_State *module = lua_newthread(thread);
@@ -644,7 +654,7 @@ namespace york::engine {
             const bool nested = running;
             if (!nested) {
                 running = true;
-                deadline = std::chrono::steady_clock::now() + budget;
+                deadline = std::chrono::steady_clock::now() + loadBudget();
             }
             loading.push_back(key);
             if (status == LUA_OK)
@@ -898,12 +908,21 @@ namespace york::engine {
             };
         }
 
+        // A script's first run builds whole maps, on machines of any speed; its
+        // callbacks later run every frame. Only the latter are kept short.
+        [[nodiscard]] std::chrono::milliseconds loadBudget() const {
+            return debugHost != nullptr ? budget : budget * 15;
+        }
+
         void registerChunk(lua_State *thread, const std::string &source) {
             // Keep the chunk's function so breakpoints toggled later reach it.
             lua_pushvalue(thread, -1);
             const int reference = lua_ref(thread, -1);
             lua_pop(thread, 1);
             loadedChunks.emplace_back(source, reference);
+            // To machine code, unless a debugger is there to step through it.
+            // What cannot be compiled stays interpreted, with the same results.
+            if (native && debugHost == nullptr) luau_codegen_compile(thread, -1);
             if (const auto found = breakpoints.find(source); found != breakpoints.end())
                 for (const int line : found->second)
                     lua_breakpoint(thread, -1, line, 1);
@@ -1129,9 +1148,10 @@ namespace york::engine {
             // Try as an expression first, then as a statement.
             std::string result;
             for (const std::string &candidate : {"return " + std::string{expression}, std::string{expression}}) {
+                lua_CompileOptions options = compileOptions();
                 size_t bytecodeSize = 0;
                 std::unique_ptr<char, decltype(&std::free)> bytecode{
-                    luau_compile(candidate.data(), candidate.size(), &compileOptions(), &bytecodeSize), &std::free};
+                    luau_compile(candidate.data(), candidate.size(), &options, &bytecodeSize), &std::free};
                 if (!bytecode)
                     break;
                 if (luau_load(thread, "=console", bytecode.get(), bytecodeSize, environment) != LUA_OK) {
@@ -1176,6 +1196,7 @@ namespace york::engine {
         std::chrono::milliseconds budget;
         std::chrono::steady_clock::time_point deadline{};
         std::uint32_t interruptCount{};
+        bool native{};
         bool running{};
         bool sealed{};
         unsigned callbackDepth{};
@@ -1295,6 +1316,13 @@ namespace york::engine {
         if (!impl_->animationBridge)
             throw std::logic_error("Luau animation requires a World-backed runtime");
         impl_->animationBridge->setClipResolver(std::move(resolver));
+    }
+
+    void LuauRuntime::setWoundSheets(
+        std::function<std::shared_ptr<const render::WoundSheet>(std::string_view, std::string_view)> resolver) {
+        if (!impl_->animationBridge)
+            throw std::logic_error("Luau animation requires a World-backed runtime");
+        impl_->animationBridge->setWoundResolver(std::move(resolver));
     }
 
     void LuauRuntime::setMotionDatabases(std::function<std::shared_ptr<const MotionDatabase>(std::string_view)> resolver) {

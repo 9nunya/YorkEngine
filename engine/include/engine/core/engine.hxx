@@ -37,6 +37,7 @@
 #include "engine/core/world/world.hxx"
 #include "engine/filesystem/file_system_service.hxx"
 #include "engine/fluid/fluid_system.hxx"
+#include "engine/fluid/water_system.hxx"
 #include "engine/input/input_service.hxx"
 #include "engine/input/window_input_device.hxx"
 #include "engine/physics/simulation.hxx"
@@ -92,8 +93,8 @@ namespace york::engine {
         // Internal scene render resolution as a fraction of the window
         // framebuffer (1.0 = native). Lower values trade sharpness for a large
         // GPU saving in fill-bound scenes; the UI stays crisp. YORK_RENDER_SCALE
-        // overrides it at runtime. 0 = auto: 90% of one rendered pixel per
-        // window point (0.45 on a 2x Retina screen, 0.9 on a 1x screen).
+        // overrides it at runtime. 0 = auto: native, up to the graphics
+        // settings' pixel budget.
         float renderScale{1.0f};
         // Global multiplier on Forest LOD/billboard distances (1.0 = authored).
         // Below 1 pulls tree LODs in, cutting the geometry-bound tree cost.
@@ -110,7 +111,8 @@ namespace york::engine {
         // YORK_FULL_POST=1 keeps them.
         bool lightPostEffects{false};
         // A GraphicsService preset to start from ("Low", "Medium", "High",
-        // "Ultra"). Empty seeds the service from the knobs above with
+        // "Ultra", or "Auto" for the one this machine should run smoothly;
+        // YORK_GRAPHICS overrides it). Empty seeds the service from the knobs above with
         // anti-aliasing off.
         std::string graphicsPreset;
         // No window, GPU, audio device or input: a dedicated server. The
@@ -334,6 +336,9 @@ namespace york::engine {
         // Motion-matching database (.yorkmotion) by asset id, parsed once and
         // cached; from the game pack in a built game. Null when unknown.
         [[nodiscard]] std::shared_ptr<const MotionDatabase> motionDatabase(std::string_view assetId);
+        // The two images of a wound sheet (MeshPart SetWounds) by asset id,
+        // decoded once. Throws when either cannot be read.
+        [[nodiscard]] std::shared_ptr<const render::WoundSheet> woundSheet(std::string_view filter, std::string_view flesh);
         // Drops a cached database so the next motionDatabase() reads the file
         // again. The editor calls this after saving edits in place.
         void forgetMotionDatabase(std::string_view assetId);
@@ -351,6 +356,7 @@ namespace york::engine {
         [[nodiscard]] physics::Simulation &simulation() noexcept { return simulation_; }
         // Every Fluid in the World: stepped with the physics, drawn with the World.
         [[nodiscard]] FluidSystem &fluids() noexcept { return fluids_; }
+        [[nodiscard]] WaterSystem &waters() noexcept { return waters_; }
         [[nodiscard]] const physics::Simulation &simulation() const noexcept { return simulation_; }
         [[nodiscard]] LuauRuntime &scripting() noexcept { return *scripting_; }
         [[nodiscard]] const LuauRuntime &scripting() const noexcept { return *scripting_; }
@@ -476,6 +482,8 @@ namespace york::engine {
         void gatherFrame(FrameSnapshot &snapshot);
         // Main thread only: pushes changed GraphicsService values to the renderer.
         void applyGraphicsChanges();
+        // Picks the preset "Auto" stands for on this machine.
+        void detectGraphicsPreset();
         void submitFrame(const FrameSnapshot &snapshot);
         // Reads window geometry on the main thread for updateUi, which runs on
         // the sim worker and must not call GLFW (main-thread-only on macOS).
@@ -536,6 +544,7 @@ namespace york::engine {
         Landscape landscape_;
         // Steps on the simulation's ticks: declared after it, destroyed before it.
         FluidSystem fluids_;
+        WaterSystem waters_;
         std::unique_ptr<input::WindowInputDevice> inputDevice_;
         std::unique_ptr<input::InputDevice> offscreenInput_;
         // Destroy scripting before the World and services it will eventually bind.
@@ -574,6 +583,7 @@ namespace york::engine {
         std::optional<std::filesystem::path> projectAssetsFor_;
         std::shared_ptr<const pack::GamePack> pack_;
         std::map<std::string, std::shared_ptr<const MotionDatabase>, std::less<>> motionDatabases_;
+        std::map<std::pair<std::string, std::string>, std::shared_ptr<const render::WoundSheet>> woundSheets_;
         std::optional<Project> sceneProject_;
         std::optional<std::pair<std::string, std::string>> pendingScene_;
         std::vector<std::string> pendingSceneAssets_;
@@ -625,7 +635,11 @@ namespace york::engine {
         [[nodiscard]] double clockNow() const;
         std::function<double()> clock_;
         void reportDiagnostic(std::string_view message, LogLevel level = LogLevel::Error);
-        bool autoRenderScale_{false};
+        // Scratch for gatherFrame: pieces of deformed vertices, and where to.
+        std::vector<std::pair<std::span<const types::Vertex>, types::Vertex *>> deformedCopies_;
+        bool autoGraphics_{false};
+        bool blendTicks_{false};   // draw bodies between physics ticks
+        std::pair<int, int> scaledFor_{-1, -1};   // window pixels the render scale was picked for
         int capturedWindowWidth_{};
         int capturedWindowHeight_{};
         vk::Extent2D capturedSceneExtent_{};

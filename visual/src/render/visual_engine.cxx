@@ -129,6 +129,18 @@ namespace york::render {
         renderer_.setShadowMapSize(size);
     }
 
+    void VisualEngine::setLampShadowSize(const uint32_t size) {
+        renderer_.setLampShadowSize(size);
+    }
+
+    void VisualEngine::setLodPixelError(const float pixels) {
+        renderer_.setLodPixelError(pixels);
+    }
+
+    GpuRating VisualEngine::rateGpu() const {
+        return initialized_ ? render::rateGpu(device_, pipeline_) : GpuRating{};
+    }
+
     void VisualEngine::setRenderScale(const float scale) {
         renderer_.setRenderScale(scale);
     }

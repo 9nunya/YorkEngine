@@ -7,6 +7,7 @@
 #include <memory>
 #include <optional>
 #include <span>
+#include <string>
 #include <vector>
 
 #include "engine/core/event.hxx"
@@ -115,22 +116,30 @@ namespace york::engine::physics {
         double simulationMilliseconds{};
         double collisionMilliseconds{};
         double solverMilliseconds{};
+        // Motor drive channels actually solved over the most recent tick's substeps.
+        std::size_t motorLinearSolves{};
+        std::size_t motorAngularSolves{};
+        // Times the tick had to recompute every static box and its broadphase.
+        std::size_t staticRebuilds{};
     };
 
     struct SimulationSettings {
         glm::vec3 gravity{0.0f, -9.81f, 0.0f};
-        float fixedTimeStep{1.0f / 300.0f};
-        unsigned substeps{8};
-        unsigned solverIterations{16};
+        float fixedTimeStep{1.0f / 240.0f};
+        unsigned substeps{2};
+        unsigned solverIterations{2};
         unsigned maxStepsPerFrame{16};
         // Wall-clock seconds advance() may spend ticking in one call; 0 is no
         // limit. Past it, the time still owed is dropped and the world runs a
         // little slow for that frame instead of the frame running long, so a
         // heavy moment never drags the frame rate into a catch-up spiral.
-        float frameBudgetSeconds{0.0f};
+        float frameBudgetSeconds{1.0f / 120.0f};
         // Includes the caller; one keeps the deterministic scalar reference path.
         unsigned workerCount{1};
         bool useSimd{true};
+        // Numerical alternatives, all off by default: a comma-separated list such as
+        // "reciprocal,contact-response". YORK_PHYSICS_EXPERIMENTS supplies it when this is empty.
+        std::string experiments;
     };
 
     // Owns no Instances. Dynamic poses are written back after every fixed tick;
@@ -162,6 +171,14 @@ namespace york::engine::physics {
         // std::logic_error; callbacks may change Instances for the next tick.
         void advance(float deltaSeconds);
         void step();
+        // Ticks and frames do not line up: at 120 frames a second one shows
+        // two ticks of movement and the next three. showBetweenTicks puts the
+        // moving Instances where they were part way through the last tick, by
+        // the time still owed, for a frame to be drawn; showTicked puts them
+        // back. The bodies themselves are untouched, and one that was moved by
+        // hand since the tick stays where it was put.
+        void showBetweenTicks();
+        void showTicked();
         [[nodiscard]] std::optional<BodyHandle> bodyFor(const PhysicalInstance &instance) const;
         [[nodiscard]] PhysicalInstance *instance(BodyHandle handle) const noexcept;
         [[nodiscard]] const RigidBody *body(BodyHandle handle) const noexcept;
@@ -182,6 +199,11 @@ namespace york::engine::physics {
                                                           QueryFilter filter = {}) const;
         [[nodiscard]] std::optional<QueryHit> rayCast(glm::vec3 origin, glm::vec3 direction,
                                                        float maxDistance, QueryFilter filter = {}) const;
+        // Casts one ray per origin along a common direction. out[i] receives exactly
+        // what rayCast(origins[i], direction, maxDistance, filter) returns; movers
+        // are gathered once for the union box. `out` must match `origins` in size.
+        void rayCastBatch(std::span<const glm::vec3> origins, glm::vec3 direction, float maxDistance,
+                          QueryFilter filter, std::span<std::optional<QueryHit>> out) const;
         // Every non-sensor collider (matching the filter) whose bounds touch
         // the box [minimum, maximum].
         [[nodiscard]] ColliderProbe probeRegion(glm::vec3 minimum, glm::vec3 maximum, QueryFilter filter = {},

@@ -243,6 +243,7 @@ namespace york::engine {
             spray_.push_back(SprayPending{origin, direction * (speed * jitter), diameter, group | 1u});
             ++added;
         }
+        lastSprayVolume_ = volume - std::max(left, 0.0);
         return added;
     }
 

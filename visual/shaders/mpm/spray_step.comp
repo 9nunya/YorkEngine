@@ -48,6 +48,7 @@ layout(push_constant) uniform Push {
 
 #include "mpm/hash.glsl"
 #include "mpm/contact.glsl"
+#include "mpm/water.glsl"
 
 const float kDragCoefficient = 0.47; // a sphere
 const float kAirDensity = 1.2;       // kg/m^3
@@ -133,6 +134,12 @@ bool absorbInto(Drop d, uint material) {
     return true;
 }
 
+// Under the surface of open water: joins it (a kImpactWater record with its
+// volume units); false when the list is full (it waits where it is).
+bool sinkInto(Drop d, uint material) {
+    return record(d.x, length(d.v), d.v, sprayVolume(d.units), material, kEmpty, d.units, kImpactWater);
+}
+
 // Moves the drop through the frame; true when it left the solver
 // (deposited or absorbed).
 bool fly(uint j, inout Drop d) {
@@ -143,6 +150,8 @@ bool fly(uint j, inout Drop d) {
     float linear = 9.0 * kAirViscosity / (2.0 * density * r * r);
     vec3 g = P.h.gravity.xyz;
     float remaining = P.h.gravity.w;
+    if (underWater(d.x, material))
+        return sinkInto(d, material);
     // Already in the bulk (held there last frame: the impact list was full).
     if (bulkColour(d.x, density) > kAbsorbColour)
         return absorbInto(d, material);
@@ -161,6 +170,8 @@ bool fly(uint j, inout Drop d) {
         d.v = (d.v + g * tau) / (1.0 + tau * (quadratic * length(d.v) + linear));
         d.x += d.v * tau;
         remaining -= tau;
+        if (underWater(d.x, material))
+            return sinkInto(d, material);
         if (bulkColour(d.x, density) > kAbsorbColour) {
             if (absorbInto(d, material))
                 return true;

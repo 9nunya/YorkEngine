@@ -514,9 +514,9 @@ namespace york::render {
     void Atmosphere::rebuildSlot(Slot &slot, const vk::Extent2D extent) {
         slot.set = nullptr;
         slot.extent = extent;
-        // Clouds are quarter resolution (amortised over time); fog stays half.
+        // Clouds are quarter resolution (amortised over time); fog is half, or quarter.
         slot.clouds = createImage2D(quarter(extent));
-        slot.fog = createImage2D(half(extent));
+        slot.fog = createImage2D(fogDivisor_ == 4 ? quarter(extent) : half(extent));
         const vk::DescriptorSetLayout layout = *setLayout_;
         auto sets = device_.getDevice().allocateDescriptorSets(vk::DescriptorSetAllocateInfo{
             .descriptorPool = *pool_, .descriptorSetCount = 1, .pSetLayouts = &layout});
@@ -540,9 +540,13 @@ namespace york::render {
         haveHistory_ = true;
     }
 
-    void Atmosphere::prepare(const uint32_t slotIndex, const vk::Extent2D extent, const vk::ImageView depthView) {
-        Slot &slot = slots_[slotIndex % kSlots];
-        const bool rebuilt = !*slot.set || slot.extent != extent;
+    void Atmosphere::prepare(const uint32_t /*slotIndex*/, const vk::Extent2D extent, const vk::ImageView depthView) {
+        // The renderer may keep a single frame in flight, whose slot index
+        // never changes: the history alternates on its own count instead.
+        activeSlot_ = (activeSlot_ + 1) % kSlots;
+        Slot &slot = slots_[activeSlot_];
+        const vk::Extent2D fogExtent = fogDivisor_ == 4 ? quarter(extent) : half(extent);
+        const bool rebuilt = !*slot.set || slot.extent != extent || slot.fog.extent != fogExtent;
         if (rebuilt)
             rebuildSlot(slot, extent);
         slot.depthView = depthView;
@@ -551,12 +555,17 @@ namespace york::render {
         // between consecutive frames). It is usable as history only once it
         // has been rendered at this resolution; otherwise fall back to the
         // empty layer and retrace this frame.
-        const Slot &partner = slots_[(slotIndex + 1) % kSlots];
+        const Slot &partner = slots_[(activeSlot_ + 1) % kSlots];
         const bool partnerUsable = partner.extent.width == extent.width &&
                                    partner.extent.height == extent.height && partner.extent.width != 0;
-        const Image &historyClouds = partnerUsable ? partner.clouds : emptyLayer_;
-        const Image &historyFog = partnerUsable ? partner.fog : emptyLayer_;
-        slot.reset = rebuilt || cameraCut_ || !partnerUsable;
+        const Image &historyClouds = partnerUsable && partner.cloudsDrawn ? partner.clouds : emptyLayer_;
+        const Image &historyFog = partnerUsable && partner.fogDrawn ? partner.fog : emptyLayer_;
+        // Resizing one slot leaves the other's picture whole, so only the
+        // partner's state matters here.
+        slot.resetClouds = cameraCut_ || !partnerUsable || !partner.cloudsDrawn;
+        slot.resetFog = cameraCut_ || !partnerUsable || !partner.fogDrawn;
+        slot.cloudsDrawn = false;
+        slot.fogDrawn = false;
 
         // The slot's last submission has signalled, so its set is free to be
         // fully rewritten (depth and the cross-slot history can both change).
@@ -572,9 +581,9 @@ namespace york::render {
         commandBuffer.bindDescriptorSets(vk::PipelineBindPoint::eGraphics, *layout_, 0, sets, {});
     }
 
-    void Atmosphere::recordBeforeScene(vk::raii::CommandBuffer &commandBuffer, const uint32_t slotIndex,
+    void Atmosphere::recordBeforeScene(vk::raii::CommandBuffer &commandBuffer, const uint32_t /*slotIndex*/,
                                        const vk::DescriptorSet frameSet, const SkySettings &sky) {
-        Slot &slot = slots_[slotIndex % kSlots];
+        Slot &slot = slots_[activeSlot_];
 
         // The sky map is only re-rendered when the sun, moon or atmosphere
         // move materially: lit materials keep sampling last frame's otherwise,
@@ -684,7 +693,7 @@ namespace york::render {
             TemporalPush{
                 .params = {1.0f / static_cast<float>(slot.clouds.extent.width),
                            1.0f / static_cast<float>(slot.clouds.extent.height),
-                           frameCounter_, slot.reset ? 1.0f : 0.0f},
+                           frameCounter_, slot.resetClouds ? 1.0f : 0.0f},
                 .reproj = reprojViewProj_,
             });
         commandBuffer.draw(3, 1, 0, 0);
@@ -693,11 +702,12 @@ namespace york::render {
                 vk::ImageLayout::eShaderReadOnlyOptimal,
                 vk::PipelineStageFlagBits::eColorAttachmentOutput, vk::AccessFlagBits::eColorAttachmentWrite,
                 vk::PipelineStageFlagBits::eFragmentShader, vk::AccessFlagBits::eShaderRead);
+        slot.cloudsDrawn = true;
     }
 
-    void Atmosphere::recordSky(vk::raii::CommandBuffer &commandBuffer, const uint32_t slotIndex,
+    void Atmosphere::recordSky(vk::raii::CommandBuffer &commandBuffer, const uint32_t /*slotIndex*/,
                                const vk::DescriptorSet frameSet, const vk::Extent2D extent) const {
-        const Slot &slot = slots_[slotIndex % kSlots];
+        const Slot &slot = slots_[activeSlot_];
         commandBuffer.bindPipeline(vk::PipelineBindPoint::eGraphics, *skyPipeline_);
         bindSets(commandBuffer, frameSet, slot);
         commandBuffer.pushConstants<glm::vec4>(*layout_, vk::ShaderStageFlagBits::eFragment, 0,
@@ -705,11 +715,11 @@ namespace york::render {
         commandBuffer.draw(3, 1, 0, 0);
     }
 
-    void Atmosphere::recordFog(vk::raii::CommandBuffer &commandBuffer, const uint32_t slotIndex,
+    void Atmosphere::recordFog(vk::raii::CommandBuffer &commandBuffer, const uint32_t /*slotIndex*/,
                                const vk::DescriptorSet frameSet, const SkySettings &sky) {
         if (!fogEnabled(sky))
             return;
-        Slot &slot = slots_[slotIndex % kSlots];
+        Slot &slot = slots_[activeSlot_];
         barrier(commandBuffer, *slot.fog.image, vk::ImageLayout::eUndefined, vk::ImageLayout::eColorAttachmentOptimal,
                 vk::PipelineStageFlagBits::eFragmentShader, vk::AccessFlagBits::eNone,
                 vk::PipelineStageFlagBits::eColorAttachmentOutput, vk::AccessFlagBits::eColorAttachmentWrite);
@@ -720,7 +730,7 @@ namespace york::render {
             TemporalPush{
                 .params = {1.0f / static_cast<float>(slot.fog.extent.width),
                            1.0f / static_cast<float>(slot.fog.extent.height),
-                           frameCounter_, slot.reset ? 1.0f : 0.0f},
+                           frameCounter_, slot.resetFog ? 1.0f : 0.0f},
                 .reproj = reprojViewProj_,
             });
         commandBuffer.draw(3, 1, 0, 0);
@@ -729,14 +739,15 @@ namespace york::render {
                 vk::ImageLayout::eShaderReadOnlyOptimal,
                 vk::PipelineStageFlagBits::eColorAttachmentOutput, vk::AccessFlagBits::eColorAttachmentWrite,
                 vk::PipelineStageFlagBits::eFragmentShader, vk::AccessFlagBits::eShaderRead);
+        slot.fogDrawn = true;
     }
 
-    void Atmosphere::recordFogApply(vk::raii::CommandBuffer &commandBuffer, const uint32_t slotIndex,
+    void Atmosphere::recordFogApply(vk::raii::CommandBuffer &commandBuffer, const uint32_t /*slotIndex*/,
                                     const vk::DescriptorSet frameSet, const vk::Extent2D extent,
                                     const SkySettings &sky) const {
         if (!fogEnabled(sky))
             return;
-        const Slot &slot = slots_[slotIndex % kSlots];
+        const Slot &slot = slots_[activeSlot_];
         commandBuffer.bindPipeline(vk::PipelineBindPoint::eGraphics, *fogApplyPipeline_);
         bindSets(commandBuffer, frameSet, slot);
         commandBuffer.pushConstants<glm::vec4>(*layout_, vk::ShaderStageFlagBits::eFragment, 0,

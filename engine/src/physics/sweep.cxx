@@ -1,5 +1,7 @@
 #include "engine/physics/detail/queries.hxx"
 
+#include "engine/physics/detail/hull_cache.hxx"
+
 #include <algorithm>
 #include <cmath>
 #include <limits>
@@ -35,12 +37,12 @@ namespace york::engine::physics::detail {
             return a + ab * (vb * inverse) + ac * (vc * inverse);
         }
 
-        DistanceResult pointDistance(const Shapes::Sphere &shape, glm::vec3 point) {
+        DistanceResult pointDistance(const Shapes::Sphere &shape, glm::vec3 point, const CookedHull *) {
             const float length = glm::length(point);
             return {length - shape.radius, length > 1e-8f ? point / length : glm::vec3{1, 0, 0}};
         }
 
-        DistanceResult pointDistance(const Shapes::Capsule &shape, glm::vec3 point) {
+        DistanceResult pointDistance(const Shapes::Capsule &shape, glm::vec3 point, const CookedHull *) {
             const glm::vec3 closest{0.0f, glm::clamp(point.y, -shape.height * 0.5f,
                                                      shape.height * 0.5f), 0.0f};
             const glm::vec3 delta = point - closest;
@@ -48,7 +50,7 @@ namespace york::engine::physics::detail {
             return {length - shape.radius, length > 1e-8f ? delta / length : glm::vec3{1, 0, 0}};
         }
 
-        DistanceResult pointDistance(const Shapes::Box &shape, glm::vec3 point) {
+        DistanceResult pointDistance(const Shapes::Box &shape, glm::vec3 point, const CookedHull *) {
             const glm::vec3 half{shape.length * 0.5f, shape.height * 0.5f, shape.width * 0.5f};
             const glm::vec3 delta = point - glm::clamp(point, -half, half);
             const float length = glm::length(delta);
@@ -61,10 +63,31 @@ namespace york::engine::physics::detail {
             return {-gap[axis], normal};
         }
 
-        DistanceResult pointDistance(const Shapes::ConvexHull &shape, glm::vec3 point) {
+        DistanceResult pointDistance(const Shapes::ConvexHull &shape, glm::vec3 point, const CookedHull *cooked) {
             float nearestSquared = std::numeric_limits<float>::infinity();
             float largestPlane = -std::numeric_limits<float>::infinity();
             glm::vec3 nearest{}, planeNormal{};
+            if (cooked != nullptr && cooked->sweepsReady && cooked->points.size() == shape.points.size()) {
+                for (const SweepFace &face : cooked->sweepFaces) {
+                    const glm::vec3 a = face.a, b = face.b, c = face.c;
+                    const glm::vec3 normal = face.normal;
+                    const float plane = glm::dot(normal, point - a);
+                    if (plane > largestPlane) { largestPlane = plane; planeNormal = normal; }
+                    const glm::vec3 surface = closestOnTriangle(point, a, b, c);
+                    const float squared = glm::length2(point - surface);
+                    if (squared < nearestSquared) { nearestSquared = squared; nearest = surface; }
+                }
+                if (largestPlane <= 0.0f) return {largestPlane, planeNormal};
+                const float distance = std::sqrt(nearestSquared);
+                return {distance, distance > 1e-8f ? (point - nearest) / distance : planeNormal};
+            }
+            {
+                const std::uint64_t n = shape.points.size();
+                auto &counters = hullCounters();
+                counters.fallbacks.fetch_add(1, std::memory_order_relaxed);
+                counters.tripleClassifications.fetch_add(n * (n > 0 ? n - 1 : 0) * (n > 1 ? n - 2 : 0) / 6,
+                                                         std::memory_order_relaxed);
+            }
             for (std::size_t i = 0; i < shape.points.size(); ++i) {
                 for (std::size_t j = i + 1; j < shape.points.size(); ++j) {
                     for (std::size_t k = j + 1; k < shape.points.size(); ++k) {
@@ -97,7 +120,8 @@ namespace york::engine::physics::detail {
 
     std::optional<RayHit> sweepSphereCollider(const Collider &collider, const PFrame &bodyPose,
                                                glm::vec3 origin, float radius,
-                                               glm::vec3 direction, float maxDistance) {
+                                               glm::vec3 direction, float maxDistance,
+                                               const CookedHull *cooked) {
         const PFrame pose = compose(bodyPose, collider.localPose);
         const PFrame inverse = pose.inverse();
         const glm::vec3 start = inverse.transformPoint(origin);
@@ -106,7 +130,7 @@ namespace york::engine::physics::detail {
         for (int iteration = 0; iteration < 128; ++iteration) {
             const glm::vec3 point = start + localDirection * distance;
             const DistanceResult result = std::visit([&](const auto &shape) {
-                return pointDistance(shape, point);
+                return pointDistance(shape, point, cooked);
             }, collider.geometry);
             const float separation = result.distance - radius;
             if (separation <= 1e-5f)

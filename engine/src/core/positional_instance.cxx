@@ -1,6 +1,8 @@
 #include "engine/core/positional_instance.hxx"
 
 #include <cmath>
+#include <cstddef>
+#include <deque>
 #include <stdexcept>
 #include <utility>
 #include <vector>
@@ -19,6 +21,28 @@ namespace york::engine {
         struct WorldChange {
             PositionalInstance *instance{};
             PFrame oldWorld{};
+        };
+
+        // One scratch list per nested dispatch depth: a callback that writes
+        // another pose gets its own frame and cannot disturb the outer list.
+        struct ChangeScratch {
+            std::deque<std::vector<WorldChange>> frames;  // deque: references stay valid as nesting grows
+            std::size_t depth{0};
+        };
+        thread_local ChangeScratch changeScratch;
+
+        class ScratchFrame {
+        public:
+            ScratchFrame() : index_{changeScratch.depth++} {
+                if (changeScratch.frames.size() <= index_) changeScratch.frames.emplace_back();
+                changeScratch.frames[index_].clear();
+            }
+            ~ScratchFrame() { --changeScratch.depth; }
+            ScratchFrame(const ScratchFrame &) = delete;
+            ScratchFrame &operator=(const ScratchFrame &) = delete;
+            std::vector<WorldChange> &list() { return changeScratch.frames[index_]; }
+        private:
+            std::size_t index_;
         };
     }
 
@@ -50,7 +74,8 @@ namespace york::engine {
         if (!positionChanged && !rotationChanged)
             return;
 
-        std::vector<WorldChange> affected;
+        ScratchFrame scratch;
+        std::vector<WorldChange> &affected = scratch.list();
         const std::vector<Instance *> below = descendants();
         affected.reserve(below.size() + 1);
         const PFrame oldWorld = worldPFrame();

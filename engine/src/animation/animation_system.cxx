@@ -137,6 +137,8 @@ namespace york::engine {
         // crowd's bodies and garments was the biggest per-frame cost).
         cloth_.clear();
         skinQueue_.clear();
+        for (auto &[mesh, entry] : meshes_)
+            mesh->adoptPose();
         for (auto &[mesh, entry] : meshes_) {
             if (!mesh->skinningDirty())
                 continue;

@@ -152,10 +152,14 @@ namespace york::engine::scripting::detail {
             number("ShadowResolution", s.shadowResolution);
             number("FoliageDetail", s.foliageDetail);
             number("TerrainDetail", s.terrainDetail);
+            number("PixelBudget", s.pixelBudget);
+            number("LampShadowResolution", s.lampShadowResolution);
+            number("ModelDetail", s.modelDetail);
             flag("Bloom", s.bloom);
             flag("AmbientOcclusion", s.ambientOcclusion);
             flag("Reflections", s.reflections);
             flag("SunRays", s.sunRays);
+            flag("SoftShadows", s.softShadows);
             flag("MotionBlur", s.motionBlur);
             flag("DepthOfField", s.depthOfField);
             return 1;
@@ -191,10 +195,14 @@ namespace york::engine::scripting::detail {
             number("ShadowResolution", s.shadowResolution);
             number("FoliageDetail", s.foliageDetail);
             number("TerrainDetail", s.terrainDetail);
+            number("PixelBudget", s.pixelBudget);
+            number("LampShadowResolution", s.lampShadowResolution);
+            number("ModelDetail", s.modelDetail);
             flag("Bloom", s.bloom);
             flag("AmbientOcclusion", s.ambientOcclusion);
             flag("Reflections", s.reflections);
             flag("SunRays", s.sunRays);
+            flag("SoftShadows", s.softShadows);
             flag("MotionBlur", s.motionBlur);
             flag("DepthOfField", s.depthOfField);
             service.setSettings(std::move(s));   // clamps to the legal ranges

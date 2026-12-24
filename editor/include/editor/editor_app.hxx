@@ -216,6 +216,10 @@ namespace york::editor {
         } viewport_;
         // Contact points collected from the simulation for debug draw.
         std::vector<engine::Event<engine::physics::ContactEvent>::Connection> contactConnections_;
+        // Listen for contacts only while the overlay can show them (visible,
+        // expanded viewport with the Contacts toggle on); otherwise the
+        // simulation skips its per-tick event pass.
+        void syncContactListeners(bool wanted);
 
         // Dialog state
         std::function<void()> pendingAfterSave_;

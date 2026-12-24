@@ -1,10 +1,13 @@
 #ifndef YORK_PHYSICS_SOLVER_HXX
 #define YORK_PHYSICS_SOLVER_HXX
 
+#include <functional>
+#include <utility>
 #include <vector>
 
 #include "engine/physics/detail/collision.hxx"
 #include "engine/physics/detail/constraints.hxx"
+#include "engine/physics/detail/solver_options.hxx"
 #include "engine/physics/detail/workers.hxx"
 
 namespace york::engine::physics::detail {
@@ -23,7 +26,34 @@ namespace york::engine::physics::detail {
         glm::vec3 center;
     };
 
+    // Spreads activity over the edges between bodies, visiting each edge a fixed number of
+    // times. An active body (awake dynamic, or moving kinematic) wakes the sleeping dynamic
+    // bodies it is linked to, and those wake theirs. Which bodies end up awake does not
+    // depend on the order the links were added in.
+    class WakeFrontier {
+    public:
+        void clear();
+        // Only links with a sleeping end can matter; the others cost two flag tests.
+        void link(RigidBody &a, RigidBody &b) {
+            if (a.sleeping || b.sleeping) add(a, b);
+        }
+        // Wakes a body whatever it is linked to.
+        void wake(RigidBody &body);
+        void spread();
+        [[nodiscard]] static bool active(const RigidBody &body);
+    private:
+        void add(RigidBody &a, RigidBody &b);
+        std::vector<std::pair<RigidBody *, RigidBody *>> links_; // both ends asleep when added
+        // links_ sorted by first end, both directions of each link present.
+        [[nodiscard]] static bool before(const std::pair<RigidBody *, RigidBody *> &link, const RigidBody *body) {
+            return std::less<const RigidBody *>{}(link.first, body);
+        }
+        std::vector<RigidBody *> frontier_;
+    };
+
     struct SubstepCache {
+        WakeFrontier wakes;
+        SolverOptions options; // numerical alternatives selected for this simulation
         // Prepared once after integration/CCD; the velocity solve only changes velocities.
         std::vector<SolverMassFrame> massFrames;
         std::vector<unsigned char> massFrameReady;
@@ -39,8 +69,15 @@ namespace york::engine::physics::detail {
         std::vector<std::uint64_t> suppressed;
         bool filtersDirty{true};
 
+        // Identifies the static world the cached boxes and broadphase were built
+        // from. While `epoch` equals `builtEpoch` (and the body list is the same)
+        // only the moving bounds are recomputed.
+        std::uint64_t epoch{0};
+        std::uint64_t builtEpoch{~std::uint64_t{0}};
+        std::uint64_t staticRebuilds{0};
+
         void beginTick() {
-            byBody.clear();
+            if (epoch != builtEpoch) byBody.clear();
             filtersDirty = true;
         }
     };

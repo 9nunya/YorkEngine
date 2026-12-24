@@ -14,6 +14,7 @@
 #include "render/resource_id.hxx"
 #include "fluid/liquid_world.hxx"
 #include "types/light.hxx"
+#include "types/texture_data.hxx"
 #include "types/ui_draw.hxx"
 #include "types/vertex.hxx"
 
@@ -35,6 +36,55 @@ namespace york::render {
         glm::vec3 color{0.0f};
         float amount{0.0f};
         float wetness{0.0f};
+        // How it dries. `residue` (0..1) is the share of its coverage that is
+        // left once dry (0: it evaporates and the stain goes, as water does;
+        // 1: it stays, as blood does). `clot` (0..1) how far a dried stain
+        // darkens and browns (blood clotting). `dryRate` is the wetness it
+        // loses per second on bare skin (0.09: dry in about 11 s); the
+        // part's absorbency slows it. Wetness only falls; what the stain
+        // shows follows it, so a stain dries the same however often the
+        // atlas is updated.
+        float residue{1.0f};
+        float clot{0.0f};
+        float dryRate{0.09f};
+    };
+
+    // The two images wounds are cut from (wounds.glsl): `filter`, the light the
+    // surface still returns (alpha: height, half is flat), and `flesh`, what
+    // covers it (premultiplied; alpha: gloss). Both sRGB.
+    struct WoundSheet {
+        types::ImageData filter;
+        types::ImageData flesh;
+    };
+
+    // One cell of a sheet laid on a part's resting surface. Lengths in metres
+    // (model units times the part's Size), directions unit length.
+    struct WoundMark {
+        glm::vec3 centre{0.0f};
+        glm::vec2 halfSize{0.0f};
+        glm::vec3 across{1.0f, 0.0f, 0.0f};
+        glm::vec3 down{0.0f, -1.0f, 0.0f};
+        float depth{0.0f};                    // how far in and out it reaches
+        glm::vec4 cell{0.0f, 0.0f, 1.0f, 1.0f}; // corner and size on the sheet
+        float amount{1.0f};
+        float wetness{1.0f};
+        float relief{0.0f};                   // height of the sheet's full range
+    };
+
+    // Every wound a part has (WoundAtlases). Never changed once published: a
+    // change is a new layer with a new revision.
+    struct WoundLayer {
+        uint64_t surface{};  // unique to the part
+        uint64_t revision{};
+        std::shared_ptr<const WoundSheet> sheet;
+        // One per mesh primitive, each with its own uv0 space: its marks in
+        // order, and the triangles any of them touches.
+        struct Surface {
+            uint32_t resolution{};
+            std::vector<WoundMark> marks;
+            std::vector<uint32_t> indices;
+        };
+        std::vector<Surface> surfaces;
     };
 
     // Borrowed, CPU-only description of one image to render. Its spans must
@@ -62,9 +112,18 @@ namespace york::render {
         // This frame only: wipe the atlas first, then lay these impacts.
         bool stainClear{false};
         std::span<const StainImpact> stainImpacts;
+        // Images laid on its surface (WoundAtlases), under the stains.
+        std::shared_ptr<const WoundLayer> wounds;
+        // An open water surface (WaterBody): it reflects only the sky (a
+        // reflection that would point below the horizon is folded up, so a
+        // steep wave never shows the ground the sky model paints there).
+        bool waterSurface{false};
         // Publisher promises stable mesh/bounds and no new skinning or stain
         // residency until it changes spatialRevision.
         bool stableSpatialBounds{false};
+        // The same nonzero value for the same part every frame, so its motion
+        // since the last one can be drawn. 0: it blurs with the scenery.
+        uint64_t motionKey{0};
     };
 
     // Many copies of one mesh in one draw (trees, grass). Opaque and
@@ -295,6 +354,13 @@ namespace york::render {
         // Camera motion blur: the shutter, as a fraction of the frame time
         // (0.5 is a 180 degree shutter). 0 is off.
         float motionBlur{0.0f};
+        // The film look (FilmEffect): a softer curve that lets bright colours
+        // fade to white, a grade, and grain. filmStrength 0 is the plain curve.
+        float filmStrength{0.0f};
+        float filmContrast{1.0f};
+        float filmSaturation{1.0f};
+        float filmWarmth{0.0f};
+        float filmGrain{0.0f};
         // Screen-space ambient occlusion: how strongly nearby geometry
         // darkens the sky light (0 off, 1 full), within aoRadius metres.
         float ambientOcclusion{0.0f};
@@ -311,6 +377,22 @@ namespace york::render {
     // Physically based sky, sun, moon, stars, height fog with volumetric
     // light, and volumetric clouds. Off by default: a frame without a sky
     // keeps the clear colour and flat ambient light. Distances are metres.
+    // A grid of baked light probes: for each lamp, how its light arrives at
+    // every probe after bouncing, at intensity 1 and white.
+    struct ProbeVolume {
+        glm::uvec3 size{0};
+        glm::vec3 origin{0.0f};
+        float spacing{1.0f};
+        struct Lamp {
+            // The frame light within a hand's breadth of here drives it.
+            glm::vec3 position{0.0f};
+            // Per probe (x fastest, then y, then z), per colour channel:
+            // irradiance = x + dot(yzw, normal).
+            std::vector<std::array<glm::vec4, 3>> probes;
+        };
+        std::vector<Lamp> lamps;
+    };
+
     struct SkySettings {
         bool enabled{false};
         // Toward the sun / moon. Illuminance matches the sun light's
@@ -342,6 +424,15 @@ namespace york::render {
         // Sun shafts through the fog, shadowed by the shadow map.
         float volumetricStrength{1.0f};
         float volumetricDistance{250.0f};
+        // How brightly the fog glows in lamp light (1 = as much as it
+        // scatters; more stands in for the damp, dirty air round a lamp).
+        float lampGlow{1.0f};
+        std::shared_ptr<const ProbeVolume> probes;
+        float probeStrength{1.0f};
+        // Rained on: how wet surfaces under the open sky are, and how hard
+        // it is raining on the puddles.
+        float wetness{0.0f};
+        float rain{0.0f};
         bool clouds{false};
         float cloudCover{0.45f};
         float cloudDensity{0.6f};

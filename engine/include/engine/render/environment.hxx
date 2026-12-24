@@ -12,6 +12,7 @@
 namespace york::engine {
     class AtmosphereInstance;
     class CloudsInstance;
+    class LightProbesInstance;
     class PostEffectInstance;
     class Instance;
     class SkyInstance;
@@ -60,6 +61,7 @@ namespace york::engine {
         std::vector<SkyInstance *> skies_;
         std::vector<AtmosphereInstance *> atmospheres_;
         std::vector<CloudsInstance *> clouds_;
+        std::vector<LightProbesInstance *> probes_;
         std::vector<PostEffectInstance *> effects_;
         glm::vec2 cloudOffset_{0.0f};
         float time_{0.0f};
