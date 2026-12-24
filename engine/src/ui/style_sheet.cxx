@@ -1,4 +1,5 @@
 #include "engine/ui/style_sheet.hxx"
+#include "util/parse_number.hxx"
 
 #include <algorithm>
 #include <array>
@@ -83,7 +84,7 @@ namespace york::engine::ui {
             const std::string word = lowered(trimmed(text));
             if (word.empty()) return std::nullopt;
             double number{};
-            const auto [stop, error] = std::from_chars(word.data(), word.data() + word.size(), number);
+            const auto [stop, error] = util::parseNumber(word.data(), word.data() + word.size(), number);
             if (error != std::errc{} || !std::isfinite(number)) return std::nullopt;
             const std::string_view unit{stop, static_cast<std::size_t>(word.data() + word.size() - stop)};
             if (unit.empty() || unit == "px" || unit == "s") return number;

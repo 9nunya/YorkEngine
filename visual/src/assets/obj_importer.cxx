@@ -19,6 +19,7 @@
 
 #include "assets/default_camera.hxx"
 #include "assets/image_decode.hxx"
+#include "util/parse_number.hxx"
 
 namespace york::assets {
     namespace {
@@ -115,7 +116,7 @@ namespace york::assets {
                                        const std::filesystem::path &path,
                                        const size_t lineNumber) {
             float value{};
-            const auto [end, error] = std::from_chars(
+            const auto [end, error] = util::parseNumber(
                 text.data(), text.data() + text.size(), value);
             if (error != std::errc{} || end != text.data() + text.size() || !std::isfinite(value))
                 throw std::runtime_error(path.string() + ":" + std::to_string(lineNumber) +

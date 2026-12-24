@@ -115,14 +115,19 @@ namespace york::engine::pack {
         return out;
     }
 
+    std::string GamePack::encodeTail(const std::uint64_t start, const std::uint64_t seed) const {
+        std::string tail = encode(seed);
+        putU64(tail, start);
+        tail.append(kFooter, 8);
+        return tail;
+    }
+
     void GamePack::appendTo(const std::filesystem::path &file, const std::uint64_t seed) const {
         std::error_code error;
         const std::uint64_t start = std::filesystem::file_size(file, error);
         if (error)
             throw std::runtime_error("cannot read " + file.string() + ": " + error.message());
-        std::string tail = encode(seed);
-        putU64(tail, start);
-        tail.append(kFooter, 8);
+        const std::string tail = encodeTail(start, seed);
         std::ofstream stream{file, std::ios::binary | std::ios::app};
         stream.write(tail.data(), static_cast<std::streamsize>(tail.size()));
         if (!stream)

@@ -22,6 +22,20 @@ namespace york::editor {
     // this binary carries no bundle or it cannot be unpacked (the reason is
     // in `error` when given).
     [[nodiscard]] std::optional<std::filesystem::path> runtimeBundleDirectory(std::string *error = nullptr);
+
+    // The player for another platform ("windows-x64", "linux-arm64", "macos"),
+    // for `york build --target`: the one of this york's own release, downloaded
+    // from GitHub on first use, checked against the release's SHA256SUMS and
+    // kept in the cache folder above. The folder holds york-player[.exe] and,
+    // for macOS, vulkan/libMoltenVK.dylib. YORK_PLAYERS names a folder or URL
+    // to take the york-player-*.ypak files and SHA256SUMS from instead.
+    // Throws std::runtime_error with the reason when there is none.
+    [[nodiscard]] std::filesystem::path playerDirectory(const std::string &platform);
+
+    // macOS release builds carry MoltenVK as well: use it for this process, so
+    // york and york-editor draw on a Mac without Homebrew or the Vulkan SDK.
+    // YORK_VULKAN_LOADER, when set, wins. Does nothing when none is carried.
+    void useBundledVulkan();
 }
 
 #endif // YORK_EDITOR_RUNTIME_BUNDLE_HXX

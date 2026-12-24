@@ -1,4 +1,4 @@
-// Exact-path parity checks for the physics performance work (docs/performance/physics).
+// Exact-path parity checks for the physics performance work.
 // Every section compares the shipping implementation with a frozen reference
 // (tests/support/physics_reference.hxx) bit for bit in one process.
 #include <algorithm>

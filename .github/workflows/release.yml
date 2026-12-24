@@ -1,0 +1,58 @@
+# Pushing a tag vX.Y.Z builds, tests and packages every platform, then
+# publishes one GitHub release with all of them. Nothing is published unless
+# every platform passed. Started by hand it does all but the publishing.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  version:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - name: The tag must be the version in CMakeLists.txt
+        if: github.ref_type == 'tag'
+        run: |
+          version=$(sed -nE 's/^  VERSION ([0-9.]+)$/\1/p' CMakeLists.txt)
+          # york downloads players from the release named after its version.
+          if [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "::error::tag $GITHUB_REF_NAME, but CMakeLists.txt says $version"
+            exit 1
+          fi
+
+  build:
+    needs: version
+    uses: ./.github/workflows/build.yml
+
+  publish:
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Check that every platform is there
+        run: |
+          cd dist
+          for target in linux-x64 linux-arm64 windows-x64 windows-arm64 macos; do
+            ls york-[0-9]*-"$target"* york-player-*-"$target".ypak > /dev/null
+          done
+          sha256sum -- * | tee SHA256SUMS
+
+      - name: Publish
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" \
+            --verify-tag --title "YorkEngine $GITHUB_REF_NAME" --generate-notes

@@ -29,6 +29,38 @@ On Linux, building GLFW from source needs the X11 and Wayland development
 packages (`libx11-dev libxrandr-dev libxinerama-dev libxcursor-dev libxi-dev
 libwayland-dev libxkbcommon-dev wayland-protocols`).
 
+The `dist` preset is what releases are built with: it ignores installed
+libraries, builds every dependency from source and links it in, so the result
+runs on other machines (macOS 13.3+, Linux with glibc 2.39+, Windows 10+).
+
+## Releasing
+
+Every push to `main` builds, tests and packages Linux and Windows (x64 and
+arm64) and macOS (one universal package) in GitHub Actions. To publish:
+
+1. Set the version in `CMakeLists.txt` (`project(YorkEngine VERSION ...)`) and push it.
+2. `git tag v0.0.1 && git push origin v0.0.1`, with that same version.
+
+The Release workflow runs the same jobs and publishes a GitHub release with
+`SHA256SUMS` only if every platform passed. Running the workflow by hand does
+everything except publish.
+
+## Building games for other platforms
+
+`york build <project> <out> --target windows-x64` builds for that platform from
+any other: `macos` (universal), `windows-x64`, `windows-arm64`, `linux-x64`,
+`linux-arm64`, or `all`. Repeat `--target` for several. No compiler or SDK is
+needed. The other platform's runtime is downloaded once from the GitHub release
+of the same version as `york`, checked against `SHA256SUMS`, and cached;
+`YORK_PLAYERS` names another folder or URL to take the runtimes from.
+
+- On Windows, macOS and Linux games come out as a `.tar`, because Windows cannot
+  mark a file as executable. Extract it on the target machine.
+- Only a game for the machine you are on is launched to check it. Try the others
+  on their own platform.
+- macOS games are signed ad hoc, not notarized: a downloaded one has to be
+  allowed once in System Settings > Privacy & Security.
+
 ## Installing the `york` CLI
 
 `york` and `york-editor` are self-contained: each carries the `york-player`
@@ -104,7 +136,7 @@ end)
   with its own World and VM).
 - **Speed**: `speed = "asap"` (default) runs frames back to back;
   `"realtime"` paces them to the wall clock. Either way every frame is 1/60 s
-  of game time and physics ticks at its fixed 1/300 s, and `task.wait`,
+  of game time and physics ticks at its fixed 1/240 s, and `task.wait`,
   animation and the network clock follow game time. The game sees the same
   thing at either speed; ASAP only stops waiting between frames. Override it
   for a run with `--speed asap|realtime`, or mid-test with `t:setSpeed(...)`.

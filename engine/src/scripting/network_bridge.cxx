@@ -2,6 +2,7 @@
 
 #include <cmath>
 #include <map>
+#include <utility>
 
 #include "engine/net/network_service.hxx"
 #include "engine/net/replicator.hxx"

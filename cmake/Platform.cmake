@@ -16,9 +16,22 @@ if(MSVC)
     "$<$<COMPILE_LANGUAGE:CXX>:/Zc:__cplusplus>")
   # getenv, fopen and friends are standard; do not warn about them.
   add_compile_definitions(_CRT_SECURE_NO_WARNINGS)
+  # Dependencies with an old cmake_minimum_required obey
+  # CMAKE_MSVC_RUNTIME_LIBRARY too.
+  set(CMAKE_POLICY_DEFAULT_CMP0091 NEW)
+endif()
+
+if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+  # By default GCC fuses multiply and add wherever it can after inlining, so on
+  # ARM the same source line rounds differently from one call site to the next.
+  add_compile_options("$<$<COMPILE_LANGUAGE:C,CXX>:-ffp-contract=off>")
 endif()
 
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   # Packaged games and tools find bundled shared libraries beside themselves.
   set(CMAKE_BUILD_RPATH_USE_ORIGIN ON)
+  if(YORK_BUNDLED_DEPS)
+    # The compiler's own runtime may be newer than the player's machine has.
+    add_link_options(-static-libstdc++ -static-libgcc)
+  endif()
 endif()

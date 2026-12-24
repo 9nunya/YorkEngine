@@ -1,4 +1,5 @@
 #include "engine/ui/ui_types.hxx"
+#include "util/parse_number.hxx"
 
 #include <array>
 #include <cctype>
@@ -95,7 +96,7 @@ namespace york::engine::ui {
                     token.remove_suffix(1);
                 }
                 float number{};
-                const auto [stop, error] = std::from_chars(token.data(), token.data() + token.size(), number);
+                const auto [stop, error] = util::parseNumber(token.data(), token.data() + token.size(), number);
                 if (error != std::errc{} || stop != token.data() + token.size()) return std::nullopt;
                 values.push_back(percent ? number / 100.0f : number);
                 position = end;

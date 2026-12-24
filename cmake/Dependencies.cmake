@@ -30,6 +30,7 @@ set(YORK_SHADERC_VERSION "v2026.4" CACHE STRING
 # vulkan.hpp reaches the C header through <vulkan/vulkan.h>, so two include
 # roots are enough and the sets never have to be merged.
 
+if(NOT YORK_BUNDLED_DEPS)
 find_path(YORK_VULKAN_C_INCLUDE_DIR
     NAMES vulkan/vulkan.h
     HINTS
@@ -49,6 +50,7 @@ find_path(YORK_VULKAN_HPP_INCLUDE_DIR
         /opt/homebrew/include
         /usr/local/include
         /usr/include)
+endif()
 
 if(NOT YORK_VULKAN_C_INCLUDE_DIR OR NOT YORK_VULKAN_HPP_INCLUDE_DIR)
     message(STATUS "YorkEngine: fetching Vulkan-Hpp ${YORK_VULKAN_HPP_VERSION}")
@@ -109,6 +111,7 @@ message(STATUS "YorkEngine: Volk ${YORK_VOLK_VERSION}")
 # Packaged builds are preferred because they save a long source build. The
 # fallback compiles the same archive from upstream.
 
+if(NOT YORK_BUNDLED_DEPS)
 find_path(SHADERC_INCLUDE_DIR
     NAMES shaderc/shaderc.h
     HINTS
@@ -136,6 +139,7 @@ find_library(SHADERC_COMBINED_LIBRARY
         /usr/lib64
         /usr/lib/x86_64-linux-gnu
         /usr/lib/aarch64-linux-gnu)
+endif()
 
 if(SHADERC_INCLUDE_DIR AND SHADERC_COMBINED_LIBRARY)
     message(STATUS "YorkEngine: shaderc_combined from ${SHADERC_COMBINED_LIBRARY}")
@@ -177,8 +181,13 @@ else()
     set(SHADERC_SKIP_COPYRIGHT_CHECK ON CACHE BOOL "" FORCE)
     set(SHADERC_ENABLE_WERROR_COMPILE OFF CACHE BOOL "" FORCE)
     set(SHADERC_ENABLE_HLSL OFF CACHE BOOL "" FORCE)
-    # MSVC: link the dynamic CRT like the rest of the engine (/MD), not /MT.
-    set(SHADERC_ENABLE_SHARED_CRT ON CACHE BOOL "" FORCE)
+    # MSVC: the same C runtime as the rest of the engine (/MD unless
+    # CMAKE_MSVC_RUNTIME_LIBRARY asks for the static one, as `dist` does).
+    if(CMAKE_MSVC_RUNTIME_LIBRARY AND NOT CMAKE_MSVC_RUNTIME_LIBRARY MATCHES "DLL$")
+        set(SHADERC_ENABLE_SHARED_CRT OFF CACHE BOOL "" FORCE)
+    else()
+        set(SHADERC_ENABLE_SHARED_CRT ON CACHE BOOL "" FORCE)
+    endif()
     set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
 
     # SHADERC_SKIP_INSTALL stays off on purpose: it also switches off the
@@ -205,4 +214,23 @@ else()
         "${shaderc_SOURCE_DIR}/libshaderc/include")
 
     add_library(shaderc::shaderc_combined ALIAS shaderc_combined)
+endif()
+
+# ---------------------------------------------------------------------------
+# MoltenVK (macOS, bundled builds only)
+# ---------------------------------------------------------------------------
+# Vulkan on Metal. The upstream release library is universal; york carries it
+# and puts it in every macOS game, so neither needs Homebrew or the Vulkan SDK.
+
+if(APPLE AND YORK_BUNDLED_DEPS)
+    FetchContent_Declare(york_moltenvk
+        URL https://github.com/KhronosGroup/MoltenVK/releases/download/v1.4.2/MoltenVK-macos.tar
+        URL_HASH SHA256=f95765a6229cb7b915990a2890ce12ebe36a730b021545d3d52ae69ce4c4024e
+        DOWNLOAD_EXTRACT_TIMESTAMP TRUE
+        SOURCE_SUBDIR york_no_cmake)
+    FetchContent_MakeAvailable(york_moltenvk)
+    set(YORK_MOLTENVK_LIBRARY "${york_moltenvk_SOURCE_DIR}/MoltenVK/dynamic/dylib/macOS/libMoltenVK.dylib")
+    if(NOT EXISTS "${YORK_MOLTENVK_LIBRARY}")
+        message(FATAL_ERROR "YorkEngine: the MoltenVK archive has no ${YORK_MOLTENVK_LIBRARY}")
+    endif()
 endif()

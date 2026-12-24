@@ -11,6 +11,7 @@
 #include <variant>
 
 #include <glm/gtx/quaternion.hpp>
+#include <utility>
 
 #include "compute/context.hxx"
 #include "engine/fluid/fluid_instance.hxx"

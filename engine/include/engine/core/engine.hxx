@@ -652,7 +652,7 @@ namespace york::engine {
         std::optional<vk::Extent2D> capturedViewport_{};
         // Persistent simulation worker: one job per frame, driven by the
         // condition variable, never spawned per frame.
-        std::jthread simWorker_;
+        std::thread simWorker_;   // joined by stopSimWorker()
         std::mutex simMutex_;
         std::condition_variable simCv_;
         std::function<void()> simJob_;

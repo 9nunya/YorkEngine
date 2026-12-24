@@ -276,7 +276,7 @@ namespace york::render {
     }
 
     void Atmosphere::uploadVolume(Image &target, const uint32_t size, const std::vector<uint8_t> &rgba) const {
-        target.extent = {size, size};
+        target.extent = vk::Extent2D{size, size};
         target.image = device_.getDevice().createImage(vk::ImageCreateInfo{
             .imageType = vk::ImageType::e3D,
             .format = kNoiseFormat,

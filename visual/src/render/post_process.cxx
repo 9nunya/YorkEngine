@@ -416,7 +416,7 @@ namespace york::render {
         // Halve until a level would drop under 4 texels on its short side.
         vk::Extent2D size = extent;
         for (uint32_t level = 0; level < kMaxBloomLevels; ++level) {
-            size = {std::max(1u, size.width / 2), std::max(1u, size.height / 2)};
+            size = vk::Extent2D{std::max(1u, size.width / 2), std::max(1u, size.height / 2)};
             if (std::min(size.width, size.height) < 4 && !slot.bloom.empty())
                 break;
             slot.bloom.push_back(createImage(size, kBloomFormat,

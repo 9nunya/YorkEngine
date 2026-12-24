@@ -1,73 +1,118 @@
+# Builds, tests and packages YorkEngine on every platform it ships for.
+# Runs on each push and pull request; release.yml runs the same jobs, so what
+# is released has passed exactly what main passes.
 name: Build
 
 on:
   push:
-    branches: [ "main" ]
+    # ci/ branches: to try a change on every platform before it reaches main.
+    branches: [main, "ci/**"]
   pull_request:
-    branches: [ "main" ]
+    branches: [main]
   workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || startsWith(github.ref, 'refs/heads/ci/') }}
 
 jobs:
   build:
-    name: ${{ matrix.name }}
+    name: ${{ matrix.target }}
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 150
     strategy:
       fail-fast: false
       matrix:
         include:
-          - name: Linux (GCC)
-            os: ubuntu-24.04
-            preset: release
-            cc: gcc
-            cxx: g++
-          - name: Linux (Clang)
-            os: ubuntu-24.04
-            preset: release
-            cc: clang
-            cxx: clang++
-          - name: Windows (MSVC)
-            os: windows-2022
-            preset: windows-msvc
-          - name: macOS (Apple Clang)
-            os: macos-14
-            preset: release
+          - { target: linux-x64, os: ubuntu-24.04 }
+          - { target: linux-arm64, os: ubuntu-24.04-arm }
+          - { target: windows-x64, os: windows-2022, vcvars: amd64 }
+          - { target: windows-arm64, os: windows-11-arm, vcvars: arm64 }
+          # One package for Apple silicon and Intel.
+          - { target: macos-universal, os: macos-15-intel, configure: "-DCMAKE_OSX_ARCHITECTURES=arm64;x86_64" }
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Linux packages
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          # GLFW (X11 + Wayland) and GLM from the distribution; the native file
-          # dialog talks to xdg-desktop-portal over D-Bus. Vulkan headers, volk,
-          # Luau and the rest are fetched by CMake.
-          sudo apt-get install -y ninja-build libglfw3-dev libglm-dev libdbus-1-dev \
-            libvulkan-dev libshaderc-dev glslc xvfb
+          # GLFW is built from source and needs the X11 and Wayland headers;
+          # the native file dialog talks to xdg-desktop-portal over D-Bus.
+          sudo apt-get install -y ninja-build xvfb libdbus-1-dev libx11-dev libxrandr-dev \
+            libxinerama-dev libxcursor-dev libxi-dev libwayland-dev libxkbcommon-dev wayland-protocols
 
       - name: macOS packages
         if: runner.os == 'macOS'
-        run: brew install ninja glfw glm shaderc vulkan-loader molten-vk
+        run: |
+          command -v ninja || brew install ninja
+          # Homebrew would compile ccache itself on Intel.
+          curl -fsSL -o ccache.tar.gz https://github.com/ccache/ccache/releases/download/v4.14.4/ccache-4.14.4-darwin.tar.gz
+          echo "de1429cbcd37d761c5b01153aa99f6f7df7b9a6796d0bd6661bea72782954c72  ccache.tar.gz" | shasum -a 256 -c
+          mkdir -p "$HOME/ccache-bin"
+          tar xzf ccache.tar.gz -C "$HOME/ccache-bin" --strip-components 1
+          rm ccache.tar.gz
+          echo "$HOME/ccache-bin" >> "$GITHUB_PATH"
 
-      - name: Configure (Ninja)
-        if: runner.os != 'Windows'
-        env:
-          CC: ${{ matrix.cc }}
-          CXX: ${{ matrix.cxx }}
-        run: cmake --preset ${{ matrix.preset }}
+      # Compiling for two architectures on this runner takes over an hour; the
+      # others are quick enough without a cache.
+      - name: Restore compiler cache
+        if: runner.os == 'macOS'
+        uses: actions/cache/restore@v6
+        with:
+          path: ~/ccache
+          key: ccache-${{ matrix.target }}-${{ github.run_id }}
+          restore-keys: ccache-${{ matrix.target }}-
+      - name: Use compiler cache
+        if: runner.os == 'macOS'
+        run: |
+          {
+            echo "CCACHE_DIR=$HOME/ccache"
+            echo "CCACHE_MAXSIZE=2G"
+            echo "CMAKE_C_COMPILER_LAUNCHER=ccache"
+            echo "CMAKE_CXX_COMPILER_LAUNCHER=ccache"
+          } >> "$GITHUB_ENV"
 
-      - name: Configure (Visual Studio)
+      - name: Visual Studio environment
         if: runner.os == 'Windows'
-        run: cmake --preset windows-msvc
+        shell: pwsh
+        run: ./tools/release/vcvars.ps1 ${{ matrix.vcvars }}
+
+      - name: Configure
+        shell: bash
+        run: cmake --preset dist ${{ matrix.configure && format('"{0}"', matrix.configure) || '' }}
 
       - name: Build
-        run: cmake --build --preset ${{ matrix.preset }} --parallel
+        # -k 0: report every error, not just the first.
+        run: cmake --build --preset dist --parallel -- -k 0
 
-      # CI runners have no GPU. Tests that need one exit 77 (skipped); the
-      # editor smoke test drives a real Vulkan window, so it runs on desktops only.
-      - name: Test (Linux)
-        if: runner.os == 'Linux'
-        run: xvfb-run -a ctest --preset ${{ matrix.preset }} --exclude-regex EditorSmokeTest
+      - name: Save compiler cache
+        if: runner.os == 'macOS' && !cancelled()
+        uses: actions/cache/save@v6
+        with:
+          path: ~/ccache
+          key: ccache-${{ matrix.target }}-${{ github.run_id }}-${{ github.run_attempt }}
+
+      # Runners have no GPU. Tests labelled `gpu` cannot run without one, others
+      # exit 77 (skipped): run `ctest --preset dist` on a desktop for those.
       - name: Test
-        if: runner.os != 'Linux'
-        run: ctest --preset ${{ matrix.preset }} --exclude-regex EditorSmokeTest
+        shell: bash
+        run: |
+          run=()
+          if [ "$RUNNER_OS" = Linux ]; then run=(xvfb-run -a); fi
+          "${run[@]}" ctest --preset dist --label-exclude gpu --timeout 300 --parallel 2
+
+      - name: Package
+        run: cmake -DBUILD=out/build/dist -DPLATFORM=${{ matrix.target }} -DOUT=dist -P tools/release/package.cmake
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: york-${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 14

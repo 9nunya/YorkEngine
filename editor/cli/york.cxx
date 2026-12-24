@@ -31,6 +31,7 @@ extern char **environ;
 #include "engine/project/asset_database.hxx"
 #include "editor/editor_log.hxx"
 #include "editor/game_builder.hxx"
+#include "editor/runtime_bundle.hxx"
 
 namespace {
     namespace fs = std::filesystem;
@@ -52,7 +53,9 @@ namespace {
                   << "  york assets <project.yorkproj> list\n"
                   << "  york assets <project.yorkproj> register <project-relative-source>\n"
                   << "  york assets <project.yorkproj> inspect <asset-id>\n"
-                  << "  york build <project.yorkproj> <output-directory>\n";
+                  << "  york build <project.yorkproj> <output-directory> [--target PLATFORM]...\n"
+                  << "      (PLATFORM: macos, windows-x64, windows-arm64, linux-x64, linux-arm64 or all; this\n"
+                  << "       machine's by default. Other platforms' runtimes are downloaded once and cached.)\n";
     }
 
     int launchEditor(const york::engine::Project &project, bool inspect) {
@@ -192,6 +195,7 @@ namespace {
 
 int main(int argc, char **argv) {
     york::platform::boot::begin();
+    york::editor::useBundledVulkan();
     // Engines read their GLSL from the shaders beside this binary or the ones
     // it carries inside itself, so it runs from wherever it is installed.
     if (const auto shaders = york::editor::GameBuilder::findShaders(); !shaders.empty())
@@ -292,10 +296,26 @@ int main(int argc, char **argv) {
                 return 2;
             }
         } else if (command == "build") {
-            if (argc != 4) {
+            const auto &platforms = york::editor::GameBuilder::platforms();
+            std::vector<std::string> targets;
+            bool valid = argc >= 4 && argc % 2 == 0;
+            for (int i = 4; valid && i < argc; i += 2) {
+                const std::string target{argv[i + 1]};
+                if (std::string_view{argv[i]} != "--target")
+                    valid = false;
+                else if (target == "all")
+                    targets = platforms;
+                else if (std::ranges::find(platforms, target) == platforms.end())
+                    throw std::runtime_error("unknown platform '" + target + "'");
+                else if (std::ranges::find(targets, target) == targets.end())
+                    targets.push_back(target);
+            }
+            if (!valid) {
                 usage();
                 return 2;
             }
+            if (targets.empty())
+                targets.push_back(york::editor::GameBuilder::hostPlatform());
             const auto project = york::engine::ProjectManager::open(path);
             const std::filesystem::path output{argv[3]};
             // The real packaging path: compile Luau to bytecode, GLSL to
@@ -303,12 +323,13 @@ int main(int argc, char **argv) {
             // that ships no source. Same GameBuilder the editor's Build uses.
             york::editor::EditorLog log;
             york::editor::GameBuilder builder{project, log};
-            const auto built = builder.build(output);
+            const auto built = builder.buildFor(targets, output);
             for (const auto &entry : log.entries())
                 (entry.level == york::editor::LogLevel::Error ? std::cerr : std::cout) << entry.message << '\n';
-            if (!built)
+            if (built.empty())
                 return 1;
-            std::cout << "Built " << project.name << " -> " << built->string() << '\n';
+            for (const auto &product : built)
+                std::cout << "Built " << project.name << " -> " << product.string() << '\n';
         } else {
             usage();
             return 2;

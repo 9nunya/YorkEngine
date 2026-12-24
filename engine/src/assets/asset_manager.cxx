@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <chrono>
 #include <exception>
+#include <utility>
 
 namespace york::engine {
     std::string_view assetKindName(const AssetKind kind) noexcept {

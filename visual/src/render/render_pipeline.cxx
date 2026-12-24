@@ -672,7 +672,7 @@ namespace york::render {
                                       solid->lite};
         std::array<vk::SpecializationMapEntry, 6> entries;
         for (uint32_t id = 0; id < entries.size(); ++id)
-            entries[id] = {.constantID = id, .offset = id * static_cast<uint32_t>(sizeof(uint32_t)),
+            entries[id] = vk::SpecializationMapEntry{.constantID = id, .offset = id * static_cast<uint32_t>(sizeof(uint32_t)),
                            .size = sizeof(uint32_t)};
         const vk::SpecializationInfo solidInfo{
             .mapEntryCount = static_cast<uint32_t>(entries.size()), .pMapEntries = entries.data(),

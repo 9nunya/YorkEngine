@@ -8,8 +8,9 @@ namespace york::engine::pack {
     namespace {
         // Little-endian binary writer/reader for the cooked bundle. Plain
         // fields are copied as raw bytes; vectors and optionals carry a count
-        // or presence flag. The format is private to one engine build, so it
-        // needs no portability beyond the machine that ships the game.
+        // or presence flag. The format is private to one engine version, but not
+        // to one machine: a game cooked here runs on every platform, all of them
+        // 64-bit and little-endian, so only fixed-size types go in.
         struct Writer {
             std::string out;
 

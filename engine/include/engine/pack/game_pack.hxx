@@ -42,6 +42,8 @@ namespace york::engine::pack {
         [[nodiscard]] std::string encode(std::uint64_t seed) const;
         // Appends the encoded pack to an existing file (an executable).
         void appendTo(const std::filesystem::path &file, std::uint64_t seed) const;
+        // What appendTo adds to a file of `start` bytes.
+        [[nodiscard]] std::string encodeTail(std::uint64_t start, std::uint64_t seed) const;
         void writeTo(const std::filesystem::path &file, std::uint64_t seed) const;
 
         // A pack stored in `file` on its own, or appended to its end.

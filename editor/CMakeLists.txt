@@ -89,7 +89,9 @@ else()
   get_filename_component(YORK_PLAYER_RUNTIME_DIR "${YORK_PLAYER_RUNTIME}" DIRECTORY)
 endif()
 set(YORK_SHADER_DIR "${CMAKE_SOURCE_DIR}/visual/shaders")
-target_compile_definitions(YorkEditorCore PRIVATE YORK_DEV_SHADER_DIR="${YORK_SHADER_DIR}")
+target_compile_definitions(YorkEditorCore PRIVATE YORK_DEV_SHADER_DIR="${YORK_SHADER_DIR}"
+  YORK_VERSION="${CMAKE_PROJECT_VERSION}"
+  YORK_RELEASES_URL="https://github.com/9nunya/YorkEngine/releases/download")
 # Shaders are not sources of any target, so without this the editor would
 # not relink when one changes and its post-build copy (which the packer
 # prefers over the source tree) would keep stale shaders. The build-time
@@ -116,6 +118,9 @@ set(YORK_RUNTIME_ENTRIES
   "shaders/=${YORK_SHADER_DIR}"
   "fonts/=${YORK_FONT_DIR}"
   "YorkEngine.d.luau=${YORK_LUAU_DEFINITIONS_FILE}")
+if(YORK_MOLTENVK_LIBRARY)
+  list(APPEND YORK_RUNTIME_ENTRIES "vulkan/libMoltenVK.dylib=${YORK_MOLTENVK_LIBRARY}")
+endif()
 if(WIN32)
   # DLLs a dynamically linked player needs (vcpkg dynamic triplets).
   list(APPEND YORK_RUNTIME_ENTRIES "*.dll=${YORK_PLAYER_RUNTIME_DIR}")
@@ -143,6 +148,13 @@ add_custom_command(TARGET york-editor POST_BUILD
   COMMAND "${CMAKE_COMMAND}" -E copy_directory "${YORK_SHADER_DIR}" "$<TARGET_FILE_DIR:york-editor>/shaders"
   COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${YORK_PLAYER_RUNTIME}"
           "$<TARGET_FILE_DIR:york-editor>/york-player${CMAKE_EXECUTABLE_SUFFIX}")
+if(YORK_MOLTENVK_LIBRARY)
+  # Beside the player, as in a release: the MoltenVK its games ship with.
+  add_custom_command(TARGET york-editor POST_BUILD
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "$<TARGET_FILE_DIR:york-editor>/vulkan"
+    COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${YORK_MOLTENVK_LIBRARY}"
+            "$<TARGET_FILE_DIR:york-editor>/vulkan/libMoltenVK.dylib")
+endif()
 
 # The york CLI lives with the editor (D5). It never opens a window, but it
 # links the editor core so `york build` packs a real standalone game through
@@ -177,7 +189,7 @@ if(BUILD_TESTING)
                    -P "${CMAKE_SOURCE_DIR}/cmake/YorkStandaloneBuild.cmake")
   set_tests_properties(YorkStandaloneBuild PROPERTIES TIMEOUT 600)
   add_test(NAME EditorSmokeTest COMMAND EditorSmokeTest)
-  set_tests_properties(EditorSmokeTest PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+  set_tests_properties(EditorSmokeTest PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300 LABELS gpu)
 endif()
 
 # ---- Install -----------------------------------------------------------------

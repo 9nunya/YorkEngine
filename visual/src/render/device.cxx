@@ -2,6 +2,7 @@
 #include <limits>
 #include <iostream>
 #include <map>
+#include <string_view>
 #include <vector>
 
 #include "util/logger.hxx"
@@ -27,6 +28,15 @@ static VKAPI_ATTR vk::Bool32 VKAPI_CALL debugCallback(const vk::DebugUtilsMessag
 
     return vk::False;
 }
+
+#if defined(__APPLE__)
+static bool offersPortabilityEnumeration(const vk::raii::Context &context) {
+    for (const auto &extension : context.enumerateInstanceExtensionProperties())
+        if (std::string_view{extension.extensionName} == VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME)
+            return true;
+    return false;
+}
+#endif
 
 namespace york::render {
     Device::Device(const platform::Window &window)
@@ -79,9 +89,12 @@ namespace york::render {
             extensions.push_back(vk::EXTDebugUtilsExtensionName);
 
 #if defined(__APPLE__)
-        // MoltenVK is a portability implementation, so the portability
-        // enumeration extension has to be part of the instance.
-        extensions.push_back(VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME);
+        // MoltenVK is a portability implementation, so behind a Vulkan loader
+        // the portability enumeration extension has to be part of the
+        // instance. It is the loader's own: MoltenVK loaded directly, as built
+        // games do, neither has nor needs it.
+        if (offersPortabilityEnumeration(context_))
+            extensions.push_back(VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME);
 #endif
 
         return extensions;
@@ -221,7 +234,8 @@ namespace york::render {
 #if defined(__APPLE__)
         // MoltenVK exposes portability devices only when the portability
         // enumeration extension is enabled together with this create flag.
-        ci.flags |= vk::InstanceCreateFlagBits::eEnumeratePortabilityKHR;
+        if (offersPortabilityEnumeration(context_))
+            ci.flags |= vk::InstanceCreateFlagBits::eEnumeratePortabilityKHR;
 #endif
         ci.enabledExtensionCount = requiredExtensions.size();
         ci.ppEnabledExtensionNames = requiredExtensions.data();

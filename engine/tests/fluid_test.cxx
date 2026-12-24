@@ -70,6 +70,9 @@ namespace {
         return raw;
     }
 
+    // What these tests count in and were measured at: five ticks a drawn frame.
+    const york::engine::physics::SimulationSettings kTicks{.fixedTimeStep = 1.0f / 300.0f, .substeps = 8, .solverIterations = 16};
+
     // Physics ticks (300 Hz) for `seconds`, the engine's per-frame update at 60 Hz.
     void run(Simulation &simulation, FluidSystem &fluids, const float seconds) {
         const int ticks = static_cast<int>(std::lround(seconds * 300.0f));
@@ -145,7 +148,7 @@ namespace {
     // Emit, EmitBox and EmitStream lay particles at the solver's spacing.
     void testEmits() {
         World world;
-        Simulation simulation{world};
+        Simulation simulation{world, kTicks};
         FluidSystem fluids{world, simulation};
         // A stand-in renderer: the frames the system would hand it.
         std::vector<gpu::LiquidFrame> frames;
@@ -194,7 +197,7 @@ namespace {
             float previous = -1.0f;
             for (const float y : heights) {
                 if (previous >= 0.0f) spaced = spaced && std::abs(y - previous - FluidInstance::kSpacing) < 1e-5f;
-                spaced = spaced && y >= 1.0f - 1e-5f && y <= 1.0f + 2.0f / 60.0f + 1e-5f;
+                spaced = spaced && y >= 1.0f - 1e-5f && y <= 1.0f + 2.0f * next->dt + 1e-5f;
                 previous = y;
             }
         }
@@ -222,7 +225,7 @@ namespace {
     // own, before its report is back (else it fell through the floor).
     void testSolidsRoundInFlightEmits() {
         World world;
-        Simulation simulation{world};
+        Simulation simulation{world, kTicks};
         FluidSystem fluids{world, simulation};
         fluids.setRenderer([](const gpu::LiquidFrame &) { return std::vector<gpu::LiquidResult>{}; });
         addBox(world, {0.0f, -0.5f, 0.0f}, {1.0f, 1.0f, 1.0f}, BodyMode::Static);
@@ -251,7 +254,7 @@ namespace {
 
     void testDelayedLiquidReaction() {
         World world;
-        Simulation simulation{world};
+        Simulation simulation{world, kTicks};
         FluidSystem fluids{world, simulation};
         fluids.setRenderer([](const gpu::LiquidFrame &) { return std::vector<gpu::LiquidResult>{}; });
         FluidInstance *water = addFluid(world, "Water");
@@ -283,7 +286,7 @@ namespace {
 
     void testLiquidReactionMovesBody(BodyMode mode) {
         World world;
-        Simulation simulation{world};
+        Simulation simulation{world, kTicks};
         auto settings = simulation.settings();
         settings.gravity = glm::vec3{0.0f};
         simulation.setSettings(settings);
@@ -324,7 +327,7 @@ namespace {
     // with the floor as `hit`, and settles into a pool in the surface layer.
     void testPourOntoFloor() {
         World world;
-        Simulation simulation{world};
+        Simulation simulation{world, kTicks};
         FluidSystem fluids{world, simulation};
         Part *floor = addBox(world, {0.0f, -0.5f, 0.0f}, {2.0f, 1.0f, 2.0f}, BodyMode::Static);
         FluidInstance *fluid = addFluid(world, "Blood");
@@ -384,7 +387,7 @@ namespace {
     // Blood striking a MeshPart with staining on stains it in its colour.
     void testStainsMeshPart() {
         World world;
-        Simulation simulation{world};
+        Simulation simulation{world, kTicks};
         FluidSystem fluids{world, simulation};
         auto shirt = std::make_unique<MeshPartInstance>(york::render::MeshId{}, "Shirt");
         shirt->setSize({0.6f, 0.2f, 0.6f});
@@ -453,7 +456,7 @@ namespace {
     // and liquid running down the slope leaves a trail of stains.
     void testSkinCollision() {
         World world;
-        Simulation simulation{world};
+        Simulation simulation{world, kTicks};
         FluidSystem fluids{world, simulation};
         MeshPartInstance *skin = addSkinnedBlock(world, 0.0f);
         const auto &hulls = skin->boneHulls();
@@ -491,7 +494,7 @@ namespace {
     // volume the trail took is gone from the blood.
     void testSkinTrail() {
         World world;
-        Simulation simulation{world};
+        Simulation simulation{world, kTicks};
         FluidSystem fluids{world, simulation};
         MeshPartInstance *skin = addSkinnedBlock(world, 0.7f);
         skin->setFluidCollide(false);
@@ -519,7 +522,7 @@ namespace {
     // A removed Fluid's liquid goes, and its slot is reused by another.
     void testSlots() {
         World world;
-        Simulation simulation{world};
+        Simulation simulation{world, kTicks};
         FluidSystem fluids{world, simulation};
         addBox(world, {0.0f, -0.5f, 0.0f}, {2.0f, 1.0f, 2.0f}, BodyMode::Static);
         FluidInstance *water = addFluid(world, "Water");
@@ -547,7 +550,7 @@ namespace {
     // it back once cleared.
     void testSprayStrikesWall() {
         World world;
-        Simulation simulation{world};
+        Simulation simulation{world, kTicks};
         FluidSystem fluids{world, simulation};
         Part *wall = addBox(world, {0.6f, 1.0f, 0.0f}, {0.1f, 2.0f, 1.0f}, BodyMode::Static);
         Part *floor = addBox(world, {0.0f, -0.5f, 0.0f}, {2.0f, 1.0f, 2.0f}, BodyMode::Static);
@@ -625,7 +628,7 @@ namespace {
     // landing nor skates off the edges.
     void testStreamLandsAndStays(const std::string_view preset, const float mustStay) {
         World world;
-        Simulation simulation{world};
+        Simulation simulation{world, kTicks};
         FluidSystem fluids{world, simulation};
         addBox(world, {0.0f, -0.5f, 0.0f}, {6.0f, 1.0f, 6.0f}, BodyMode::Static);
         // A 0.5 m pedestal, its top 0.4 m square.
@@ -698,7 +701,7 @@ namespace {
         const glm::vec3 film{12.0f * spacing, spacing, 12.0f * spacing};
         for (const bool stains : {true, false}) {
             World world;
-            Simulation simulation{world};
+            Simulation simulation{world, kTicks};
             FluidSystem fluids{world, simulation};
             setUp(world);
             FluidInstance *fluid = addFluid(world, "Blood");
@@ -720,7 +723,7 @@ namespace {
         }
         // A pool 6 particles deep in a basin keeps its liquid.
         World world;
-        Simulation simulation{world};
+        Simulation simulation{world, kTicks};
         FluidSystem fluids{world, simulation};
         setUp(world);
         const float inner = 6.0f * spacing;
@@ -778,7 +781,7 @@ namespace {
     // accounted for at every stage, to 0.5 %.
     void testVolumeConserved() {
         World world;
-        Simulation simulation{world};
+        Simulation simulation{world, kTicks};
         FluidSystem fluids{world, simulation};
         addBox(world, {0.0f, -0.5f, 0.0f}, {6.0f, 1.0f, 6.0f}, BodyMode::Static);
         constexpr float kTop = 0.4f, kHalf = 0.2f;
@@ -813,7 +816,7 @@ namespace {
     // that, and nothing is lost or made (the field's own ledger balances).
     void testPourIntoWater() {
         World world;
-        Simulation simulation{world};
+        Simulation simulation{world, kTicks};
         FluidSystem fluids{world, simulation};
         WaterSystem waters{world, simulation};
         fluids.setWater(
@@ -863,7 +866,7 @@ namespace {
     // what left as spray and what came back, to the unit.
     void testSplashIntoWater() {
         World world;
-        Simulation simulation{world};
+        Simulation simulation{world, kTicks};
         FluidSystem fluids{world, simulation};
         WaterSystem waters{world, simulation};
         fluids.setWater(
@@ -907,7 +910,7 @@ namespace {
     // of particles a film one particle deep makes.
     void testPedestalPool() {
         World world;
-        Simulation simulation{world};
+        Simulation simulation{world, kTicks};
         FluidSystem fluids{world, simulation};
         addBox(world, {0.0f, -0.5f, 0.0f}, {6.0f, 1.0f, 6.0f}, BodyMode::Static);
         constexpr float kTop = 1.0f, kHalf = 0.4f;

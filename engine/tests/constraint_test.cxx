@@ -175,9 +175,13 @@ namespace {
         connection.disconnect();
     }
 
+    // The attachments are 3 m from the body's centre, so the limit row works
+    // against the rotation lock: the default two iterations are too few for it
+    // to hold, and what is checked here is the constraint, not that setting.
     void testPrismaticLimitsAndMotor() {
         World world;
-        Simulation simulation{world, {.gravity = {0, 0, 0}, .fixedTimeStep = 1.0f / 60.0f, .substeps = 4}};
+        Simulation simulation{world, {.gravity = {0, 0, 0}, .fixedTimeStep = 1.0f / 60.0f, .substeps = 4,
+                                     .solverIterations = 16}};
         auto fixed = std::make_unique<Part>();
         auto aOwner = std::make_unique<Attachment>();
         auto *a = aOwner.get();

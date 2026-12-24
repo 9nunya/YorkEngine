@@ -81,65 +81,65 @@ if(BUILD_TESTING)
   add_executable(ViewportTargetTest tests/viewport_target_test.cxx)
   target_link_libraries(ViewportTargetTest PRIVATE YorkVisualEngine)
   add_test(NAME ViewportTargetTest COMMAND ViewportTargetTest)
-  set_tests_properties(ViewportTargetTest PROPERTIES SKIP_RETURN_CODE 77)
+  set_tests_properties(ViewportTargetTest PROPERTIES SKIP_RETURN_CODE 77 LABELS gpu)
 
   # The fluid renderer's liquid surface on a GPU; 77 (skipped) without one.
   add_executable(FluidRenderTest tests/fluid_render_test.cxx)
   target_link_libraries(FluidRenderTest PRIVATE YorkVisualEngine)
   add_test(NAME FluidRenderTest COMMAND FluidRenderTest)
   add_test(NAME FluidFilmShadowTest COMMAND ${CMAKE_COMMAND} -E env YORK_FILM_SHADOW_TEST=1 $<TARGET_FILE:FluidRenderTest>)
-  set_tests_properties(FluidFilmShadowTest PROPERTIES SKIP_RETURN_CODE 77)
-  set_tests_properties(FluidRenderTest PROPERTIES SKIP_RETURN_CODE 77)
+  set_tests_properties(FluidFilmShadowTest PROPERTIES SKIP_RETURN_CODE 77 LABELS gpu)
+  set_tests_properties(FluidRenderTest PROPERTIES SKIP_RETURN_CODE 77 LABELS gpu)
   # Its anisotropy pre-pass (drop ellipsoids, GPU time) on a headless device.
   add_executable(FluidAnisotropyTest tests/fluid_anisotropy_test.cxx)
   target_link_libraries(FluidAnisotropyTest PRIVATE YorkVisualEngine)
   add_test(NAME FluidAnisotropyTest COMMAND FluidAnisotropyTest)
-  set_tests_properties(FluidAnisotropyTest PROPERTIES SKIP_RETURN_CODE 77)
+  set_tests_properties(FluidAnisotropyTest PROPERTIES SKIP_RETURN_CODE 77 LABELS gpu)
 
   add_executable(AtmosphereTest tests/atmosphere_test.cxx)
   target_link_libraries(AtmosphereTest PRIVATE YorkVisualEngine)
   add_test(NAME AtmosphereTest COMMAND AtmosphereTest)
-  set_tests_properties(AtmosphereTest PROPERTIES SKIP_RETURN_CODE 77)
+  set_tests_properties(AtmosphereTest PROPERTIES SKIP_RETURN_CODE 77 LABELS gpu)
 
   # Parts blur along their own motion; spot lights cast shadows.
   add_executable(MotionLampTest tests/motion_lamp_test.cxx)
   target_link_libraries(MotionLampTest PRIVATE YorkVisualEngine)
   add_test(NAME MotionLampTest COMMAND MotionLampTest)
-  set_tests_properties(MotionLampTest PROPERTIES SKIP_RETURN_CODE 77)
+  set_tests_properties(MotionLampTest PROPERTIES SKIP_RETURN_CODE 77 LABELS gpu)
 
   add_executable(SceneVisibilityTest tests/scene_visibility_test.cxx)
   target_link_libraries(SceneVisibilityTest PRIVATE YorkVisualEngine)
   add_test(NAME SceneVisibilityTest COMMAND SceneVisibilityTest)
-  set_tests_properties(SceneVisibilityTest PROPERTIES SKIP_RETURN_CODE 77)
+  set_tests_properties(SceneVisibilityTest PROPERTIES SKIP_RETURN_CODE 77 LABELS gpu)
 
   # YorkCompute on a headless device; 77 (skipped) without a Vulkan driver.
   add_executable(ComputeTest tests/compute_test.cxx)
   target_link_libraries(ComputeTest PRIVATE YorkVisualEngine)
   add_test(NAME ComputeTest COMMAND ComputeTest)
-  set_tests_properties(ComputeTest PROPERTIES SKIP_RETURN_CODE 77)
+  set_tests_properties(ComputeTest PROPERTIES SKIP_RETURN_CODE 77 LABELS gpu)
 
   # Stain atlases on a headless device; 77 (skipped) without a Vulkan driver.
   add_executable(StainAtlasTest tests/stain_atlas_test.cxx)
   target_link_libraries(StainAtlasTest PRIVATE YorkVisualEngine)
   add_test(NAME StainAtlasTest COMMAND StainAtlasTest)
-  set_tests_properties(StainAtlasTest PROPERTIES SKIP_RETURN_CODE 77)
+  set_tests_properties(StainAtlasTest PROPERTIES SKIP_RETURN_CODE 77 LABELS gpu)
 
   # The MLS-MPM liquid solver on a headless device; 77 (skipped) without one.
   add_executable(MpmTest tests/mpm_test.cxx)
   target_link_libraries(MpmTest PRIVATE YorkVisualEngine)
   add_test(NAME MpmTest COMMAND MpmTest)
-  set_tests_properties(MpmTest PROPERTIES SKIP_RETURN_CODE 77)
+  set_tests_properties(MpmTest PROPERTIES SKIP_RETURN_CODE 77 LABELS gpu)
 
   add_executable(SprayTest tests/spray_test.cxx)
   target_link_libraries(SprayTest PRIVATE YorkVisualEngine)
   add_test(NAME SprayTest COMMAND SprayTest)
-  set_tests_properties(SprayTest PROPERTIES SKIP_RETURN_CODE 77)
+  set_tests_properties(SprayTest PROPERTIES SKIP_RETURN_CODE 77 LABELS gpu)
 
   # The surface liquid layer (pools, films, flow) on a headless device.
   add_executable(SurfaceTest tests/surface_test.cxx)
   target_link_libraries(SurfaceTest PRIVATE YorkVisualEngine)
   add_test(NAME SurfaceTest COMMAND SurfaceTest)
-  set_tests_properties(SurfaceTest PROPERTIES SKIP_RETURN_CODE 77)
+  set_tests_properties(SurfaceTest PROPERTIES SKIP_RETURN_CODE 77 LABELS gpu)
 
   add_executable(ShaderCompileTest tests/shader_compile_test.cxx)
   target_link_libraries(ShaderCompileTest PRIVATE YorkVisualEngine)

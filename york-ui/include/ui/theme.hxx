@@ -4,7 +4,7 @@
 #include <imgui.h>
 
 namespace york::ui::theme {
-    // Design tokens (notes/yorkeditor-ui-design.md, D10). Defined once here and
+    // Design tokens (D10). Defined once here and
     // consumed everywhere; values are sRGB as written in the design notes.
     struct Color {
         float r, g, b, a{1.0f};

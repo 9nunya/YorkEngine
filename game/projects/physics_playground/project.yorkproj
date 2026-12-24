@@ -1,0 +1,9 @@
+{
+  "schemaVersion": 1,
+  "name": "Physics Playground",
+  "engineVersion": "0.1.0",
+  "entryScript": "src/main.luau",
+  "startupScene": null,
+  "assetRoots": ["assets/source"],
+  "build": {"target": "host", "configuration": "debug"}
+}

@@ -1652,8 +1652,7 @@ namespace york::engine {
 
     Engine::~Engine() {
         // run() stops the worker on exit; this covers an Engine torn down while
-        // a run loop is unwinding (the jthread's own stop_token is not wired to
-        // our wait predicate, so it must be stopped explicitly).
+        // a run loop is unwinding.
         stopSimWorker();
         defaultCameraDestroyingConnection_.disconnect();
     }
@@ -2039,7 +2038,7 @@ namespace york::engine {
         simWorkerStop_ = false;
         simJobReady_ = false;
         simJobDone_ = true;
-        simWorker_ = std::jthread([this] {
+        simWorker_ = std::thread([this] {
 #if defined(__APPLE__)
             // This thread participates in the solver alongside its workers.
             pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);

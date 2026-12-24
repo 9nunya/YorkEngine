@@ -64,8 +64,15 @@ tools/.elevenlabs_key
 .omc/
 .DS_Store
 
-# game projects, assets, notes and local tool state stay out of the engine repo
-/game/
+# game projects (bar the test and sample ones), assets, docs, notes and local tool state stay out of the engine repo
+/game/*
+!/game/CMakeLists.txt
+!/game/src/
+!/game/projects/
+/game/projects/*
+!/game/projects/york_tests/
+!/game/projects/physics_playground/
+/docs/
 /notes/
 /assets/
 /visual/assets/*
@@ -82,7 +89,6 @@ tools/.elevenlabs_key
 !/README.md
 !/lsp/README.md
 !/engine/assets/vegetation/README.md
-!/visual/GRAPHICS_REVIEW.md
 imgui.ini
 cmake-build-*/
 .barstool/

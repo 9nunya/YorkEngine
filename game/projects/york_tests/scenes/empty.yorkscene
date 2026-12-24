@@ -1,0 +1,10 @@
+{
+  "format": "york.scene",
+  "schemaVersion": 1,
+  "world": {"properties": {
+    "Name": "World",
+    "Gravity": [0, -9.8100004196167, 0],
+    "GlobalWind": [0, 0, 0]
+  }},
+  "instances": []
+}

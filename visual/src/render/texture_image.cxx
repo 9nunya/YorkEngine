@@ -1,5 +1,6 @@
 #include "render/texture_image.hxx"
 
+#include <system_error>
 #include <algorithm>
 #include <bit>
 #include <cmath>
@@ -166,10 +167,17 @@ namespace york::types {
         };
         const size_t helpers = std::min<size_t>(
             {wanted.size() - 1, 3, std::max(1u, std::thread::hardware_concurrency() / 3)});
-        std::vector<std::jthread> threads;
-        for (size_t i = 0; i < helpers; ++i)
-            threads.emplace_back(work);
+        std::vector<std::thread> threads;
+        threads.reserve(helpers);
+        try {
+            for (size_t i = 0; i < helpers; ++i)
+                threads.emplace_back(work);
+        } catch (const std::system_error &) {
+            // No thread to be had: the ones there are do the rest.
+        }
         work();
+        for (std::thread &thread : threads)
+            thread.join();
     }
 }
 

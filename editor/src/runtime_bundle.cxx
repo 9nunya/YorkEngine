@@ -7,10 +7,14 @@
 #include <mutex>
 #include <random>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 
+#include "editor/app_bundle.hxx"
+#include "editor/run_tool.hxx"
 #include "engine/pack/game_pack.hxx"
+#include "engine/platform/platform.hxx"
 
 namespace york::editor {
     namespace {
@@ -52,9 +56,9 @@ namespace york::editor {
 
         // Unpacks into a private folder, then renames it into place, so a
         // concurrent york (or a crash halfway) never sees a partial runtime.
-        fs::path unpack(const std::span<const std::byte> bytes) {
+        fs::path unpack(const std::span<const std::byte> bytes, const std::string &folder) {
             const fs::path root = cacheRoot();
-            const fs::path target = root / ("runtime-" + contentKey(bytes));
+            const fs::path target = root / folder;
             std::error_code error;
             if (fs::is_regular_file(target / kCompleteMarker, error))
                 return target;
@@ -112,7 +116,8 @@ namespace york::editor {
         const std::scoped_lock lock{mutex};
         if (!unpacked && failure.empty() && hasEmbeddedRuntimeBundle()) {
             try {
-                unpacked = unpack({bundleData.load(), bundleSize.load()});
+                const std::span bytes{bundleData.load(), bundleSize.load()};
+                unpacked = unpack(bytes, "runtime-" + contentKey(bytes));
             } catch (const std::exception &problem) {
                 failure = problem.what();
             }
@@ -120,5 +125,70 @@ namespace york::editor {
         if (!unpacked && error != nullptr)
             *error = hasEmbeddedRuntimeBundle() ? failure : "this binary carries no runtime bundle";
         return unpacked;
+    }
+
+    fs::path playerDirectory(const std::string &platform) {
+        const std::string version = YORK_VERSION;
+        const std::string name = "york-player-" + version + "-" + platform + ".ypak";
+        const char *configured = std::getenv("YORK_PLAYERS");
+        const bool own = configured == nullptr || *configured == '\0';
+        const std::string source = own ? std::string{YORK_RELEASES_URL} + "/v" + version : std::string{configured};
+
+        std::error_code error;
+        const fs::path folder = "player-" + version + "-" + platform;
+        if (own && fs::is_regular_file(cacheRoot() / folder / kCompleteMarker, error))
+            return cacheRoot() / folder;
+
+        const auto fetch = [&](const std::string &file) -> std::string {
+            fs::path local = fs::path{source} / file;
+            const bool remote = source.starts_with("https://") || source.starts_with("http://");
+            if (remote) {
+                fs::create_directories(cacheRoot(), error);
+                std::random_device entropy;
+                local = cacheRoot() / (".download-" + std::to_string(entropy()));
+                // curl comes with macOS, Windows 10 and later, and nearly every Linux.
+                const ToolResult result = runTool({"curl", "--fail", "--location", "--silent", "--show-error", "--retry", "3",
+                                                   "--output", local.string(), source + "/" + file});
+                if (result.status != 0) {
+                    fs::remove(local, error);
+                    throw std::runtime_error("cannot download " + source + "/" + file + ": " + result.output);
+                }
+            }
+            std::ifstream stream{local, std::ios::binary};
+            std::string data{std::istreambuf_iterator<char>{stream}, {}};
+            const bool read = static_cast<bool>(stream) || !data.empty();
+            stream.close();
+            if (remote) fs::remove(local, error);
+            if (!read) throw std::runtime_error("cannot read " + local.string());
+            return data;
+        };
+        const std::string sums = fetch("SHA256SUMS");
+        const std::string data = fetch(name);
+        std::istringstream lines{sums};
+        std::string digest, listed;
+        bool known = false;
+        while (lines >> digest >> listed)
+            if ((listed.starts_with('*') ? listed.substr(1) : listed) == name) {
+                known = true;
+                if (digest != sha256Hex(data)) throw std::runtime_error(name + " does not match its checksum in SHA256SUMS");
+            }
+        if (!known) throw std::runtime_error("SHA256SUMS does not list " + name);
+        const std::span bytes{reinterpret_cast<const std::byte *>(data.data()), data.size()};
+        return unpack(bytes, own ? folder.string() : folder.string() + "-" + contentKey(bytes));
+    }
+
+    void useBundledVulkan() {
+#if defined(__APPLE__)
+        if (!environmentPath("YORK_VULKAN_LOADER").empty())
+            return;
+        std::error_code error;
+        if (const auto bundle = runtimeBundleDirectory())
+            if (const fs::path library = *bundle / "vulkan" / "libMoltenVK.dylib"; fs::is_regular_file(library, error)) {
+                engine::platform::setEnvironment("YORK_VULKAN_LOADER", library.string());
+                // Errors only: MoltenVK otherwise lists the whole device at startup.
+                if (environmentPath("MVK_CONFIG_LOG_LEVEL").empty())
+                    engine::platform::setEnvironment("MVK_CONFIG_LOG_LEVEL", "1");
+            }
+#endif
     }
 }

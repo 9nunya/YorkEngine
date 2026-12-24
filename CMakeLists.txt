@@ -13,6 +13,18 @@ project(YorkEngine
 # dep setup
 
 list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake")
+
+# Release packages must run on machines other than the one that built them:
+# nothing is taken from Homebrew, apt or a Vulkan SDK, and every library is
+# built here for the target (its architectures, its oldest macOS) and linked
+# statically. Slower to build; the `dist` preset turns it on.
+option(YORK_BUNDLED_DEPS "Build every dependency from source, ignoring installed ones" OFF)
+if(YORK_BUNDLED_DEPS)
+  foreach(package glfw3 glm simdjson simdutf)
+    set(CMAKE_DISABLE_FIND_PACKAGE_${package} ON)
+  endforeach()
+endif()
+
 include(Platform)
 include(Dependencies)
 
@@ -81,13 +93,15 @@ target_include_directories(york_draco INTERFACE
   "${CMAKE_BINARY_DIR}")
 target_link_libraries(york_draco INTERFACE draco::draco)
 
-find_path(YORK_STB_INCLUDE_DIR
-  NAMES stb_image.h
-  HINTS
-    "$ENV{VCPKG_ROOT}/installed/$ENV{VCPKG_TARGET_TRIPLET}/include"
-    /opt/homebrew/include
-    /usr/local/include
-    /usr/include)
+if(NOT YORK_BUNDLED_DEPS)
+  find_path(YORK_STB_INCLUDE_DIR
+    NAMES stb_image.h
+    HINTS
+      "$ENV{VCPKG_ROOT}/installed/$ENV{VCPKG_TARGET_TRIPLET}/include"
+      /opt/homebrew/include
+      /usr/local/include
+      /usr/include)
+endif()
 
 if(NOT YORK_STB_INCLUDE_DIR)
   FetchContent_Declare(york_stb_image_source

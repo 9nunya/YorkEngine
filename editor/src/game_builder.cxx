@@ -1,8 +1,13 @@
 #include "editor/game_builder.hxx"
+#include "editor/app_bundle.hxx"
+#include "editor/run_tool.hxx"
 #include "editor/runtime_bundle.hxx"
 
 #include <cstdio>
+#include <cctype>
 #include <cstdlib>
+#include <fstream>
+#include <map>
 #include <random>
 #include <set>
 #include <sstream>
@@ -25,135 +30,30 @@
 #include "render/shader.hxx"
 #include "render/shader_program.hxx"
 
-#if defined(_WIN32)
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#include <windows.h>
-#else
-#include <spawn.h>
-#include <sys/wait.h>
-#include <unistd.h>
-extern char **environ;
-#endif
-
 namespace york::editor {
     namespace fs = std::filesystem;
 
     namespace {
-        struct ToolResult {
-            int status{-1};
-            std::string output;
-        };
-
-#if defined(_WIN32)
-        // One command-line argument quoted the way CommandLineToArgvW and the
-        // MSVC runtime parse it back.
-        [[nodiscard]] std::wstring quoteArgument(const std::wstring &argument) {
-            if (!argument.empty() && argument.find_first_of(L" \t\n\v\"") == std::wstring::npos)
-                return argument;
-            std::wstring quoted = L"\"";
-            for (auto it = argument.begin();; ++it) {
-                std::size_t backslashes = 0;
-                while (it != argument.end() && *it == L'\\') { ++it; ++backslashes; }
-                if (it == argument.end()) {
-                    quoted.append(backslashes * 2, L'\\');
-                    break;
-                }
-                if (*it == L'"') {
-                    quoted.append(backslashes * 2 + 1, L'\\');
-                } else {
-                    quoted.append(backslashes, L'\\');
-                }
-                quoted.push_back(*it);
-            }
-            quoted.push_back(L'"');
-            return quoted;
-        }
-#endif
-
-        [[nodiscard]] ToolResult runTool(const std::vector<std::string> &arguments) {
-            ToolResult result;
-#if defined(_WIN32)
-            // stdout and stderr share one pipe, as on the other platforms.
-            SECURITY_ATTRIBUTES inherit{sizeof(SECURITY_ATTRIBUTES), nullptr, TRUE};
-            HANDLE readEnd = nullptr, writeEnd = nullptr;
-            if (!CreatePipe(&readEnd, &writeEnd, &inherit, 0))
-                return result;
-            SetHandleInformation(readEnd, HANDLE_FLAG_INHERIT, 0);
-            std::wstring commandLine;
-            for (const std::string &argument : arguments) {
-                if (!commandLine.empty()) commandLine.push_back(L' ');
-                commandLine += quoteArgument(fs::path{argument}.wstring());
-            }
-            STARTUPINFOW startup{};
-            startup.cb = sizeof(startup);
-            startup.dwFlags = STARTF_USESTDHANDLES;
-            startup.hStdOutput = writeEnd;
-            startup.hStdError = writeEnd;
-            startup.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
-            PROCESS_INFORMATION process{};
-            const BOOL started = CreateProcessW(nullptr, commandLine.data(), nullptr, nullptr, TRUE,
-                                                CREATE_NO_WINDOW, nullptr, nullptr, &startup, &process);
-            CloseHandle(writeEnd);
-            if (!started) {
-                CloseHandle(readEnd);
-                result.output = "cannot run " + arguments.front();
-                return result;
-            }
-            char buffer[4096];
-            DWORD count = 0;
-            while (ReadFile(readEnd, buffer, sizeof(buffer), &count, nullptr) && count > 0)
-                result.output.append(buffer, count);
-            CloseHandle(readEnd);
-            WaitForSingleObject(process.hProcess, INFINITE);
-            DWORD status = 1;
-            GetExitCodeProcess(process.hProcess, &status);
-            CloseHandle(process.hThread);
-            CloseHandle(process.hProcess);
-            result.status = static_cast<int>(status);
-#else
-            int pipeFds[2];
-            if (::pipe(pipeFds) != 0)
-                return result;
-            posix_spawn_file_actions_t actions;
-            posix_spawn_file_actions_init(&actions);
-            posix_spawn_file_actions_adddup2(&actions, pipeFds[1], STDOUT_FILENO);
-            posix_spawn_file_actions_adddup2(&actions, pipeFds[1], STDERR_FILENO);
-            posix_spawn_file_actions_addclose(&actions, pipeFds[0]);
-            std::vector<char *> argv;
-            for (const std::string &argument : arguments)
-                argv.push_back(const_cast<char *>(argument.c_str()));
-            argv.push_back(nullptr);
-            pid_t pid{};
-            const int spawned = posix_spawnp(&pid, argv[0], &actions, nullptr, argv.data(), environ);
-            posix_spawn_file_actions_destroy(&actions);
-            ::close(pipeFds[1]);
-            if (spawned != 0) {
-                ::close(pipeFds[0]);
-                result.output = "cannot run " + arguments.front();
-                return result;
-            }
-            char buffer[4096];
-            for (ssize_t count; (count = ::read(pipeFds[0], buffer, sizeof(buffer))) > 0;)
-                result.output.append(buffer, static_cast<std::size_t>(count));
-            ::close(pipeFds[0]);
-            int status = 0;
-            ::waitpid(pid, &status, 0);
-            result.status = WIFEXITED(status) ? WEXITSTATUS(status) : 128;
-#endif
-            return result;
-        }
-
         [[nodiscard]] std::string executableName(const std::string &projectName) {
             std::string name;
             for (const char c : projectName)
                 if (std::isalnum(static_cast<unsigned char>(c)) || c == '-' || c == '_' || c == ' ')
                     name += c;
             return name.empty() ? std::string{"Game"} : name;
+        }
+
+        [[nodiscard]] std::string bundleIdentifier(const std::string &executable) {
+            std::string identifier = "games.york.";
+            for (const char c : executable)
+                if (std::isalnum(static_cast<unsigned char>(c)))
+                    identifier += static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+            return identifier;
+        }
+
+        [[nodiscard]] std::string readBinary(const fs::path &file) {
+            std::ifstream stream{file, std::ios::binary};
+            if (!stream) throw std::runtime_error("cannot read " + file.string());
+            return {std::istreambuf_iterator<char>{stream}, {}};
         }
 
         [[nodiscard]] bool isSystemLibrary(const std::string &path) {
@@ -323,25 +223,27 @@ namespace york::editor {
         return true;
     }
 
-    void GameBuilder::writeInfoPlist(const fs::path &contents, const std::string &executable) {
-        std::string identifier;
-        for (const char c : executable)
-            if (std::isalnum(static_cast<unsigned char>(c)))
-                identifier += static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-        engine::scene::writeFileAtomically(contents / "Info.plist",
+    std::string GameBuilder::infoPlist(const std::string &executable) const {
+        const auto text = [](const std::string &raw) {
+            std::string out;
+            for (const char c : raw)
+                out += c == '&' ? "&amp;" : c == '<' ? "&lt;" : c == '>' ? "&gt;" : std::string{c};
+            return out;
+        };
+        return
             "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
             "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
             "<plist version=\"1.0\">\n<dict>\n"
             "  <key>CFBundleExecutable</key><string>" + executable + "</string>\n"
-            "  <key>CFBundleIdentifier</key><string>games.york." + identifier + "</string>\n"
+            "  <key>CFBundleIdentifier</key><string>" + bundleIdentifier(executable) + "</string>\n"
             "  <key>CFBundleName</key><string>" + executable + "</string>\n"
-            "  <key>CFBundleDisplayName</key><string>" + project_.name + "</string>\n"
+            "  <key>CFBundleDisplayName</key><string>" + text(project_.name) + "</string>\n"
             "  <key>CFBundlePackageType</key><string>APPL</string>\n"
             "  <key>CFBundleShortVersionString</key><string>1.0</string>\n"
             "  <key>CFBundleVersion</key><string>1</string>\n"
-            "  <key>LSMinimumSystemVersion</key><string>13.0</string>\n"
+            "  <key>LSMinimumSystemVersion</key><string>13.3</string>\n"
             "  <key>NSHighResolutionCapable</key><true/>\n"
-            "</dict>\n</plist>\n");
+            "</dict>\n</plist>\n";
     }
 
     // Compiles all content (Luau -> bytecode, GLSL -> SPIR-V, models -> cooked
@@ -468,8 +370,116 @@ namespace york::editor {
         return true;
     }
 
-    std::optional<fs::path> GameBuilder::build(const fs::path &outputFolder) {
+    const std::vector<std::string> &GameBuilder::platforms() {
+        static const std::vector<std::string> all{"macos", "windows-x64", "windows-arm64", "linux-x64", "linux-arm64"};
+        return all;
+    }
+
+    std::string GameBuilder::hostPlatform() {
+#if defined(__APPLE__)
+        return "macos";
+#else
+#if defined(_WIN32)
+        const std::string system = "windows-";
+#else
+        const std::string system = "linux-";
+#endif
+#if defined(__aarch64__) || defined(_M_ARM64)
+        return system + "arm64";
+#else
+        return system + "x64";
+#endif
+#endif
+    }
+
+    std::vector<fs::path> GameBuilder::buildFor(const std::vector<std::string> &targets, const fs::path &outputFolder) {
         log_.info(LogSource::Build, "Building " + project_.name + " (Release)");
+        engine::pack::GamePack pack;
+        if (!buildPack(pack))
+            return {};
+        std::vector<fs::path> products;
+        for (const std::string &platform : targets) {
+            const fs::path folder = targets.size() > 1 ? outputFolder / platform : outputFolder;
+            std::optional<fs::path> product;
+            try {
+                product = platform == hostPlatform() ? buildHost(pack, folder)
+                                                     : assemble(pack, platform, playerDirectory(platform), folder);
+            } catch (const std::exception &error) {
+                fail("Cannot build for " + platform + ": " + error.what());
+            }
+            if (!product)
+                return {};
+            products.push_back(*product);
+        }
+        return products;
+    }
+
+    std::optional<fs::path> GameBuilder::build(const fs::path &outputFolder) {
+        const auto products = buildFor({hostPlatform()}, outputFolder);
+        return products.empty() ? std::nullopt : std::optional{products.front()};
+    }
+
+    // The game around a self-contained player, whatever this machine runs.
+    // Only bytes are put together: no tool of the target platform is needed.
+    std::optional<fs::path> GameBuilder::assemble(const engine::pack::GamePack &pack, const std::string &platform,
+                                                  const fs::path &player, const fs::path &outputFolder) {
+        const bool windows = platform.starts_with("windows"), mac = platform == "macos";
+        const std::string executable = executableName(project_.name);
+        const std::string name = executable + (windows ? ".exe" : mac ? ".app" : "");
+        std::random_device entropy;
+        const std::uint64_t seed = (static_cast<std::uint64_t>(entropy()) << 32) ^ entropy() ^ 0x59'4F'52'4B'01ull;
+        const std::string program = readBinary(player / (windows ? "york-player.exe" : "york-player"));
+
+        std::map<std::string, ProductFile> files;
+        if (mac) {
+            const std::string binary = "MacOS/" + executable;
+            std::map<std::string, std::string> contents;
+            contents[binary] = program;
+            contents["Info.plist"] = infoPlist(executable);
+            contents["Resources/game.ypak"] = pack.encode(seed);
+            contents["Resources/vulkan/libMoltenVK.dylib"] = readBinary(player / "vulkan" / "libMoltenVK.dylib");
+            signAppBundle(contents, binary, bundleIdentifier(executable));
+            for (auto &[path, data] : contents)
+                files[name + "/Contents/" + path] = {std::move(data), path == binary};
+        } else {
+            files[name] = {program + pack.encodeTail(program.size(), seed), true};
+        }
+
+        fs::create_directories(outputFolder);
+        fs::path product = outputFolder / name;
+#if defined(_WIN32)
+        // Windows folders cannot mark a file executable; an archive can.
+        if (!windows) {
+            product += ".tar";
+            writeTar(product, files);
+            log_.info(LogSource::Build, "Built " + product.generic_string() + " for " + platform);
+            return product;
+        }
+#endif
+        fs::remove_all(product);
+        for (const auto &[path, file] : files) {
+            const fs::path target = outputFolder / path;
+            fs::create_directories(target.parent_path());
+            std::ofstream stream{target, std::ios::binary | std::ios::trunc};
+            stream.write(file.data.data(), static_cast<std::streamsize>(file.data.size()));
+            stream.close();
+            if (!stream)
+                throw std::runtime_error("cannot write " + target.string());
+            if (file.executable)
+                fs::permissions(target, fs::perms::owner_exec | fs::perms::group_exec | fs::perms::others_exec,
+                                fs::perm_options::add);
+        }
+        log_.info(LogSource::Build, "Built " + product.generic_string() + " for " + platform);
+        return product;
+    }
+
+    // Launches the game once: proves the libraries resolve and the pack loads.
+    bool GameBuilder::starts(const fs::path &binary) {
+        const ToolResult check = runTool({binary.string(), "--check"});
+        return check.status == 0 || fail("The built game does not start: " + check.output);
+    }
+
+    std::optional<fs::path> GameBuilder::buildHost(const engine::pack::GamePack &pack, const fs::path &outputFolder) {
         const fs::path runtime = findRuntime();
         if (runtime.empty()) {
             std::string why;
@@ -479,9 +489,16 @@ namespace york::editor {
             return std::nullopt;
         }
 
-        engine::pack::GamePack pack;
-        if (!buildPack(pack))
-            return std::nullopt;
+#if defined(__APPLE__)
+        // A release player links nothing outside macOS and comes with the
+        // MoltenVK to ship. Any other, from a development build, is relinked
+        // below against copies of this machine's libraries.
+        std::error_code missing;
+        if (fs::is_regular_file(runtime.parent_path() / "vulkan" / "libMoltenVK.dylib", missing)) {
+            const auto product = assemble(pack, "macos", runtime.parent_path(), outputFolder);
+            return product && starts(*product / "Contents" / "MacOS" / executableName(project_.name)) ? product : std::nullopt;
+        }
+#endif
         // A per-build seed so two games do not share the same masked bytes.
         std::random_device entropy;
         const std::uint64_t seed = (static_cast<std::uint64_t>(entropy()) << 32) ^ entropy() ^ 0x59'4F'52'4B'01ull;
@@ -517,7 +534,7 @@ namespace york::editor {
             pack.writeTo(resources / "game.ypak", seed);
             if (!bundleLibraries(binary, frameworks) || !bundleVulkan(frameworks, resources))
                 return std::nullopt;
-            writeInfoPlist(contents, executable);
+            engine::scene::writeFileAtomically(contents / "Info.plist", infoPlist(executable));
             // Finder and copied files leave extended attributes (quarantine,
             // resource forks) that codesign refuses as "detritus"; strip them.
             runTool({"xattr", "-cr", app.string()});
@@ -584,12 +601,8 @@ namespace york::editor {
 #endif
             const fs::path checkBinary = product;
 #endif
-            // Launch once: proves the libraries resolve and the pack loads.
-            const ToolResult check = runTool({checkBinary.string(), "--check"});
-            if (check.status != 0) {
-                fail("The built game does not start: " + check.output);
+            if (!starts(checkBinary))
                 return std::nullopt;
-            }
             log_.info(LogSource::Build, "Built " + product.generic_string());
             return product;
         } catch (const std::exception &error) {

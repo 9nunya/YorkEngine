@@ -5,6 +5,7 @@
 
 #include "editor/editor_app.hxx"
 #include "editor/game_builder.hxx"
+#include "editor/runtime_bundle.hxx"
 #include "engine/core/engine.hxx"
 #include "engine/project/project.hxx"
 
@@ -38,6 +39,7 @@ namespace {
 }
 
 int main(int argc, char **argv) {
+    york::editor::useBundledVulkan();
     // Engines read their GLSL from the shaders beside this binary or the ones
     // it carries inside itself, so it runs from wherever it is installed.
     if (const auto shaders = york::editor::GameBuilder::findShaders(); !shaders.empty())

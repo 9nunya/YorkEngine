@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.15)
 project(YorkUI VERSION 0.1.0 LANGUAGES CXX)
 
-# Reusable UI runtime (notes/yorkeditor-ui-design.md, D2): Dear ImGui, its
+# Reusable UI runtime (D2): Dear ImGui, its
 # GLFW + Vulkan backends, theme tokens and docking. No Engine, no projects;
 # the editor and any other tool sit on top of it.
 set(YORK_IMGUI_DIR "${york_imgui_SOURCE_DIR}")
@@ -44,5 +44,6 @@ if(BUILD_TESTING)
   add_executable(UiContextTest tests/ui_context_test.cxx)
   target_link_libraries(UiContextTest PRIVATE YorkUI)
   add_test(NAME UiContextTest COMMAND UiContextTest)
+  set_tests_properties(UiContextTest PROPERTIES LABELS gpu)
   set_tests_properties(UiContextTest PROPERTIES SKIP_RETURN_CODE 77)
 endif()

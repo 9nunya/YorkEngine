@@ -3,6 +3,8 @@
 
 #include <filesystem>
 #include <optional>
+#include <string>
+#include <vector>
 
 #include "editor/editor_log.hxx"
 #include "engine/pack/game_pack.hxx"
@@ -31,6 +33,16 @@ namespace york::editor {
         // Returns the built app (or folder) on success.
         std::optional<std::filesystem::path> build(const std::filesystem::path &outputFolder);
 
+        // The same for any of platforms(), from any of them; content is
+        // compiled once. Several targets each get a folder of their own. Other
+        // platforms' players are downloaded on first use (playerDirectory).
+        // Built on Windows, a macOS or Linux game is a .tar. Only a game for
+        // this machine is launched to check it. Empty on failure.
+        std::vector<std::filesystem::path> buildFor(const std::vector<std::string> &targets,
+                                                    const std::filesystem::path &outputFolder);
+        [[nodiscard]] static const std::vector<std::string> &platforms();
+        [[nodiscard]] static std::string hostPlatform();
+
         // york-player beside the editor; empty if missing.
         [[nodiscard]] static std::filesystem::path findRuntime();
         [[nodiscard]] static std::filesystem::path findShaders();
@@ -40,7 +52,13 @@ namespace york::editor {
         bool buildPack(engine::pack::GamePack &pack);
         bool bundleLibraries(const std::filesystem::path &binary, const std::filesystem::path &frameworks);
         bool bundleVulkan(const std::filesystem::path &frameworks, const std::filesystem::path &resources);
-        void writeInfoPlist(const std::filesystem::path &contents, const std::string &executable);
+        [[nodiscard]] std::string infoPlist(const std::string &executable) const;
+        std::optional<std::filesystem::path> buildHost(const engine::pack::GamePack &pack,
+                                                       const std::filesystem::path &outputFolder);
+        std::optional<std::filesystem::path> assemble(const engine::pack::GamePack &pack, const std::string &platform,
+                                                      const std::filesystem::path &player,
+                                                      const std::filesystem::path &outputFolder);
+        bool starts(const std::filesystem::path &binary);
         bool fail(const std::string &message);
 
         const engine::Project &project_;
