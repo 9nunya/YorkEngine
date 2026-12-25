@@ -58,8 +58,9 @@ namespace york::engine::physics {
         MuscleJoint::Command zone(const MuscleJoint &joint, const glm::quat &current) {
             const MuscleLimit &limit = joint.limit;
             const Split now = split(current), wanted = split(joint.target);
-            const double low = std::max(limit.lower, std::min(limit.lower + limit.lowerZone, wanted.bend));
-            const double high = std::min(limit.upper, std::max(limit.upper - limit.upperZone, wanted.bend));
+            // Not std::min of std::max: MSVC 19.52 for ARM64 gets that wrong here at /O2.
+            const double low = std::clamp(wanted.bend, limit.lower, limit.lower + limit.lowerZone);
+            const double high = std::clamp(wanted.bend, limit.upper - limit.upperZone, limit.upper);
             double depth = 0.0;
             if (now.bend < low) depth = (low - now.bend) / limit.lowerZone;
             else if (now.bend > high) depth = (now.bend - high) / limit.upperZone;
@@ -69,8 +70,8 @@ namespace york::engine::physics {
             const double angle = glm::length(glm::dvec3{now.swing});
             if (angle > 1e-6) {
                 const glm::vec3 direction = now.swing / static_cast<float>(angle);
-                const double edge = std::min(limit.swing,
-                    std::max(limit.swing - limit.swingZone, static_cast<double>(glm::dot(wanted.swing, direction))));
+                const double edge = std::clamp(static_cast<double>(glm::dot(wanted.swing, direction)),
+                                               limit.swing - limit.swingZone, limit.swing);
                 if (angle > edge) {
                     edgeSwing = direction * static_cast<float>(edge);
                     if (const double into = (angle - edge) / limit.swingZone; into > depth) {
