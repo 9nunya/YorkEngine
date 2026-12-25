@@ -7,6 +7,11 @@
 
 #include <glm/gtc/quaternion.hpp>
 
+#if defined(__SSE2__) || defined(_M_X64)
+#define YORK_SKIN_SSE 1
+#include <emmintrin.h>
+#endif
+
 namespace york::engine {
     Skeleton::Skeleton(const types::SkinData &skin)
         : name_{skin.name}, skeletonRoot_{skin.skeletonRoot} {
@@ -74,6 +79,67 @@ namespace york::engine {
             out[joint] = model[joint] * inverseBinds_[joint];
     }
 
+#if defined(YORK_SKIN_SSE)
+    namespace {
+        // Unit length, or false when there is no direction to speak of.
+        bool unit(__m128 &v) {
+            const __m128 squares = _mm_mul_ps(v, v);
+            const __m128 sum = _mm_add_ss(_mm_add_ss(squares, _mm_shuffle_ps(squares, squares, 1)), _mm_movehl_ps(squares, squares));
+            const __m128 length = _mm_sqrt_ss(sum);
+            if (!(_mm_cvtss_f32(length) > 1.0e-8f))
+                return false;
+            v = _mm_div_ps(v, _mm_shuffle_ps(length, length, 0));
+            return true;
+        }
+
+        void store(glm::vec3 &to, const __m128 v) {
+            _mm_storel_pi(reinterpret_cast<__m64 *>(&to.x), v);
+            _mm_store_ss(&to.z, _mm_movehl_ps(v, v));
+        }
+
+        // The loop below for one vertex, four numbers at a time: compilers do not
+        // manage it by themselves, and a fight skins some hundred thousand a frame.
+        // False leaves the unusual vertex (weights that do not add up to 1) to it.
+        bool skinVertex(const types::Vertex &bind, const types::SkinVertex &influence,
+                        const std::span<const glm::mat4> matrices, types::Vertex &out) {
+            __m128 c0 = _mm_setzero_ps(), c1 = c0, c2 = c0, c3 = c0;
+            float total = 0.0f;
+            for (int slot = 0; slot < 4; ++slot) {
+                const float weight = influence.weights[slot];
+                const std::size_t joint = influence.joints[slot];
+                if (weight <= 0.0f || joint >= matrices.size())
+                    continue;
+                const float *m = &matrices[joint][0][0];
+                const __m128 w = _mm_set1_ps(weight);
+                c0 = _mm_add_ps(c0, _mm_mul_ps(_mm_loadu_ps(m), w));
+                c1 = _mm_add_ps(c1, _mm_mul_ps(_mm_loadu_ps(m + 4), w));
+                c2 = _mm_add_ps(c2, _mm_mul_ps(_mm_loadu_ps(m + 8), w));
+                c3 = _mm_add_ps(c3, _mm_mul_ps(_mm_loadu_ps(m + 12), w));
+                total += weight;
+            }
+            if (total < 0.999f || total > 1.001f)
+                return false;
+            const auto turn = [&](const float x, const float y, const float z) {
+                return _mm_add_ps(_mm_add_ps(_mm_mul_ps(c0, _mm_set1_ps(x)), _mm_mul_ps(c1, _mm_set1_ps(y))),
+                                  _mm_mul_ps(c2, _mm_set1_ps(z)));
+            };
+            __m128 normal = turn(bind.normal.x, bind.normal.y, bind.normal.z);
+            __m128 tangent = turn(bind.tangent.x, bind.tangent.y, bind.tangent.z);
+            const __m128 position = _mm_add_ps(turn(bind.position.x, bind.position.y, bind.position.z), c3);
+            out = bind;
+            store(out.position, position);
+            if (unit(normal))
+                store(out.normal, normal);
+            if (unit(tangent)) {
+                glm::vec3 direction;
+                store(direction, tangent);
+                out.tangent = glm::vec4{direction, bind.tangent.w};
+            }
+            return true;
+        }
+    }
+#endif
+
     void skinVertices(const SkinnedMeshSource &source, const std::span<const glm::mat4> skinMatrices,
                       std::vector<types::Vertex> &out, const std::span<const types::Vertex> bindVertices) {
         const std::size_t count = source.vertices.size();
@@ -86,6 +152,10 @@ namespace york::engine {
         for (std::size_t index = 0; index < count; ++index) {
             const types::Vertex &bind = bindVertices.empty() ? source.vertices[index] : bindVertices[index];
             const types::SkinVertex &influence = source.influences[index];
+#if defined(YORK_SKIN_SSE)
+            if (skinVertex(bind, influence, skinMatrices, out[index]))
+                continue;
+#endif
             glm::mat4 blended{0.0f};
             float total = 0.0f;
             for (int slot = 0; slot < 4; ++slot) {
