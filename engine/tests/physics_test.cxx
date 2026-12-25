@@ -637,6 +637,90 @@ namespace {
         check(simulation.body(ballHandle)->linearVelocity.x > 0.1f, "kinematic body did not push dynamic body");
         simulation.step();
         check(near(simulation.body(platformHandle)->linearVelocity.x, 0.0f), "kinematic velocity did not stop");
+
+        // Spread over four ticks: an even share each, the target exactly, then still.
+        const float turned = 0.4f;
+        const PFrame goal{.position = {-0.75f, 0.0f, 0.0f}, .rotation = glm::angleAxis(turned, glm::vec3{0.0f, 1.0f, 0.0f})};
+        simulation.setKinematicTarget(platformHandle, goal, 4);
+        for (int tick = 1; tick <= 4; ++tick) {
+            simulation.step();
+            const RigidBody &body = *simulation.body(platformHandle);
+            const float share = static_cast<float>(tick) / 4.0f;
+            check(near(platformPart->worldPosition().x, 0.25f - share), "spread move is not even");
+            check(near(2.0f * std::atan2(body.worldPose.rotation.y, body.worldPose.rotation.w), turned * share), "spread turn is not even");
+            check(near(body.linearVelocity.x, -0.25f / simulation.settings().fixedTimeStep, 0.05f), "spread move changes speed");
+        }
+        check(simulation.body(platformHandle)->worldPose.position == goal.position, "spread move did not end on the target");
+        simulation.step();
+        check(near(simulation.body(platformHandle)->linearVelocity.x, 0.0f), "spread move did not stop");
+        // A new target replaces the rest of the move, and so does posing it.
+        simulation.setKinematicTarget(platformHandle, {.position = {5.0f, 0.0f, 0.0f}}, 4);
+        simulation.step();
+        simulation.setKinematicTarget(platformHandle, {.position = {1.0f, 0.0f, 0.0f}});
+        simulation.step();
+        simulation.step();
+        check(near(platformPart->worldPosition().x, 1.0f), "a new target did not replace a spread move");
+        simulation.setKinematicTarget(platformHandle, {.position = {5.0f, 0.0f, 0.0f}}, 4);
+        simulation.step();
+        platformPart->setPosition({3.0f, 0.0f, 0.0f});
+        simulation.step();
+        check(near(platformPart->worldPosition().x, 3.0f), "posing did not end a spread move");
+    }
+
+    // A listener that moves a second kinematic part while the first is being written
+    // back: that part's move starts with the next tick, whole.
+    void testKinematicTargetFromListener() {
+        for (const unsigned ticks : {1u, 2u}) {
+            for (const bool underway : {false, true}) {
+                World world;
+                Simulation simulation{world, {.gravity = {0.0f, 0.0f, 0.0f}}};
+                const auto add = [&](const float z) {
+                    auto part = std::make_unique<Part>(Part::Shape::Box, glm::vec3{0.5f});
+                    Part *raw = part.get();
+                    raw->setBodyMode(BodyMode::Kinematic);
+                    raw->setPosition({0.0f, 0.0f, z});
+                    world.addChild(std::move(part));
+                    return raw;
+                };
+                Part *first = add(0.0f), *second = add(5.0f);
+                const BodyHandle one = simulation.bodyFor(*first).value(), two = simulation.bodyFor(*second).value();
+                bool told = false;
+                const auto connection = first->WorldPFrameChanged.connect([&](PFrame, PFrame) {
+                    if (told) return;
+                    told = true;
+                    simulation.setKinematicTarget(two, {.position = {3.0f, 0.0f, 5.0f}}, ticks);
+                });
+                const float start = underway ? 1.0f : 0.0f;
+                if (underway) simulation.setKinematicTarget(two, {.position = {2.0f, 0.0f, 5.0f}}, 2);
+                simulation.setKinematicTarget(one, {.position = {1.0f, 0.0f, 0.0f}});
+                simulation.step();
+                check(told, "the listener did not run");
+                check(near(second->worldPosition().x, start) && near(second->worldPosition().z, 5.0f),
+                      "a move set during writeback changed the tick it was set in");
+                for (unsigned tick = 1; tick <= ticks; ++tick) {
+                    simulation.step();
+                    const float share = static_cast<float>(tick) / static_cast<float>(ticks);
+                    check(near(second->worldPosition().x, start + (3.0f - start) * share), "a move set during writeback lost a tick");
+                }
+                simulation.step();
+                check(near(second->worldPosition().x, 3.0f) && near(simulation.body(two)->linearVelocity.x, 0.0f),
+                      "a move set during writeback did not end");
+            }
+        }
+        // Posed by a listener during writeback: it stays where it was put.
+        World world;
+        Simulation simulation{world, {.gravity = {0.0f, 0.0f, 0.0f}}};
+        auto a = std::make_unique<Part>(), b = std::make_unique<Part>();
+        Part *first = a.get(), *second = b.get();
+        for (Part *part : {first, second}) part->setBodyMode(BodyMode::Kinematic);
+        second->setPosition({0.0f, 0.0f, 9.0f});
+        world.addChild(std::move(a));
+        world.addChild(std::move(b));
+        const auto connection = first->WorldPFrameChanged.connect([&](PFrame, PFrame) { second->setPosition({7.0f, 0.0f, 9.0f}); });
+        simulation.setKinematicTarget(simulation.bodyFor(*second).value(), {.position = {4.0f, 0.0f, 9.0f}}, 4);
+        simulation.setKinematicTarget(simulation.bodyFor(*first).value(), {.position = {1.0f, 0.0f, 0.0f}});
+        for (int tick = 0; tick < 3; ++tick) simulation.step();
+        check(near(second->worldPosition().x, 7.0f), "posing during writeback did not end the move");
     }
 
     void testLifecycleAndStepping() {
@@ -682,6 +766,7 @@ int main() {
         testLifecycleAndStepping();
         testReparentingAndNestedBodies();
         testKinematicTarget();
+        testKinematicTargetFromListener();
         testContinuousSphere();
         testQueries();
         testBoxStack();

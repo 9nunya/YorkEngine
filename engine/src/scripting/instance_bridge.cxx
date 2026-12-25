@@ -789,10 +789,12 @@ namespace york::engine {
             auto *physical = dynamic_cast<PhysicalInstance *>(requireInstance(state, 1));
             if (!physical || !bridge.simulation) luaL_error(state, "physics simulation is unavailable");
             const PFrame target = scripting::detail::checkPFrame(state, 2);
+            const int ticks = luaL_optinteger(state, 3, 1);
+            if (ticks < 1 || ticks > 240) luaL_error(state, "MoveKinematic takes 1 to 240 ticks");
             const auto handle = bridge.simulation->bodyFor(*physical);
             if (!handle) luaL_error(state, "Instance is not in the simulation World");
             try {
-                bridge.simulation->setKinematicTarget(*handle, target);
+                bridge.simulation->setKinematicTarget(*handle, target, static_cast<unsigned>(ticks));
             } catch (const std::invalid_argument &error) {
                 luaL_error(state, "%s", error.what());
             }

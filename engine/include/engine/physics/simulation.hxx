@@ -213,7 +213,9 @@ namespace york::engine::physics {
         [[nodiscard]] std::vector<glm::vec3> movingBodyPositions() const;
         void setLinearVelocity(BodyHandle handle, glm::vec3 velocity);
         void setAngularVelocity(BodyHandle handle, glm::vec3 velocity);
-        void setKinematicTarget(BodyHandle handle, PFrame target);
+        // Moves a kinematic body to `target` over the next `ticks` fixed ticks, at one
+        // speed. A new target, or posing the body, replaces what is left of the move.
+        void setKinematicTarget(BodyHandle handle, PFrame target, unsigned ticks = 1);
         void applyImpulse(BodyHandle handle, glm::vec3 impulse, glm::vec3 worldPoint);
         // Delayed solver feedback in world axes; angular momentum is about the
         // centre of mass, not a point-force approximation. Ignores stale and

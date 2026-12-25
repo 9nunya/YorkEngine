@@ -1008,7 +1008,8 @@ declare extern type Part extends PositionalInstance with
     -- Kinematic parts: move to a world PFrame by the next physics step with
     -- the velocity that motion implies, so what it moves into is pushed.
     -- Assigning PFrame instead teleports it with no velocity.
-    function MoveKinematic(self, target: PFrame): ()
+    -- `ticks` (1): how many physics steps to take over it, at one speed.
+    function MoveKinematic(self, target: PFrame, ticks: number?): ()
     function ApplyImpulse(self, impulse: Vector3, worldPoint: Vector3?): ()
     function ApplyForce(self, force: Vector3, worldPoint: Vector3?): ()
     -- The collider becomes the convex hull of these points (local to the part); nil restores the shape's own.

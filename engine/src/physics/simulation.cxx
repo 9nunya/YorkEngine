@@ -158,6 +158,11 @@ namespace york::engine::physics {
             Event<PFrame, PFrame>::Connection transform;
             Event<Instance *>::Connection destroying;
             std::optional<PFrame> kinematicTarget;
+            // Ticks left to get there.
+            unsigned kinematicTicks{1};
+            // Where this tick takes it. Its share of the move is spent as the tick begins,
+            // so a target set by a listener during the tick is left whole for the next.
+            std::optional<PFrame> kinematicStep;
             // Shared cooked data per collider (null for primitives), in
             // collider order; rebuilt whenever the body's colliders are.
             std::vector<std::shared_ptr<detail::CookedHull>> cooked;
@@ -414,6 +419,7 @@ namespace york::engine::physics {
                     return;
                 found->second.body.worldPose = frame;
                 found->second.kinematicTarget.reset();
+                found->second.kinematicStep.reset();
                 poseEdited(id, found->second.body);
                 invalidateContacts(found->second.body, id);
             });
@@ -883,8 +889,10 @@ namespace york::engine::physics {
             dirtyWakeLinks();
             cookColliders(entry);
             ++queryVersion;
-            if (entry.body.mode != BodyMode::Kinematic)
+            if (entry.body.mode != BodyMode::Kinematic) {
                 entry.kinematicTarget.reset();
+                entry.kinematicStep.reset();
+            }
         }
 
         RigidBody &require(BodyHandle handle) {
@@ -1044,9 +1052,21 @@ namespace york::engine::physics {
                     continue;
                 entry.body.linearVelocity = glm::vec3{0.0f};
                 entry.body.angularVelocity = glm::vec3{0.0f};
+                entry.kinematicStep.reset();
                 if (!entry.kinematicTarget)
                     continue;
-                const PFrame &target = *entry.kinematicTarget;
+                if (entry.kinematicTicks > 1) {
+                    // An even share of what is left, at one speed all the way.
+                    const float share = 1.0f / static_cast<float>(entry.kinematicTicks);
+                    const PFrame &from = entry.body.worldPose, &to = *entry.kinematicTarget;
+                    entry.kinematicStep = PFrame{glm::mix(from.position, to.position, share),
+                                                 glm::normalize(glm::slerp(from.rotation, to.rotation, share))};
+                    --entry.kinematicTicks;
+                } else {
+                    entry.kinematicStep = *entry.kinematicTarget;
+                    entry.kinematicTarget.reset();
+                }
+                const PFrame &target = *entry.kinematicStep;
                 const glm::vec3 currentCenter = entry.body.worldPose.transformPoint(entry.body.massProperties.center);
                 const glm::vec3 targetCenter = target.transformPoint(entry.body.massProperties.center);
                 entry.body.linearVelocity = (targetCenter - currentCenter) / settings.fixedTimeStep;
@@ -1217,10 +1237,10 @@ namespace york::engine::physics {
                 if (entry.body.mode == BodyMode::Static)
                     continue;
                 if (entry.body.mode == BodyMode::Kinematic) {
-                    if (!entry.kinematicTarget)
+                    if (!entry.kinematicStep)
                         continue;
-                    entry.body.worldPose = *entry.kinematicTarget;
-                    entry.kinematicTarget.reset();
+                    entry.body.worldPose = *entry.kinematicStep;
+                    entry.kinematicStep.reset();
                     moverBoxesDirty = true;
                 }
                 entry.tickedTo = entry.body.worldPose;
@@ -1804,16 +1824,18 @@ namespace york::engine::physics {
         body.angularVelocity = velocity;
     }
 
-    void Simulation::setKinematicTarget(BodyHandle handle, PFrame target) {
+    void Simulation::setKinematicTarget(BodyHandle handle, PFrame target, const unsigned ticks) {
         RigidBody &body = impl_->require(handle);
         const auto &rotation = target.rotation;
-        if (body.mode != BodyMode::Kinematic || !finite(target.position) ||
+        if (body.mode != BodyMode::Kinematic || ticks == 0 || !finite(target.position) ||
             !std::isfinite(rotation.w) || !std::isfinite(rotation.x) ||
             !std::isfinite(rotation.y) || !std::isfinite(rotation.z) ||
             glm::dot(rotation, rotation) <= 1e-12f)
             throw std::invalid_argument("invalid kinematic target");
         target.rotation = glm::normalize(target.rotation);
-        impl_->entries.at(handle.value).kinematicTarget = target;
+        Impl::Entry &entry = impl_->entries.at(handle.value);
+        entry.kinematicTarget = target;
+        entry.kinematicTicks = ticks;
     }
 
     std::vector<QueryHit> Simulation::overlapSphere(glm::vec3 center, float radius, QueryFilter filter) const {
