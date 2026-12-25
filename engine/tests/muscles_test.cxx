@@ -102,6 +102,33 @@ namespace {
         check(near(rig.joints[0].zone.stiffness, 125.0, 1e-3), "swing zone");
         check(near(2.0 * std::atan2(rig.joints[0].zone.target.y, rig.joints[0].zone.target.w), 0.8, 1e-5), "swing edge");
 
+        // A goal is come to evenly over its ticks, exactly at the end, and then held.
+        rig = arm();
+        rig.joints[0].goal = about({1.0f, 0.0f, 0.0f}, 0.8f);
+        rig.joints[0].goalTicks = 4;
+        for (int tick = 1; tick <= 6; ++tick) {
+            solveMuscles(rig, gravity);
+            const auto &target = rig.joints[0].target;
+            check(near(2.0 * std::atan2(target.x, target.w), 0.2 * std::min(tick, 4), 1e-5), "goal share");
+        }
+        check(rig.joints[0].target == rig.joints[0].goal && rig.joints[0].goalTicks == 0, "goal reached exactly");
+        // A new goal starts from where the last one had got to, the short way round.
+        rig.joints[0].goal = -about({1.0f, 0.0f, 0.0f}, 0.4f);
+        rig.joints[0].goalTicks = 2;
+        solveMuscles(rig, gravity);
+        const glm::quat half = rig.joints[0].target;
+        check(near(std::abs(glm::dot(half, about({1.0f, 0.0f, 0.0f}, 0.6f))), 1.0, 1e-6), "goal the short way");
+
+        // Spin: 1 - e^-1 of the way in 1 / rate seconds, half of that held by half.
+        MuscleBone bone;
+        bone.spin = {2.0f, 0.0f, 0.0f};
+        bone.spinRate = 250.0;
+        bone.spinHold = 0.5;
+        check(near(drawnSpin(bone, {0.0f, 1.0f, 0.0f}, 1.0 / 250.0).x, 0.632121, 1e-5) &&
+              near(drawnSpin(bone, {0.0f, 1.0f, 0.0f}, 1.0 / 250.0).y, 0.683940, 1e-5), "drawn spin");
+        bone.spinHold = 0.0;
+        check(drawnSpin(bone, {0.0f, 1.0f, 0.0f}, 1.0) == glm::vec3(0.0f, 1.0f, 0.0f), "spin not held");
+
         // Inactive joints are left alone.
         rig = arm();
         rig.joints[0].active = false;
@@ -228,6 +255,25 @@ namespace {
         const std::pair<MotorConstraint *, MotorConstraint *> motors[]{{arm_.muscle, zone}};
         arm_.handle = simulation.addMuscles(rig, parts, motors);
         return arm_;
+    }
+
+    // A bone's spin is drawn by the simulation each tick: a limp arm spun about its
+    // own axis is stopped by it, and spins on without.
+    void spun() {
+        for (const bool holding : {false, true}) {
+            york::engine::World world;
+            Simulation simulation{world, {.gravity = {0.0f, 0.0f, 0.0f}, .workerCount = 1}};
+            const Arm figure = build(world, simulation);
+            MuscleRig &rig = *simulation.muscles(figure.handle);
+            rig.joints[0].active = false;
+            rig.bones[1].spinRate = 250.0;
+            rig.bones[1].spinHold = holding ? 1.0 : 0.0;
+            const BodyHandle hand = simulation.bodyFor(*figure.hand).value();
+            simulation.setAngularVelocity(hand, {3.0f, 0.0f, 0.0f});
+            for (int tick = 0; tick < 24; ++tick) simulation.step();
+            const float spin = glm::length(simulation.body(hand)->angularVelocity);
+            check(holding ? spin < 0.01f : spin > 1.0f, "spin after 0.1 s: " + std::to_string(spin));
+        }
     }
 
     // Muscles taken away from inside a tick, by any of the callbacks a script
@@ -358,6 +404,7 @@ int main(const int argc, char **argv) {
     try {
         cases();
         driven();
+        spun();
         removedMidTick();
         partsGoneFirst();
         sideBySide(argc > 1 && std::string{argv[1]} == "--bench");

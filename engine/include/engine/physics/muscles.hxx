@@ -34,6 +34,11 @@ namespace york::engine::physics {
         glm::quat rotation{1.0f, 0.0f, 0.0f, 0.0f};
         glm::vec3 position{};
         bool dynamic{true};
+        // Drawn to `spin` (rad/s, world) at `spinRate` (1/s), `spinHold` (0..1) of the way,
+        // straight on its velocity: holds at any step, where a motor's damping on a light
+        // bone does not. Kept until it is changed.
+        glm::vec3 spin{};
+        double spinRate{}, spinHold{};
     };
 
     struct MuscleJoint {
@@ -45,6 +50,10 @@ namespace york::engine::physics {
 
         // What is asked of it; kept until it is changed.
         glm::quat target{1.0f, 0.0f, 0.0f, 0.0f};
+        // Over the next `goalTicks` ticks the target goes to `goal`, evenly. For a caller
+        // that decides less often than the physics ticks.
+        glm::quat goal{1.0f, 0.0f, 0.0f, 0.0f};
+        std::uint32_t goalTicks{};
         double stiffness{}, damping{};
         double yield{};                   // 0..1: given way, softer but as well damped
         std::optional<glm::vec3> torque;  // on the child bone (world), in place of what it carries
@@ -71,8 +80,11 @@ namespace york::engine::physics {
         double leadMost{0.5};             // rad
     };
 
-    // From the state of the bones to the commands. Touches only `rig`.
+    // One tick: from the state of the bones to the commands. Touches only `rig`.
     void solveMuscles(MuscleRig &rig, glm::vec3 gravity);
+
+    // The bone's angular velocity after `seconds` of being drawn to its `spin`.
+    [[nodiscard]] glm::vec3 drawnSpin(const MuscleBone &bone, glm::vec3 angularVelocity, double seconds);
 }
 
 #endif // YORK_ENGINE_PHYSICS_MUSCLES_HXX

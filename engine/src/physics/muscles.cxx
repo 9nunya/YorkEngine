@@ -89,8 +89,19 @@ namespace york::engine::physics {
         }
     }
 
+    glm::vec3 drawnSpin(const MuscleBone &bone, const glm::vec3 angularVelocity, const double seconds) {
+        const double pull = (1.0 - std::exp(-bone.spinRate * seconds)) * bone.spinHold;
+        return angularVelocity + (bone.spin - angularVelocity) * static_cast<float>(pull);
+    }
+
     void solveMuscles(MuscleRig &rig, const glm::vec3 gravity) {
         for (MuscleJoint &joint : rig.joints) {
+            // Active or not: the goal is for a time, not for a number of solves.
+            if (joint.goalTicks > 0) {
+                joint.target = joint.goalTicks == 1 ? joint.goal
+                    : glm::normalize(glm::slerp(joint.target, joint.goal, 1.0f / static_cast<float>(joint.goalTicks)));
+                --joint.goalTicks;
+            }
             if (!joint.active) continue;
             const MuscleBone &parent = rig.bones[joint.parent], &child = rig.bones[joint.child];
             const glm::quat frame = parent.rotation * joint.parentFrame;

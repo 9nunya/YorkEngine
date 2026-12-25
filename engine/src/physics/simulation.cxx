@@ -971,6 +971,8 @@ namespace york::engine::physics {
                     rig.bones[bone].rotation = body.worldPose.rotation;
                     rig.bones[bone].position = body.worldPose.position;
                     rig.bones[bone].dynamic = body.mode == BodyMode::Dynamic;
+                    if (rig.bones[bone].dynamic && rig.bones[bone].spinHold > 0.0)
+                        body.angularVelocity = drawnSpin(rig.bones[bone], body.angularVelocity, settings.fixedTimeStep);
                     // A figure holding itself up is not at rest.
                     body.sleeping = false;
                     body.sleepTime = 0.0f;
