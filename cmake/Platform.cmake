@@ -19,6 +19,9 @@ if(MSVC)
   # does to the linker's defaults, so the program itself stays the same.
   add_compile_options("$<$<AND:$<COMPILE_LANGUAGE:C,CXX>,$<CONFIG:Release>>:/Z7>")
   add_link_options("$<$<CONFIG:Release>:/DEBUG;/OPT:REF;/OPT:ICF;/INCREMENTAL:NO>")
+  # On its own MSVC leaves GLM's small operators as calls, thousands per physics tick.
+  add_compile_options("$<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CONFIG:Release>>:/Ob3>")
+  add_compile_definitions("$<$<CONFIG:Release>:GLM_FORCE_INLINE>")
   # getenv, fopen and friends are standard; do not warn about them.
   add_compile_definitions(_CRT_SECURE_NO_WARNINGS)
   # Dependencies with an old cmake_minimum_required obey

@@ -53,9 +53,30 @@ namespace york::engine {
         struct Handle {
             Instance *instance{};
             Family family{Family::Other};
+            bool scenic{false};   // see isScenic
             Event<Instance *>::Connection destroying;
             ~Handle() { destroying.disconnect(); }
         };
+
+        // The classes with members of their own in indexModel. All are final and
+        // straight under Instance, so no part, constraint or UI object is one.
+        static bool isScenic(Instance &instance) {
+            return dynamic_cast<TerrainInstance *>(&instance) || dynamic_cast<WaterBodyInstance *>(&instance) ||
+                   dynamic_cast<ForestInstance *>(&instance) || dynamic_cast<FluidInstance *>(&instance) ||
+                   dynamic_cast<GrassInstance *>(&instance) || dynamic_cast<ModelInstance *>(&instance);
+        }
+
+        // Any part, without a dynamic_cast for the usual ones.
+        static PhysicalInstance *asPhysical(Instance &instance) {
+            switch (instance.instanceType()) {
+                case InstanceType::BasePart:
+                case InstanceType::Part:
+                case InstanceType::MeshPart:
+                    return static_cast<BasePart *>(&instance);
+                default:
+                    return dynamic_cast<PhysicalInstance *>(&instance);
+            }
+        }
 
         Family classify(Instance &instance) {
             switch (instance.instanceType()) {
@@ -176,6 +197,7 @@ namespace york::engine {
             auto result = std::make_shared<Handle>();
             result->instance = &instance;
             result->family = classify(instance);
+            result->scenic = (result->family == Family::Other || result->family == Family::Ui) && isScenic(instance);
             std::weak_ptr<Handle> weak = result;
             result->destroying = instance.Destroying.connect([weak](Instance *) {
                 if (auto handle = weak.lock()) handle->instance = nullptr;
@@ -581,7 +603,13 @@ namespace york::engine {
             return 1;
         }
 
-        bool indexModel(lua_State *state, Instance &instance, const std::string_view key) {
+        bool indexModel(lua_State *state, Instance &instance, const bool scenic, const std::string_view key) {
+            if (!scenic) {
+                if (key == "GetPivot") pushMethod(state, getPivot, "GetPivot");
+                else if (key == "PivotTo") pushMethod(state, pivotTo, "PivotTo");
+                else return false;
+                return true;
+            }
             if (dynamic_cast<TerrainInstance *>(&instance) != nullptr) {
                 if (key == "GetHeight") { pushMethod(state, terrainGetHeight, "GetHeight"); return true; }
                 if (key == "GetNormal") { pushMethod(state, terrainGetNormal, "GetNormal"); return true; }
@@ -874,7 +902,7 @@ namespace york::engine {
         }
 
         physics::RigidBody *bodyOf(Instance &instance) {
-            auto *physical = dynamic_cast<PhysicalInstance *>(&instance);
+            auto *physical = asPhysical(instance);
             if (!physical || !simulation) return nullptr;
             const auto handle = simulation->bodyFor(*physical);
             return handle ? const_cast<physics::RigidBody *>(simulation->body(*handle)) : nullptr;
@@ -1165,7 +1193,7 @@ namespace york::engine {
             }
             if (key == "Name") lua_pushlstring(state, instance->name().data(), instance->name().size());
             else if (key == "Parent") bridge.push(state, instance->parent());
-            else if (bridge.indexModel(state, *instance, key)) return 1;
+            else if (bridge.indexModel(state, *instance, handle.scenic, key)) return 1;
             else if (key == "Destroy") bridge.pushMethod(state, destroy, "Destroy");
             else if (key == "GetChildren") bridge.pushMethod(state, children, "GetChildren");
             else if (key == "GetDescendants") bridge.pushMethod(state, descendants, "GetDescendants");
@@ -1191,12 +1219,12 @@ namespace york::engine {
                 // Other classes' Size (Terrain) comes from the registry below.
                 pushVector(state, static_cast<BasePart *>(instance)->size());
             } else if (key == "BodyMode") {
-                auto *physical = dynamic_cast<PhysicalInstance *>(instance);
+                auto *physical = asPhysical(*instance);
                 if (!physical) luaL_error(state, "Instance has no BodyMode");
                 const char *mode = physical->bodyMode() == physics::BodyMode::Dynamic ? "Dynamic" :
                                    physical->bodyMode() == physics::BodyMode::Kinematic ? "Kinematic" : "Static";
                 lua_pushstring(state, mode);
-            } else if (key == "Friction" && dynamic_cast<PhysicalInstance *>(instance) != nullptr) {
+            } else if (key == "Friction" && asPhysical(*instance) != nullptr) {
                 // (Other classes' Friction, a Fluid's, comes from the registry below.)
                 lua_pushnumber(state, static_cast<PhysicalInstance *>(instance)->friction());
             } else if (key == "AttachmentA" || key == "AttachmentB") {
@@ -1216,19 +1244,19 @@ namespace york::engine {
                 if (!part) luaL_error(state, "Instance has no Shape");
                 lua_pushstring(state, shapeName(part->shape()));
             } else if (key == "CollisionGroup") {
-                auto *physical = dynamic_cast<PhysicalInstance *>(instance);
+                auto *physical = asPhysical(*instance);
                 if (!physical) luaL_error(state, "Instance has no CollisionGroup");
                 lua_pushinteger(state, static_cast<lua_Integer>(physical->collisionGroup()));
             } else if (key == "CollisionCategory") {
-                auto *physical = dynamic_cast<PhysicalInstance *>(instance);
+                auto *physical = asPhysical(*instance);
                 if (!physical) luaL_error(state, "Instance has no CollisionCategory");
                 lua_pushinteger(state, static_cast<lua_Integer>(physical->collisionCategory()));
             } else if (key == "CollisionMask") {
-                auto *physical = dynamic_cast<PhysicalInstance *>(instance);
+                auto *physical = asPhysical(*instance);
                 if (!physical) luaL_error(state, "Instance has no CollisionMask");
                 lua_pushinteger(state, static_cast<lua_Integer>(physical->collisionMask()));
             } else if (key == "SelfCollide") {
-                auto *physical = dynamic_cast<PhysicalInstance *>(instance);
+                auto *physical = asPhysical(*instance);
                 if (!physical) luaL_error(state, "Instance has no SelfCollide");
                 lua_pushboolean(state, physical->selfCollide());
             } else if (key == "Color" && dynamic_cast<BasePart *>(instance)) {
@@ -1291,7 +1319,7 @@ namespace york::engine {
                 instance->setName(name);
                 return 0;
             }
-            if (auto *model = dynamic_cast<ModelInstance *>(instance)) {
+            if (auto *model = handle.scenic ? dynamic_cast<ModelInstance *>(instance) : nullptr) {
                 if (key == "PrimaryPart") {
                     BasePart *part = nullptr;
                     if (!lua_isnil(state, 3)) {
@@ -1310,7 +1338,8 @@ namespace york::engine {
                 }
             }
             if (key == "PFrame") {
-                auto *positional = dynamic_cast<PositionalInstance *>(instance);
+                auto *positional = handle.family == Family::Part ? static_cast<BasePart *>(instance)
+                                                                 : dynamic_cast<PositionalInstance *>(instance);
                 if (!positional) luaL_error(state, "Instance has no PFrame");
                 const PFrame frame = scripting::detail::checkPFrame(state, 3);
                 try { positional->setLocalPFrame(frame); }
@@ -1324,25 +1353,25 @@ namespace york::engine {
                 return 0;
             }
             if (key == "CollisionGroup") {
-                auto *physical = dynamic_cast<PhysicalInstance *>(instance);
+                auto *physical = asPhysical(*instance);
                 if (!physical) luaL_error(state, "Instance has no CollisionGroup");
                 physical->setCollisionGroup(static_cast<std::uint32_t>(luaL_checkinteger(state, 3)));
                 return 0;
             }
             if (key == "CollisionCategory") {
-                auto *physical = dynamic_cast<PhysicalInstance *>(instance);
+                auto *physical = asPhysical(*instance);
                 if (!physical) luaL_error(state, "Instance has no CollisionCategory");
                 physical->setCollisionCategory(static_cast<std::uint32_t>(luaL_checkinteger(state, 3)));
                 return 0;
             }
             if (key == "CollisionMask") {
-                auto *physical = dynamic_cast<PhysicalInstance *>(instance);
+                auto *physical = asPhysical(*instance);
                 if (!physical) luaL_error(state, "Instance has no CollisionMask");
                 physical->setCollisionMask(static_cast<std::uint32_t>(luaL_checkinteger(state, 3)));
                 return 0;
             }
             if (key == "SelfCollide") {
-                auto *physical = dynamic_cast<PhysicalInstance *>(instance);
+                auto *physical = asPhysical(*instance);
                 if (!physical) luaL_error(state, "Instance has no SelfCollide");
                 physical->setSelfCollide(lua_toboolean(state, 3) != 0);
                 return 0;
@@ -1371,14 +1400,14 @@ namespace york::engine {
                 basePart->bindMaterialId(id);
                 return 0;
             }
-            if (key == "Friction" && dynamic_cast<PhysicalInstance *>(instance) != nullptr) {
+            if (key == "Friction" && asPhysical(*instance) != nullptr) {
                 auto *physical = static_cast<PhysicalInstance *>(instance);
                 try { physical->setFriction(static_cast<float>(luaL_checknumber(state, 3))); }
                 catch (const std::invalid_argument &error) { luaL_error(state, "%s", error.what()); }
                 return 0;
             }
             if (key == "Velocity" || key == "AngularVelocity") {
-                auto *physical = dynamic_cast<PhysicalInstance *>(instance);
+                auto *physical = asPhysical(*instance);
                 if (!physical || !bridge.simulation) luaL_error(state, "Instance is not in the simulation World");
                 const auto handle = bridge.simulation->bodyFor(*physical);
                 if (!handle) luaL_error(state, "Instance is not in the simulation World");
@@ -1427,7 +1456,7 @@ namespace york::engine {
                 return 0;
             }
             if (key == "BodyMode") {
-                auto *physical = dynamic_cast<PhysicalInstance *>(instance);
+                auto *physical = asPhysical(*instance);
                 if (!physical) luaL_error(state, "Instance has no BodyMode");
                 const std::string_view mode{luaL_checkstring(state, 3)};
                 physics::BodyMode value;

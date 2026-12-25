@@ -320,7 +320,9 @@ namespace york::engine {
         // ---- MeshPart joint methods ----------------------------------------
 
         MeshPartInstance &requireSkinned(lua_State *state) {
-            auto *mesh = dynamic_cast<MeshPartInstance *>(&checkInstance(state, 1));
+            Instance &instance = checkInstance(state, 1);
+            auto *mesh = instance.instanceType() == InstanceType::MeshPart ? static_cast<MeshPartInstance *>(&instance)
+                                                                           : dynamic_cast<MeshPartInstance *>(&instance);
             if (mesh == nullptr)
                 luaL_error(state, "method does not apply to this Instance");
             return *mesh;
