@@ -107,6 +107,7 @@ int main(int argc, char **argv) {
         }
         // A built game carries its content as a pack: beside the executable
         // (macOS bundle), or appended to the executable itself (single file).
+        // Only its index is read here: the window must not wait for the rest.
         std::error_code error;
         std::optional<york::engine::pack::GamePack> loaded;
         for (const fs::path &candidate : {resources / "game.ypak", executable.parent_path() / "game.ypak",
@@ -124,7 +125,7 @@ int main(int argc, char **argv) {
         }
 
         if (loaded) {
-            const auto meta = york::engine::pack::decodeMeta(*loaded->find("meta"));
+            const auto meta = york::engine::pack::decodeMeta(loaded->read(york::engine::pack::kMetaEntry).value());
             if (check) {
                 std::cout << "ok: " << meta.name << '\n';
                 return 0;

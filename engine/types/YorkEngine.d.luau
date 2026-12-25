@@ -171,6 +171,31 @@ end
 
 export type LoadingPhase = "Starting" | "Renderer" | "Materials" | "Project" | "Ready"
 export type LoadingMark = { Name: string, Time: number }
+-- An asset being worked on now. Progress is of its decoding, 0..1; Step says what
+-- is being done ("Reading", "Decoding textures", "Preparing meshes", "Uploading", ...).
+export type LoadingAsset = {
+    Id: string,
+    Name: string,
+    Kind: "Model" | "Motion" | "Image",
+    Step: string,
+    Progress: number,
+    Bytes: number,
+}
+export type LoadingDetails = {
+    Phase: LoadingPhase,
+    Stage: string,
+    Elapsed: number,
+    -- Of every asset asked for so far: 0..1 by size, and how many.
+    Progress: number,
+    Total: number,
+    Loaded: number,
+    Failed: number,
+    Pending: number,
+    BytesTotal: number,
+    BytesLoaded: number,
+    -- The largest first.
+    Current: { LoadingAsset },
+}
 declare extern type LoadingPhaseSignal with
     function Connect(self, callback: (LoadingPhase) -> ()): Connection
 end
@@ -186,6 +211,9 @@ declare extern type LoadingService with
     function GetStage(self): string
     -- 0..1 across the phases.
     function GetProgress(self): number
+    -- Everything at once, assets included: counts, bytes and what is loading now. It goes on
+    -- after Ready, for whatever the game loads later.
+    function GetDetails(self): LoadingDetails
     function IsReady(self): boolean
     -- Seconds since the process started.
     function GetElapsed(self): number

@@ -4,6 +4,8 @@
 #include <cstring>
 #include <stdexcept>
 
+#include "assets/image_decode.hxx"
+
 namespace york::engine::pack {
     namespace {
         // Little-endian binary writer/reader for the cooked bundle. Plain
@@ -27,9 +29,10 @@ namespace york::engine::pack {
             }
             template <typename T>
             void vec(const std::vector<T> &values) {
+                static_assert(std::is_trivially_copyable_v<T>);
                 u32(static_cast<std::uint32_t>(values.size()));
-                for (const T &value : values)
-                    pod(value);
+                if (!values.empty())
+                    out.append(reinterpret_cast<const char *>(values.data()), values.size() * sizeof(T));
             }
             template <typename T>
             void opt(const std::optional<T> &value) {
@@ -66,11 +69,13 @@ namespace york::engine::pack {
             }
             template <typename T>
             std::vector<T> vec() {
-                const std::uint32_t count = u32();
-                std::vector<T> values;
-                values.reserve(count);
-                for (std::uint32_t i = 0; i < count; ++i)
-                    values.push_back(pod<T>());
+                static_assert(std::is_trivially_copyable_v<T>);
+                const std::size_t count = u32();
+                need(count * sizeof(T));
+                std::vector<T> values(count);
+                if (count > 0)
+                    std::memcpy(static_cast<void *>(values.data()), data.data() + at, count * sizeof(T));
+                at += count * sizeof(T);
                 return values;
             }
             template <typename T>
@@ -166,7 +171,9 @@ namespace york::engine::pack {
             writer.text(image.mimeType);
             writer.u32(image.width);
             writer.u32(image.height);
-            writer.vec(image.rgbaPixels);
+            // The image file when there is one, else its pixels.
+            writer.pod<std::uint8_t>(image.encoded.empty() ? 0 : 1);
+            writer.vec(image.encoded.empty() ? image.rgbaPixels : image.encoded);
         }
 
         writer.vec(bundle.samplers);
@@ -263,7 +270,8 @@ namespace york::engine::pack {
         return std::move(writer.out);
     }
 
-    types::VisualAssetBundle readBundle(const std::string_view data) {
+    types::VisualAssetBundle readBundle(const std::string_view data,
+                                         const std::function<void(float)> &progress) {
         Reader reader{data};
         types::VisualAssetBundle bundle;
         bundle.name = reader.text();
@@ -276,7 +284,8 @@ namespace york::engine::pack {
             image.mimeType = reader.text();
             image.width = reader.u32();
             image.height = reader.u32();
-            image.rgbaPixels = reader.vec<std::uint8_t>();
+            const bool encoded = reader.pod<std::uint8_t>() != 0;
+            (encoded ? image.encoded : image.rgbaPixels) = reader.vec<std::uint8_t>();
             bundle.images.push_back(std::move(image));
         }
 
@@ -405,6 +414,7 @@ namespace york::engine::pack {
             }
         if (reader.at != data.size())
             throw std::runtime_error("cooked asset has trailing data");
+        assets::decodeImages(bundle.images, assets::ImageStorage::Pixels, progress);
         return bundle;
     }
 }

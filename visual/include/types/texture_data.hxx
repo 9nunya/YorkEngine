@@ -54,6 +54,9 @@ namespace york::types {
         // Smaller copies made ahead of the upload, by TextureMipKind
         // (texture_mips.hxx). Null: the upload makes them itself.
         std::array<std::shared_ptr<const TextureMips>, 3> mips{};
+        // The file the pixels come from (PNG, JPEG, ...), while they are not
+        // decoded: for a game's pack, many times smaller than they are.
+        std::vector<uint8_t> encoded{};
     };
 
     struct SamplerData {

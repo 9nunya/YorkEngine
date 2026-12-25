@@ -1,6 +1,8 @@
 #include "engine/physics/detail/workers.hxx"
 #include "engine/render/machine_rating.hxx"
 #include "engine/core/engine.hxx"
+
+#include "engine/assets/asset_ids.hxx"
 #include "engine/net/crypto.hxx"
 
 #include <filesystem>
@@ -17,6 +19,7 @@
 #include <iostream>
 #include <iterator>
 #include <set>
+#include <sstream>
 #include <stdexcept>
 #include <thread>
 #include <utility>
@@ -230,24 +233,6 @@ namespace york::engine {
         }
 
         // Every 8-4-4-4-12 hexadecimal ID in `text` (what an asset ID looks like in a scene or script).
-        void collectAssetIds(const std::string_view text, std::set<std::string, std::less<>> &out) {
-            constexpr std::size_t length = 36;
-            const auto hex = [](const char c) { return std::isxdigit(static_cast<unsigned char>(c)) != 0; };
-            for (std::size_t i = 0; i + length <= text.size(); ++i) {
-                if (text[i + 8] != '-')
-                    continue;
-                bool match = true;
-                for (std::size_t k = 0; k < length && match; ++k) {
-                    if (k == 8 || k == 13 || k == 18 || k == 23) match = text[i + k] == '-';
-                    else match = hex(text[i + k]);
-                }
-                if (match) {
-                    out.emplace(text.substr(i, length));
-                    i += length - 1;
-                }
-            }
-        }
-
         std::uint64_t bundleGpuBytes(const types::VisualAssetBundle &bundle) {
             std::uint64_t bytes = 0;
             for (const types::MeshData &mesh : bundle.meshes)
@@ -313,6 +298,7 @@ namespace york::engine {
         platform::boot::mark("engine: window + objects constructed");
         loading_ = &addService<LoadingService>();
         loading_->enter(LoadingService::Phase::Starting, "Starting the engine");
+        loading_->setAssets([this] { return assetManager_.loading(); });
         assetService_ = &addService<AssetService>(assetManager_, AssetService::Hooks{
             .request = [this](std::string_view id) { return requestAsset(id, true); },
             .unload = [this](std::string_view id) { return unloadAsset(id); },
@@ -649,9 +635,9 @@ namespace york::engine {
             throw std::invalid_argument("scene name must use letters, digits, spaces, - or _");
         std::string bytes;
         if (pack_) {
-            const std::string *entry = pack_->find(std::string{pack::kScenePrefix} + std::string{name});
+            auto entry = pack_->read(std::string{pack::kScenePrefix} + std::string{name});
             if (!entry) throw std::runtime_error("scene not found: " + std::string{name});
-            bytes = *entry;
+            bytes = std::move(*entry);
         } else if (sceneProject_) {
             const auto directory = sceneProject_->resolve("scenes");
             const auto file = sceneProject_->resolve(std::filesystem::path{"scenes"} /
@@ -870,26 +856,28 @@ namespace york::engine {
         if (initialized_)
             throw std::logic_error("the game pack must be set before the Engine is initialized");
         pack_ = std::move(pack);
+        if (const auto names = pack_->read(pack::kNamesEntry)) {
+            std::istringstream lines{*names};
+            for (std::string line; std::getline(lines, line);)
+                if (const auto tab = line.find('\t'); tab != std::string::npos)
+                    packedNames_.emplace(line.substr(0, tab), line.substr(tab + 1));
+        }
         // Packed players enqueue assets before engine initialization. Install
         // the immutable provider before publishing any decode jobs.
         setCookedMeshProvider([pack = pack_](std::string_view id) -> std::optional<std::string> {
-            if (const std::string *data = pack->find(std::string{pack::kMeshPrefix} + std::string{id}))
-                return *data;
-            return std::nullopt;
+            return pack->read(std::string{pack::kMeshPrefix} + std::string{id});
         });
         if (auto *audio = getService<AudioService>())
             audio->setAssetProvider(audio::packProvider(pack_));
         if (auto *ui = getService<UiService>())
             ui->setAssetProvider([pack = pack_](std::string_view assetId) -> std::optional<std::string> {
-                if (const std::string *bytes = pack->find(std::string{pack::kImagePrefix} + std::string{assetId}))
-                    return *bytes;
-                if (const std::string *bytes = pack->find(std::string{pack::kFontPrefix} + std::string{assetId}))
-                    return *bytes;
-                return std::nullopt;
+                if (auto bytes = pack->read(std::string{pack::kImagePrefix} + std::string{assetId}))
+                    return bytes;
+                return pack->read(std::string{pack::kFontPrefix} + std::string{assetId});
             });
         if (visualEngine_) visualEngine_->setShaderProvider([pack = pack_](std::string_view name) -> std::optional<std::vector<uint32_t>> {
-            const std::string *words = pack->find(std::string{pack::kShaderPrefix} + std::string{name});
-            if (words == nullptr)
+            const auto words = pack->read(std::string{pack::kShaderPrefix} + std::string{name});
+            if (!words)
                 return std::nullopt;
             std::vector<uint32_t> spirv(words->size() / sizeof(uint32_t));
             std::memcpy(spirv.data(), words->data(), spirv.size() * sizeof(uint32_t));
@@ -901,21 +889,19 @@ namespace york::engine {
         initialize();
         if (!pack_)
             return "no game data is loaded";
-        const std::string *metaBytes = pack_->find(pack::kMetaEntry);
-        if (metaBytes == nullptr)
+        const auto metaBytes = pack_->read(pack::kMetaEntry);
+        if (!metaBytes)
             return "the game data has no manifest";
         const pack::GameMeta meta = pack::decodeMeta(*metaBytes);
 
         auto pack = pack_;
         scripting_->setBytecodeProvider([pack](std::string_view module) -> std::optional<std::string> {
-            if (const std::string *data = pack->find(std::string{pack::kLuauPrefix} + std::string{module}))
-                return *data;
-            return std::nullopt;
+            return pack->read(std::string{pack::kLuauPrefix} + std::string{module});
         });
 
         if (!meta.startupScene.empty()) {
-            const std::string *sceneBytes = pack_->find(meta.startupScene);
-            if (sceneBytes == nullptr)
+            const auto sceneBytes = pack_->read(meta.startupScene);
+            if (!sceneBytes)
                 return "the startup scene is missing from the game data";
             const reflection::PropertyContext context = propertyContext();
             auto parsed = scene::parse(*sceneBytes, context);
@@ -923,8 +909,8 @@ namespace york::engine {
                                        [this](const Instance &instance) { return isEngineOwned(instance); });
         }
         platform::boot::mark("pack: startup scene loaded");
-        const std::string *entry = pack_->find(std::string{pack::kLuauPrefix} + meta.entryModule);
-        if (entry == nullptr)
+        const auto entry = pack_->read(std::string{pack::kLuauPrefix} + meta.entryModule);
+        if (!entry)
             return "the entry script is missing from the game data";
         scripting_->setStrictNet(meta.strictNet);
         std::string failure = scripting_->executeBytecode(*entry, meta.entryModule);
@@ -1104,10 +1090,10 @@ namespace york::engine {
                 return std::move(*ready);
             std::string bytes;
             if (pack_) {
-                const std::string *data = pack_->find(std::string{pack::kImagePrefix} + assetId);
-                if (data == nullptr)
+                auto data = pack_->read(std::string{pack::kImagePrefix} + assetId);
+                if (!data)
                     throw std::runtime_error("no image asset '" + assetId + "'");
-                bytes = *data;
+                bytes = std::move(*data);
             } else {
                 const auto read = audio::fileProvider(assetLocator_)(assetId);
                 if (!read)
@@ -1135,8 +1121,7 @@ namespace york::engine {
         }
         std::optional<std::string> bytes;
         if (pack_) {
-            if (const std::string *data = pack_->find(std::string{pack::kMotionPrefix} + std::string{assetId}))
-                bytes = *data;
+            bytes = pack_->read(std::string{pack::kMotionPrefix} + std::string{assetId});
         } else if (assetLocator_) {
             if (const auto source = assetLocator_(assetId); source && source->extension() == ".yorkmotion") {
                 std::ifstream file{*source, std::ios::binary};
@@ -1307,17 +1292,21 @@ namespace york::engine {
         // Where the bytes come from: the game pack, or a source file the project's database names.
         std::filesystem::path source;
         bool packedMotion = false;
-        const std::string *packedPicture = nullptr;
+        bool packedPicture = false;
         if (pack_) {
-            if (pack_->find(std::string{pack::kMotionPrefix} + id) != nullptr) {
+            // Its size only: reading it is the decode's, on a thread of its own.
+            std::string entry = std::string{pack::kMotionPrefix} + id;
+            if (pack_->contains(entry)) {
                 packedMotion = true;
-            } else if (const std::string *cooked = pack_->find(std::string{pack::kMeshPrefix} + id)) {
-                job.sourceBytes = cooked->size();
-            } else if (pictures && (packedPicture = pack_->find(std::string{pack::kImagePrefix} + id)) != nullptr) {
-                job.sourceBytes = packedPicture->size();
-            } else {
-                return false;
+            } else if (entry = std::string{pack::kMeshPrefix} + id; !pack_->contains(entry)) {
+                entry = std::string{pack::kImagePrefix} + id;
+                if (!pictures || !pack_->contains(entry))
+                    return false;
+                packedPicture = true;
             }
+            job.sourceBytes = pack_->size(entry);
+            if (const auto name = packedNames_.find(id); name != packedNames_.end())
+                job.name = name->second;
         } else {
             std::optional<std::filesystem::path> located;
             {
@@ -1328,11 +1317,12 @@ namespace york::engine {
             if (!located)
                 return false;
             source = *located;
+            job.name = source.stem().string();
             std::error_code ignored;
             job.sourceBytes = std::filesystem::file_size(source, ignored);
         }
 
-        if (packedPicture != nullptr || (pictures && !pack_ && isPictureExtension(source.extension().string()))) {
+        if (packedPicture || (pictures && !pack_ && isPictureExtension(source.extension().string()))) {
             job.kind = AssetKind::Image;
             const auto *ui = getService<UiService>();
             if (ui == nullptr || ui->hasImage(id)) {
@@ -1342,8 +1332,11 @@ namespace york::engine {
             }
             job.decode = [this, id, source, packedPicture] {
                 std::vector<std::uint8_t> bytes;
-                if (packedPicture != nullptr) {
-                    bytes.assign(packedPicture->begin(), packedPicture->end());
+                if (packedPicture) {
+                    const auto packed = pack_->read(std::string{pack::kImagePrefix} + id);
+                    if (!packed)
+                        throw std::runtime_error("cannot read image " + id);
+                    bytes.assign(packed->begin(), packed->end());
                 } else {
                     std::ifstream file{source, std::ios::binary};
                     if (!file)
@@ -1362,12 +1355,11 @@ namespace york::engine {
             };
         } else if (packedMotion || (!pack_ && source.extension() == ".yorkmotion")) {
             job.kind = AssetKind::Motion;
-            if (packedMotion)
-                job.sourceBytes = pack_->find(std::string{pack::kMotionPrefix} + id)->size();
             job.decode = [this, id, source, packedMotion] {
                 std::string bytes;
                 if (packedMotion) {
-                    bytes = *pack_->find(std::string{pack::kMotionPrefix} + id);
+                    bytes = pack_->read(std::string{pack::kMotionPrefix} + id).value_or(std::string{});
+                    assetManager_.report(id, "Decoding", 0.5f);
                 } else {
                     std::ifstream file{source, std::ios::binary};
                     if (!file)
@@ -1394,18 +1386,22 @@ namespace york::engine {
                 std::optional<types::VisualAssetBundle> bundle;
                 if (cooked) {
                     if (const auto bytes = cookedMeshProvider_ ? cookedMeshProvider_(id) : std::nullopt)
-                        bundle = pack::readBundle(*bytes);
+                        bundle = pack::readBundle(*bytes, [this, &id](const float done) {
+                            assetManager_.report(id, "Decoding textures", done * 0.6f);
+                        });
                 } else {
                     bundle = decodeBundleFile(source);
                 }
                 if (!bundle)
                     throw std::runtime_error("cannot load asset " + id);
+                assetManager_.report(id, "Preparing meshes", 0.6f);
                 // Simplifying a mesh into its levels of detail is the slow half of an upload and
                 // pure CPU work: do it here, on this thread, not on the one that owns the GPU.
                 for (types::MeshData &mesh : bundle->meshes)
                     if (mesh.generateLods && !mesh.vertices.empty())
                         mesh.lodBuild = std::make_shared<const types::MeshLodBuild>(types::buildMeshLods(mesh));
                 // So is averaging a texture down into its mips.
+                assetManager_.report(id, "Preparing textures", 0.75f);
                 types::prepareTextureMips(*bundle);
                 const std::scoped_lock lock{preparedMutex_};
                 prepared_[id] = std::make_shared<types::VisualAssetBundle>(std::move(*bundle));
@@ -1457,47 +1453,39 @@ namespace york::engine {
         if (const char *off = std::getenv("YORK_NO_PREFETCH"); off != nullptr && off[0] == '1')
             return;
         std::size_t queued = 0;
-        for (const auto &[name, data] : pack_->entries()) {
-            std::string_view id;
-            if (name.starts_with(pack::kMeshPrefix)) id = std::string_view{name}.substr(pack::kMeshPrefix.size());
-            else if (name.starts_with(pack::kMotionPrefix)) id = std::string_view{name}.substr(pack::kMotionPrefix.size());
-            if (!id.empty() && requestAsset(id))
+        // Not all there is: a game may carry far more than fits in memory at once.
+        AssetIds ids;
+        collectAssetIds(pack_->read(pack::kPrefetchEntry).value_or(std::string{}), ids);
+        for (const std::string &id : ids)
+            if (requestAsset(id))
                 ++queued;
-        }
         platform::boot::mark("assets: prefetch queued " + std::to_string(queued) + " from the game pack");
+        // Sounds are read when they are first played: have the system fetch them from
+        // the disk (a USB stick, perhaps) before a fight is waiting for one.
+        if (!packWarmer_.joinable())
+            packWarmer_ = std::thread{[this, pack = pack_] {
+                try {
+                    for (const std::string &name : pack->names())
+                        if (stopWarming_)
+                            return;
+                        else if (name.starts_with(pack::kAudioPrefix))
+                            (void)pack->read(name);
+                } catch (const std::exception &) {
+                    // Whoever plays it will report it.
+                }
+            }};
     }
 
     void Engine::prefetchProject(const Project &project) {
         if (const char *off = std::getenv("YORK_NO_PREFETCH"); off != nullptr && off[0] == '1')
             return;
-        platform::boot::mark("assets: prefetch begin");
-        std::set<std::string, std::less<>> ids;
-        const auto scan = [&ids](const std::filesystem::path &file) {
-            std::ifstream in{file, std::ios::binary};
-            if (!in) return;
-            const std::string text{std::istreambuf_iterator<char>{in}, {}};
-            collectAssetIds(text, ids);
-        };
         if (pack_) {
-            // A built game lists its own assets.
-            for (const auto &[name, data] : pack_->entries()) {
-                if (name.starts_with(pack::kMeshPrefix)) ids.emplace(name.substr(pack::kMeshPrefix.size()));
-                else if (name.starts_with(pack::kMotionPrefix)) ids.emplace(name.substr(pack::kMotionPrefix.size()));
-            }
-        } else {
-            ensureProjectAssets(project);
-            std::error_code ignored;
-            for (const char *folder : {"scenes", "src"}) {
-                const auto directory = project.resolve(folder, false);
-                if (!std::filesystem::is_directory(directory, ignored))
-                    continue;   // a project need not have scenes
-                for (std::filesystem::recursive_directory_iterator it{directory, ignored}, end; it != end; it.increment(ignored)) {
-                    const std::filesystem::path &path = it->path();
-                    if (it->is_regular_file(ignored) && (path.extension() == ".yorkscene" || path.extension() == ".luau" || path.extension() == ".lua"))
-                        scan(path);
-                }
-            }
+            prefetchPack();   // a built game lists its own assets
+            return;
         }
+        platform::boot::mark("assets: prefetch begin");
+        ensureProjectAssets(project);
+        const AssetIds ids = projectAssetIds(project);
         std::size_t queued = 0;
         for (const std::string &id : ids)
             if (requestAsset(id))
@@ -1510,16 +1498,31 @@ namespace york::engine {
             return;
         platform::boot::mark("assets: draining");
         for (;;) {
-            const AssetManager::Totals totals = assetManager_.totals();
-            if (totals.pending == 0)
+            if (assetManager_.totals().pending == 0)
                 break;
-            loading_->enter(LoadingService::Phase::Project,
-                            "Loading assets (" + std::to_string(totals.ready) + " of " +
-                                std::to_string(totals.ready + totals.pending) + ")");
+            reportLoading();
             if (finalizeAssets(250.0) == 0)
                 std::this_thread::sleep_for(std::chrono::milliseconds{2});
         }
+        reportLoading();
         platform::boot::mark("assets: all loaded");
+    }
+
+    void Engine::reportLoading() {
+        const AssetLoading assets = assetManager_.loading();
+        if (assets.pending == 0) {
+            if (assetsLoading_.exchange(false) && loading_->ready())
+                loading_->setStage("Ready");
+            return;
+        }
+        assetsLoading_ = true;
+        std::string stage = "Loading ";
+        if (!assets.current.empty() && !assets.current.front().name.empty())
+            stage += assets.current.front().name + " ";
+        else
+            stage += "assets ";
+        loading_->setStage(stage + "(" + std::to_string(assets.ready + assets.failed + 1) + " of " +
+                           std::to_string(assets.total) + ")");
     }
 
     std::size_t Engine::finalizeAssets(const double budgetMilliseconds) {
@@ -1654,6 +1657,9 @@ namespace york::engine {
         // run() stops the worker on exit; this covers an Engine torn down while
         // a run loop is unwinding.
         stopSimWorker();
+        stopWarming_ = true;
+        if (packWarmer_.joinable())
+            packWarmer_.join();
         defaultCameraDestroyingConnection_.disconnect();
     }
 
@@ -1766,9 +1772,8 @@ namespace york::engine {
         if (ui == nullptr || shell == nullptr || !visualEngine_ || !initialized_.load(std::memory_order_acquire))
             return;
         float progress = loading_->progress();
-        const AssetManager::Totals totals = assetManager_.totals();
-        if (totals.pending > 0 && totals.ready + totals.pending > 0)
-            progress = 0.85f + 0.15f * static_cast<float>(totals.ready) / static_cast<float>(totals.ready + totals.pending);
+        if (const AssetLoading assets = assetManager_.loading(); assets.pending > 0)
+            progress = 0.85f + 0.15f * static_cast<float>(assets.fraction);
         shell->setLoading(true, progress, loading_->stage());
         if (!shell->isEnabled(ShellUi::LoadingScreen))
             return;
@@ -2196,8 +2201,10 @@ namespace york::engine {
         // Last frame's picture is taken: everything back where the physics has it.
         simulation_.showTicked();
         // Scripts hear about loading phases on the thread that runs them.
-        if (options.runScripts)
+        if (options.runScripts) {
+            reportLoading();
             loading_->pump();
+        }
         // Hosts without the overlapped loop (the editor, tests, servers) upload here; the
         // overlapped loop does it on the main thread while the simulation runs.
         if (!deferWindowQueries_)

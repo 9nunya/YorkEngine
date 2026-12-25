@@ -1,9 +1,11 @@
 #include "engine/pack/game_pack.hxx"
 
+#include <bit>
 #include <cstring>
 #include <fstream>
-#include <iterator>
+#include <sstream>
 #include <stdexcept>
+#include <utility>
 
 namespace york::engine::pack {
     namespace {
@@ -52,67 +54,152 @@ namespace york::engine::pack {
             }
         };
 
-        // Reversible xorshift64* keystream so the packed body is not stored as
+        // Reversible xorshift64* keystream so what is packed is not stored as
         // readable text; the same call packs and unpacks.
-        void transform(std::string &body, std::uint64_t seed) {
+        void transform(char *bytes, const std::size_t size, const std::uint64_t seed) {
             std::uint64_t state = seed ? seed : 0x9E3779B97F4A7C15ull;
-            for (std::size_t i = 0; i < body.size(); i += 8) {
+            for (std::size_t i = 0; i < size; i += 8) {
                 state ^= state >> 12;
                 state ^= state << 25;
                 state ^= state >> 27;
-                const std::uint64_t word = state * 0x2545F4914F6CDD1Dull;
-                for (std::size_t j = 0; j < 8 && i + j < body.size(); ++j)
-                    body[i + j] = static_cast<char>(body[i + j] ^ static_cast<char>((word >> (j * 8)) & 0xFF));
+                std::uint64_t word = state * 0x2545F4914F6CDD1Dull;
+                if constexpr (std::endian::native == std::endian::little) {
+                    if (size - i >= 8) {
+                        std::uint64_t value;
+                        std::memcpy(&value, bytes + i, 8);
+                        value ^= word;
+                        std::memcpy(bytes + i, &value, 8);
+                        continue;
+                    }
+                }
+                for (std::size_t j = 0; j < 8 && i + j < size; ++j, word >>= 8)
+                    bytes[i + j] = static_cast<char>(bytes[i + j] ^ static_cast<char>(word & 0xFF));
             }
         }
 
-        [[nodiscard]] GamePack decode(std::string_view data) {
-            Reader header{data};
-            if (header.bytes(4) != std::string_view{kMagic, 4})
+        // Each entry's own keystream (splitmix64 of the pack's seed and its place).
+        std::uint64_t entrySeed(const std::uint64_t seed, const std::uint64_t index) {
+            std::uint64_t z = seed + (index + 1) * 0x9E3779B97F4A7C15ull;
+            z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
+            z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
+            return z ^ (z >> 31);
+        }
+
+        constexpr std::uint64_t kHeaderSize = 24;
+
+        // Checks the header; returns the pack's seed and the size of its index.
+        std::pair<std::uint64_t, std::uint64_t> readHeader(const std::string_view header, const std::uint64_t packSize) {
+            Reader reader{header};
+            if (reader.bytes(4) != std::string_view{kMagic, 4})
                 throw std::runtime_error("not a York game pack");
-            if (header.u32() != kPackVersion)
+            if (reader.u32() != kPackVersion)
                 throw std::runtime_error("game pack was built by a different York version");
-            const std::uint64_t seed = header.u64();
-            const std::uint64_t size = header.u64();
-            std::string body = header.bytes(static_cast<std::size_t>(size));
-            transform(body, seed);
-            Reader reader{body};
-            GamePack pack;
+            const std::uint64_t seed = reader.u64();
+            const std::uint64_t indexSize = reader.u64();
+            if (indexSize > packSize - kHeaderSize)
+                throw std::runtime_error("game pack is truncated");
+            return {seed, indexSize};
+        }
+
+        struct Located { std::string name; std::uint64_t offset, size, seed; };
+
+        // `dataSize`: bytes there are after the index. Offsets are from there.
+        std::vector<Located> readIndex(std::string index, const std::uint64_t seed, const std::uint64_t dataSize) {
+            transform(index.data(), index.size(), seed);
+            Reader reader{index};
             const std::uint32_t count = reader.u32();
+            std::vector<Located> all;
             for (std::uint32_t i = 0; i < count; ++i) {
-                std::string name = reader.bytes(reader.u32());
-                std::string value = reader.bytes(static_cast<std::size_t>(reader.u64()));
-                pack.put(std::move(name), std::move(value));
+                Located one;
+                one.name = reader.bytes(reader.u32());
+                one.offset = reader.u64();
+                one.size = reader.u64();
+                one.seed = entrySeed(seed, i);
+                if (one.offset > dataSize || one.size > dataSize - one.offset)
+                    throw std::runtime_error("game pack is truncated");
+                all.push_back(std::move(one));
             }
-            return pack;
+            return all;
         }
     }
 
     void GamePack::put(std::string name, std::string data) {
-        entries_[std::move(name)] = std::move(data);
+        const std::uint64_t size = data.size();
+        entries_[std::move(name)] = Entry{.data = std::move(data), .size = size};
     }
 
-    const std::string *GamePack::find(const std::string_view name) const {
+    std::uint64_t GamePack::size(const std::string_view name) const {
         const auto found = entries_.find(name);
-        return found != entries_.end() ? &found->second : nullptr;
+        return found != entries_.end() ? found->second.size : 0;
+    }
+
+    std::string GamePack::load(const Entry &entry) const {
+        if (!entry.inFile)
+            return entry.data;
+        // A stream of its own: several threads read at once.
+        std::ifstream stream{file_, std::ios::binary};
+        stream.seekg(static_cast<std::streamoff>(entry.offset));
+        std::string data(static_cast<std::size_t>(entry.size), '\0');
+        stream.read(data.data(), static_cast<std::streamsize>(data.size()));
+        if (!stream)
+            throw std::runtime_error("cannot read the game data in " + file_.string());
+        transform(data.data(), data.size(), entry.seed);
+        return data;
+    }
+
+    std::optional<std::string> GamePack::read(const std::string_view name) const {
+        const auto found = entries_.find(name);
+        if (found == entries_.end())
+            return std::nullopt;
+        return load(found->second);
+    }
+
+    std::vector<std::string> GamePack::names() const {
+        std::vector<std::string> all;
+        all.reserve(entries_.size());
+        for (const auto &[name, entry] : entries_)
+            all.push_back(name);
+        return all;
+    }
+
+    std::uint64_t GamePack::encodedSize() const {
+        std::uint64_t total = kHeaderSize + 4;
+        for (const auto &[name, entry] : entries_)
+            total += 4 + name.size() + 16 + entry.size;
+        return total;
+    }
+
+    void GamePack::write(std::ostream &out, const std::uint64_t seed) const {
+        std::string index;
+        putU32(index, static_cast<std::uint32_t>(entries_.size()));
+        std::uint64_t offset = 0;
+        for (const auto &[name, entry] : entries_) {
+            putU32(index, static_cast<std::uint32_t>(name.size()));
+            index += name;
+            putU64(index, offset);
+            putU64(index, entry.size);
+            offset += entry.size;
+        }
+        transform(index.data(), index.size(), seed);
+        std::string header{kMagic, 4};
+        putU32(header, kPackVersion);
+        putU64(header, seed);
+        putU64(header, index.size());
+        out.write(header.data(), static_cast<std::streamsize>(header.size()));
+        out.write(index.data(), static_cast<std::streamsize>(index.size()));
+        // One entry at a time: a game may be larger than there is room for twice.
+        std::uint64_t place = 0;
+        for (const auto &[name, entry] : entries_) {
+            std::string data = load(entry);
+            transform(data.data(), data.size(), entrySeed(seed, place++));
+            out.write(data.data(), static_cast<std::streamsize>(data.size()));
+        }
     }
 
     std::string GamePack::encode(const std::uint64_t seed) const {
-        std::string body;
-        putU32(body, static_cast<std::uint32_t>(entries_.size()));
-        for (const auto &[name, data] : entries_) {
-            putU32(body, static_cast<std::uint32_t>(name.size()));
-            body += name;
-            putU64(body, data.size());
-            body += data;
-        }
-        transform(body, seed);
-        std::string out{kMagic, 4};
-        putU32(out, kPackVersion);
-        putU64(out, seed);
-        putU64(out, body.size());
-        out += body;
-        return out;
+        std::ostringstream out;
+        write(out, seed);
+        return std::move(out).str();
     }
 
     std::string GamePack::encodeTail(const std::uint64_t start, const std::uint64_t seed) const {
@@ -127,39 +214,72 @@ namespace york::engine::pack {
         const std::uint64_t start = std::filesystem::file_size(file, error);
         if (error)
             throw std::runtime_error("cannot read " + file.string() + ": " + error.message());
-        const std::string tail = encodeTail(start, seed);
         std::ofstream stream{file, std::ios::binary | std::ios::app};
-        stream.write(tail.data(), static_cast<std::streamsize>(tail.size()));
+        write(stream, seed);
+        std::string footer;
+        putU64(footer, start);
+        footer.append(kFooter, 8);
+        stream.write(footer.data(), static_cast<std::streamsize>(footer.size()));
+        stream.close();
         if (!stream)
             throw std::runtime_error("cannot write the game pack into " + file.string());
     }
 
     void GamePack::writeTo(const std::filesystem::path &file, const std::uint64_t seed) const {
-        const std::string data = encode(seed);
         std::ofstream stream{file, std::ios::binary | std::ios::trunc};
-        stream.write(data.data(), static_cast<std::streamsize>(data.size()));
+        write(stream, seed);
+        stream.close();
         if (!stream)
             throw std::runtime_error("cannot write " + file.string());
     }
 
     GamePack GamePack::decode(const std::string_view data) {
-        return pack::decode(data);
+        if (data.size() < kHeaderSize)
+            throw std::runtime_error("not a York game pack");
+        const auto [seed, indexSize] = readHeader(data.substr(0, kHeaderSize), data.size());
+        const std::string_view body = data.substr(static_cast<std::size_t>(kHeaderSize + indexSize));
+        GamePack pack;
+        for (Located &one : readIndex(std::string{data.substr(kHeaderSize, static_cast<std::size_t>(indexSize))}, seed, body.size())) {
+            std::string value{body.substr(static_cast<std::size_t>(one.offset), static_cast<std::size_t>(one.size))};
+            transform(value.data(), value.size(), one.seed);
+            pack.put(std::move(one.name), std::move(value));
+        }
+        return pack;
     }
 
     std::optional<GamePack> GamePack::readFrom(const std::filesystem::path &file) {
-        std::ifstream stream{file, std::ios::binary};
+        std::ifstream stream{file, std::ios::binary | std::ios::ate};
         if (!stream)
             return std::nullopt;
-        const std::string data{std::istreambuf_iterator<char>{stream}, {}};
-        if (data.size() >= 4 && std::memcmp(data.data(), kMagic, 4) == 0)
-            return decode(data);
-        if (data.size() < 16 || std::memcmp(data.data() + data.size() - 8, kFooter, 8) != 0)
+        const auto fileSize = static_cast<std::uint64_t>(stream.tellg());
+        const auto bytesAt = [&](const std::uint64_t at, const std::uint64_t count) {
+            std::string bytes(static_cast<std::size_t>(count), '\0');
+            stream.seekg(static_cast<std::streamoff>(at));
+            stream.read(bytes.data(), static_cast<std::streamsize>(count));
+            if (!stream)
+                throw std::runtime_error("cannot read " + file.string());
+            return bytes;
+        };
+        if (fileSize < kHeaderSize)
             return std::nullopt;
-        Reader footer{data, data.size() - 16};
-        const std::uint64_t start = footer.u64();
-        if (start >= data.size() - 16)
-            throw std::runtime_error("game pack footer is damaged");
-        return decode(std::string_view{data}.substr(static_cast<std::size_t>(start), data.size() - 16 - start));
+        std::uint64_t start = 0, end = fileSize;
+        if (bytesAt(0, 4) != std::string_view{kMagic, 4}) {
+            const std::string footer = bytesAt(fileSize - 16, 16);
+            if (std::memcmp(footer.data() + 8, kFooter, 8) != 0)
+                return std::nullopt;
+            end = fileSize - 16;
+            start = Reader{footer}.u64();
+            if (start >= end || end - start < kHeaderSize)
+                throw std::runtime_error("game pack footer is damaged");
+        }
+        const auto [seed, indexSize] = readHeader(bytesAt(start, kHeaderSize), end - start);
+        const std::uint64_t dataStart = start + kHeaderSize + indexSize;
+        GamePack pack;
+        pack.file_ = std::filesystem::absolute(file);
+        for (Located &one : readIndex(bytesAt(start + kHeaderSize, indexSize), seed, end - dataStart))
+            pack.entries_[std::move(one.name)] =
+                Entry{.offset = dataStart + one.offset, .size = one.size, .seed = one.seed, .inFile = true};
+        return pack;
     }
 
     std::string encodeMeta(const GameMeta &meta) {

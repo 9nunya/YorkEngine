@@ -2,6 +2,7 @@
 #define YORK_IMAGE_DECODE_HXX
 
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -17,6 +18,17 @@ namespace york::assets {
         std::string name,
         std::string mimeType,
         const std::vector<uint8_t> &encodedBytes);
+
+    enum class ImageStorage {
+        Pixels,    // decoded, ready to upload
+        Encoded,   // the image files as they are, for packing
+    };
+
+    // Decodes every image that still is `encoded`, a few threads sharing them.
+    // With Encoded each is decoded to be sure it can be, and stays as it was.
+    // Throws if any cannot be decoded. `progress` gets 0..1, from any thread.
+    void decodeImages(std::vector<types::ImageData> &images, ImageStorage storage = ImageStorage::Pixels,
+                      const std::function<void(float)> &progress = {});
 }
 
 #endif // YORK_IMAGE_DECODE_HXX

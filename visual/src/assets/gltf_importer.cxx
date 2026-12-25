@@ -1175,7 +1175,8 @@ namespace york::assets {
     static types::VisualAssetBundle importDocument(fastgltf::GltfDataGetter &file,
                                                   const std::filesystem::path &directory,
                                                   const std::string_view name, const float aspectRatio,
-                                                  const fastgltf::Options options) {
+                                                  const fastgltf::Options options,
+                                                  const ImageStorage images) {
         // Enable every extension implemented by fastgltf. The importer consumes
         // geometry, materials, skins and node TRS animation.
         constexpr auto allKnownExtensions = static_cast<fastgltf::Extensions>(
@@ -1237,10 +1238,15 @@ namespace york::assets {
                 return std::to_integer<uint8_t>(value);
             });
             imageIndices[index] = narrowIndex(sceneData.images.size(), "image");
-            sceneData.images.push_back(decodeImage(
-                fallbackName(image.name, "image_" + std::to_string(index)),
-                mimeTypeName(imageMimeType(image)), bytes));
+            if (bytes.empty())
+                throw std::runtime_error("imported image is empty");
+            sceneData.images.push_back({
+                .name = fallbackName(image.name, "image_" + std::to_string(index)),
+                .mimeType = mimeTypeName(imageMimeType(image)),
+                .encoded = std::move(bytes),
+            });
         }
+        decodeImages(sceneData.images, images);
 
         sceneData.samplers.reserve(document.samplers.size());
         for (const auto &sampler : document.samplers) {
@@ -1425,7 +1431,8 @@ namespace york::assets {
         return sceneData;
     }
     types::VisualAssetBundle GltfImporter::load(const std::filesystem::path &path,
-                                        const float aspectRatio) const {
+                                        const float aspectRatio,
+                                        const ImageStorage images) const {
         if (!std::isfinite(aspectRatio) || aspectRatio <= 0.0f)
             throw std::invalid_argument("glTF import aspect ratio must be finite and positive");
 
@@ -1435,7 +1442,7 @@ namespace york::assets {
 
         return importDocument(file, path.has_parent_path() ? path.parent_path() : std::filesystem::path{"."},
                               path.stem().string(), aspectRatio,
-                              fastgltf::Options::LoadExternalBuffers | fastgltf::Options::LoadExternalImages);
+                              fastgltf::Options::LoadExternalBuffers | fastgltf::Options::LoadExternalImages, images);
     }
 
     types::VisualAssetBundle GltfImporter::loadGlb(const std::span<const std::byte> bytes,
@@ -1443,7 +1450,7 @@ namespace york::assets {
         auto file = fastgltf::GltfDataBuffer::FromBytes(bytes.data(), bytes.size());
         if (file.has_error())
             throw std::runtime_error("failed to read embedded GLB '" + std::string{name} + "'");
-        return importDocument(file.get(), ".", name, 4.0f / 3.0f, fastgltf::Options::None);
+        return importDocument(file.get(), ".", name, 4.0f / 3.0f, fastgltf::Options::None, ImageStorage::Pixels);
     }
 
 }

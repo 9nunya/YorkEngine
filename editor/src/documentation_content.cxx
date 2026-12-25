@@ -1077,9 +1077,16 @@ local gui = Instance.new("ScreenGui")
 gui.ResetOnLoad = false          -- survives scene changes
 gui.Parent = game.World
 -- game.Loading:GetProgress(), :GetStage(), :IsReady(), .Ready
+-- game.Loading:GetDetails() -> assets by count and by bytes, and what is loading now:
+--   { Stage, Progress, Loaded, Total, BytesLoaded, BytesTotal,
+--     Current = { { Name, Kind, Step, Progress, Bytes } }, ... }
 -- game.Loading:IsSceneLoading(), :GetSceneProgress(), .SceneLoaded
 -- game.Assets:Load(id) -> handle (:GetProgress(), :Wait()), :GetMemory(), :SetBudget()
 ```
+
+Assets whose IDs your scripts and scenes write out are loaded ahead when the game starts. To load
+one only when it is wanted (a large map, say), write its ID in two parts, `"1ea406fd-92df-" ..
+"458d-856b-b300b607c1e9"`, and pass it to `game.Assets:Load`.
 
 With the default screen off, boot does not wait for every asset: they stream in behind your UI.
 `LoadScene` starts the scene's assets first and swaps once they have arrived, so the old scene

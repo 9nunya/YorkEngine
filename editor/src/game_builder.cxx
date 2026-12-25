@@ -7,6 +7,7 @@
 #include <cctype>
 #include <cstdlib>
 #include <fstream>
+#include <iomanip>
 #include <map>
 #include <random>
 #include <set>
@@ -22,6 +23,7 @@
 #include "editor/executable_path.hxx"
 #include "engine/animation/animation_document.hxx"
 #include "engine/audio/audio_decode.hxx"
+#include "engine/assets/asset_ids.hxx"
 #include "engine/pack/cooked_assets.hxx"
 #include "engine/pack/game_pack.hxx"
 #include "engine/project/asset_database.hxx"
@@ -316,7 +318,10 @@ namespace york::editor {
         std::size_t images = 0;
         try {
             const engine::AssetDatabase database{project_};
+            // For loading screens: assets are keyed by ID, which says nothing to a player.
+            std::string names;
             for (const auto &record : database.scan()) {
+                names += record.id + '\t' + record.source.stem().string() + '\n';
                 if (record.type == "audio") {
                     std::string encoded = engine::scene::readFile(project_.resolve(record.source));
                     (void)engine::audio::probe(encoded);
@@ -340,9 +345,9 @@ namespace york::editor {
                 types::VisualAssetBundle bundle;
                 const fs::path source = project_.resolve(record.source);
                 if (record.type == "gltf")
-                    bundle = assets::GltfImporter{}.load(source);
+                    bundle = assets::GltfImporter{}.load(source, 4.0f / 3.0f, assets::ImageStorage::Encoded);
                 else if (record.type == "obj")
-                    bundle = assets::ObjImporter{}.load(source);
+                    bundle = assets::ObjImporter{}.load(source, 4.0f / 3.0f, assets::ImageStorage::Encoded);
                 else if (record.type == "animation") {
                     database.inspect(record);
                     bundle.name = record.source.stem().string();
@@ -353,14 +358,22 @@ namespace york::editor {
                 pack.put(std::string{engine::pack::kMeshPrefix} + record.id, engine::pack::cookBundle(bundle));
                 ++cooked;
             }
+            pack.put(std::string{engine::pack::kNamesEntry}, std::move(names));
         } catch (const std::exception &assetError) {
             return fail(std::string{"Cannot cook an asset: "} + assetError.what());
         }
 
+        // From the source: compiled scripts no longer show which IDs were written
+        // in parts, to be loaded only when they are wanted.
+        std::string prefetch;
+        for (const std::string &id : engine::projectAssetIds(project_))
+            prefetch += id + '\n';
+        pack.put(std::string{engine::pack::kPrefetchEntry}, std::move(prefetch));
+
         // Manifest replacement: name, entry module, startup scene entry.
         const std::string entryModule = project_.resolve(project_.entryScript)
                                             .lexically_relative(sourceRoot).generic_string();
-        if (pack.find(std::string{engine::pack::kLuauPrefix} + entryModule) == nullptr)
+        if (!pack.contains(std::string{engine::pack::kLuauPrefix} + entryModule))
             return fail("The entry script is not under src/: " + entryModule);
         pack.put(std::string{engine::pack::kMetaEntry},
                  engine::pack::encodeMeta({project_.name, entryModule, startupEntry, project_.strictNet}));
@@ -419,6 +432,20 @@ namespace york::editor {
         return products.empty() ? std::nullopt : std::optional{products.front()};
     }
 
+    // Windows does not start a larger program, and does not say why.
+    bool GameBuilder::fitsWindows(const std::uint64_t bytes) {
+        constexpr std::uint64_t kLargest = 0xFFFF'FFFFull;
+        if (bytes <= kLargest)
+            return true;
+        const auto gigabytes = [](const std::uint64_t size) {
+            std::ostringstream text;
+            text << std::fixed << std::setprecision(1) << static_cast<double>(size) / 1.0e9;
+            return text.str();
+        };
+        return fail("The game would be " + gigabytes(bytes) + " GB, and Windows cannot run a program over 4.3 GB. "
+                    "Make its models, textures or sounds smaller, or keep unused files out of the asset folders.");
+    }
+
     // The game around a self-contained player, whatever this machine runs.
     // Only bytes are put together: no tool of the target platform is needed.
     std::optional<fs::path> GameBuilder::assemble(const engine::pack::GamePack &pack, const std::string &platform,
@@ -429,6 +456,9 @@ namespace york::editor {
         std::random_device entropy;
         const std::uint64_t seed = (static_cast<std::uint64_t>(entropy()) << 32) ^ entropy() ^ 0x59'4F'52'4B'01ull;
         const std::string program = readBinary(player / (windows ? "york-player.exe" : "york-player"));
+
+        if (windows && !fitsWindows(program.size() + pack.tailSize()))
+            return std::nullopt;
 
         std::map<std::string, ProductFile> files;
         if (mac) {
@@ -442,7 +472,7 @@ namespace york::editor {
             for (auto &[path, data] : contents)
                 files[name + "/Contents/" + path] = {std::move(data), path == binary};
         } else {
-            files[name] = {program + pack.encodeTail(program.size(), seed), true};
+            files[name] = {program, true};
         }
 
         fs::create_directories(outputFolder);
@@ -450,6 +480,8 @@ namespace york::editor {
 #if defined(_WIN32)
         // Windows folders cannot mark a file executable; an archive can.
         if (!windows) {
+            if (!mac)
+                files[name].data += pack.encodeTail(program.size(), seed);
             product += ".tar";
             writeTar(product, files);
             log_.info(LogSource::Build, "Built " + product.generic_string() + " for " + platform);
@@ -465,6 +497,8 @@ namespace york::editor {
             stream.close();
             if (!stream)
                 throw std::runtime_error("cannot write " + target.string());
+            if (!mac)
+                pack.appendTo(target, seed);
             if (file.executable)
                 fs::permissions(target, fs::perms::owner_exec | fs::perms::group_exec | fs::perms::others_exec,
                                 fs::perm_options::add);
@@ -577,6 +611,10 @@ namespace york::editor {
                 executable;
 #endif
             std::error_code error;
+#if defined(_WIN32)
+            if (!fitsWindows(fs::file_size(runtime) + pack.tailSize()))
+                return std::nullopt;
+#endif
             fs::create_directories(outputFolder, error);
             fs::copy_file(runtime, product, fs::copy_options::overwrite_existing, error);
             if (error) {

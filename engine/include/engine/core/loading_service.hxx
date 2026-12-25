@@ -3,12 +3,14 @@
 
 #include <atomic>
 #include <cstdint>
+#include <functional>
 #include <mutex>
 #include <string>
 #include <string_view>
 #include <utility>
 #include <vector>
 
+#include "engine/assets/asset_manager.hxx"
 #include "engine/core/event.hxx"
 #include "engine/core/service.hxx"
 
@@ -53,13 +55,23 @@ namespace york::engine {
             queue_.push_back(phase);
         }
 
+        // What is happening, without a change of phase. Safe from any thread.
+        void setStage(std::string stage) {
+            const std::scoped_lock lock{mutex_};
+            stage_ = std::move(stage);
+        }
+
+        // Where the assets are; set once, before any script runs.
+        void setAssets(std::function<AssetLoading()> source) { assets_ = std::move(source); }
+        [[nodiscard]] AssetLoading assets() const { return assets_ ? assets_() : AssetLoading{}; }
+
         [[nodiscard]] Phase phase() const noexcept { return phase_.load(std::memory_order_acquire); }
         [[nodiscard]] bool ready() const noexcept { return phase() == Phase::Ready; }
         [[nodiscard]] std::string stage() const {
             const std::scoped_lock lock{mutex_};
             return stage_;
         }
-        // 0..1 across the phases; assets will refine it within Project.
+        // 0..1 across the phases. The assets have a figure of their own: assets().
         [[nodiscard]] float progress() const noexcept {
             switch (phase()) {
             case Phase::Starting: return 0.02f;
@@ -137,6 +149,7 @@ namespace york::engine {
         std::atomic<bool> sceneLoading_{false};
         std::atomic<std::size_t> sceneDone_{0}, sceneTotal_{0};
         bool started_{false};
+        std::function<AssetLoading()> assets_;
     };
 }
 

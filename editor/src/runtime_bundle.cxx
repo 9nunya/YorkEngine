@@ -71,7 +71,8 @@ namespace york::editor {
             std::random_device entropy;
             const fs::path staging = root / (".unpack-" + std::to_string(entropy()));
             fs::remove_all(staging, error);
-            for (const auto &[name, data] : pack.entries()) {
+            for (const std::string &name : pack.names()) {
+                const std::string data = pack.read(name).value();
                 const fs::path file = staging / fs::path{name};
                 for (const fs::path &part : fs::path{name})
                     if (part == ".." || part.is_absolute())

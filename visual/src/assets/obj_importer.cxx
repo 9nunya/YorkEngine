@@ -333,8 +333,13 @@ namespace york::assets {
                         throw std::length_error("OBJ contains too many diffuse textures");
                     const std::vector<uint8_t> encoded = readFileBytes(imagePath);
                     const uint32_t imageIndex = static_cast<uint32_t>(sceneData.images.size());
-                    sceneData.images.push_back(decodeImage(
-                        imagePath.filename().string(), mimeTypeForPath(imagePath), encoded));
+                    if (encoded.empty())
+                        throw std::runtime_error("imported image is empty: " + imagePath.string());
+                    sceneData.images.push_back({
+                        .name = imagePath.filename().string(),
+                        .mimeType = mimeTypeForPath(imagePath),
+                        .encoded = encoded,
+                    });
                     const uint32_t textureIndex = static_cast<uint32_t>(sceneData.textures.size());
                     std::optional<uint32_t> samplerIndex;
                     if (texturePath.clampToEdge) {
@@ -407,7 +412,7 @@ namespace york::assets {
     }
 
     types::VisualAssetBundle ObjImporter::load(const std::filesystem::path &path,
-                                       const float aspectRatio) const {
+                                       const float aspectRatio, const ImageStorage images) const {
         if (!std::isfinite(aspectRatio) || aspectRatio <= 0.0f)
             throw std::invalid_argument("OBJ import aspect ratio must be finite and positive");
 
@@ -596,6 +601,7 @@ namespace york::assets {
         for (auto &material : materials)
             sceneData.materials.push_back(std::move(material.data));
 
+        decodeImages(sceneData.images, images);
         addDefaultCamera(sceneData, aspectRatio);
         return sceneData;
     }

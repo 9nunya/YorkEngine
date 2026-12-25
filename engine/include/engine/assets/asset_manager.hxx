@@ -36,11 +36,27 @@ namespace york::engine {
 
     struct AssetInfo {
         std::string id;
+        std::string name;   // what its file is called; may be empty
         AssetKind kind{AssetKind::Model};
         AssetState state{AssetState::Unloaded};
         std::uint64_t sourceBytes{};
         AssetMemory memory;
         std::string error;
+        // While it loads: what is being done, and how much of the decoding is.
+        std::string_view step;
+        float progress{};
+    };
+
+    // Everything asked for so far and how far along it is, for loading screens.
+    struct AssetLoading {
+        std::size_t total{};
+        std::size_t ready{};
+        std::size_t failed{};
+        std::size_t pending{};
+        std::uint64_t bytesTotal{};
+        std::uint64_t bytesDone{};
+        double fraction{1.0};              // 0..1 by size
+        std::vector<AssetInfo> current;    // being worked on now, the largest first
     };
 
     // A decode (or a failure) the owner of the scripts should hear about.
@@ -58,6 +74,7 @@ namespace york::engine {
     public:
         struct Job {
             std::string id;
+            std::string name;
             AssetKind kind{AssetKind::Model};
             // For progress weighting only; 0 counts as a small file.
             std::uint64_t sourceBytes{};
@@ -90,6 +107,11 @@ namespace york::engine {
         [[nodiscard]] AssetState state(std::string_view id) const;
         [[nodiscard]] std::optional<AssetInfo> info(std::string_view id) const;
         [[nodiscard]] std::vector<AssetInfo> list() const;
+
+        // From a decode: what is being done to the asset and how much of all of
+        // it there is behind it (0..1). `step` must be a literal.
+        void report(std::string_view id, std::string_view step, float progress);
+        [[nodiscard]] AssetLoading loading() const;
 
         // Blocks until `id` is no longer queued or decoding.
         void waitDecoded(std::string_view id);
@@ -132,6 +154,8 @@ namespace york::engine {
         void workerLoop();
         void decodeOne(const std::string &id);
         [[nodiscard]] static double weight(const Entry &entry) noexcept;
+        // How much of it is done, 0..1.
+        [[nodiscard]] static double share(const AssetInfo &info) noexcept;
 
         mutable std::mutex mutex_;
         std::condition_variable wake_;       // workers: work queued or stopping

@@ -39,7 +39,7 @@ Every push to `main` builds, tests and packages Linux and Windows (x64 and
 arm64) and macOS (one universal package) in GitHub Actions. To publish:
 
 1. Set the version in `CMakeLists.txt` (`project(YorkEngine VERSION ...)`) and push it.
-2. `git tag v0.0.1 && git push origin v0.0.1`, with that same version.
+2. `git tag v0.0.2 && git push origin v0.0.2`, with that same version.
 
 The Release workflow runs the same jobs and publishes a GitHub release with
 `SHA256SUMS` only if every platform passed. Running the workflow by hand does

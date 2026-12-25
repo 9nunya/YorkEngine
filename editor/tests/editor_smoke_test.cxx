@@ -429,9 +429,9 @@ int main() {
             player.setPack(std::make_shared<const engine::pack::GamePack>(*loaded));
             const std::string startup = player.startPackedGame();
             expect(startup.empty(), "packed game starts: " + startup);
-            expect(!imageAssetId.empty() && loaded->find(std::string{engine::pack::kImagePrefix} + imageAssetId),
+            expect(!imageAssetId.empty() && loaded->contains(std::string{engine::pack::kImagePrefix} + imageAssetId),
                    "built pack contains the registered image");
-            expect(!fontAssetId.empty() && loaded->find(std::string{engine::pack::kFontPrefix} + fontAssetId),
+            expect(!fontAssetId.empty() && loaded->contains(std::string{engine::pack::kFontPrefix} + fontAssetId),
                    "built pack contains the registered font");
             auto *ui = player.getService<engine::UiService>();
             expect(ui && ui->fonts().isKnown(fontAssetId), "packed runtime resolves the imported font");

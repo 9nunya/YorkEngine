@@ -46,6 +46,54 @@ namespace york::engine {
         return static_cast<double>(std::max<std::uint64_t>(entry.info.sourceBytes, 64 * 1024));
     }
 
+    double AssetManager::share(const AssetInfo &info) noexcept {
+        switch (info.state) {
+        case AssetState::Ready:
+        case AssetState::Failed: return 1.0;
+        case AssetState::Decoded: return 0.8;
+        case AssetState::Decoding: return 0.05 + 0.75 * std::clamp(static_cast<double>(info.progress), 0.0, 1.0);
+        default: return 0.0;
+        }
+    }
+
+    void AssetManager::report(const std::string_view id, const std::string_view step, const float progress) {
+        const std::scoped_lock lock{mutex_};
+        const auto found = entries_.find(id);
+        if (found == entries_.end() || found->second.info.state != AssetState::Decoding)
+            return;
+        found->second.info.step = step;
+        // Threads report out of turn; a loading bar must not go back.
+        found->second.info.progress = std::max(found->second.info.progress, progress);
+    }
+
+    AssetLoading AssetManager::loading() const {
+        const std::scoped_lock lock{mutex_};
+        AssetLoading result;
+        double done = 0.0, all = 0.0, bytes = 0.0;
+        for (const auto &[id, entry] : entries_) {
+            const AssetInfo &info = entry.info;
+            if (info.state == AssetState::Unloaded)
+                continue;
+            ++result.total;
+            if (info.state == AssetState::Ready) ++result.ready;
+            else if (info.state == AssetState::Failed) ++result.failed;
+            else ++result.pending;
+            if (info.state == AssetState::Decoding || info.state == AssetState::Decoded)
+                result.current.push_back(info);
+            const double part = share(info);
+            all += weight(entry);
+            done += weight(entry) * part;
+            result.bytesTotal += info.sourceBytes;
+            bytes += static_cast<double>(info.sourceBytes) * part;
+        }
+        result.bytesDone = std::min(result.bytesTotal, static_cast<std::uint64_t>(bytes));
+        result.fraction = result.pending == 0 || all <= 0.0 ? 1.0 : std::min(1.0, done / all);
+        std::ranges::stable_sort(result.current, [](const AssetInfo &a, const AssetInfo &b) {
+            return a.sourceBytes > b.sourceBytes;
+        });
+        return result;
+    }
+
     bool AssetManager::request(Job job) {
         const std::string id = job.id;
         {
@@ -55,7 +103,8 @@ namespace york::engine {
                 found->second.info.state != AssetState::Unloaded)
                 return false;
             Entry &entry = entries_[id];
-            entry.info = {.id = id, .kind = job.kind, .state = AssetState::Queued, .sourceBytes = job.sourceBytes};
+            entry.info = {.id = id, .name = std::move(job.name), .kind = job.kind, .state = AssetState::Queued,
+                          .sourceBytes = job.sourceBytes, .step = "Waiting"};
             entry.decode = std::move(job.decode);
             entry.prepare = std::move(job.prepare);
             entry.finalize = std::move(job.finalize);
@@ -156,6 +205,7 @@ namespace york::engine {
             if (found == entries_.end() || found->second.info.state != AssetState::Queued)
                 return;
             found->second.info.state = AssetState::Decoding;
+            found->second.info.step = "Reading";
             decode = found->second.decode;
         }
         std::string error;
@@ -174,6 +224,7 @@ namespace york::engine {
             if (found != entries_.end()) {
                 if (error.empty()) {
                     found->second.info.state = AssetState::Decoded;
+                    found->second.info.step = "Uploading";
                     decoded_.push_back(id);
                 } else {
                     found->second.info.state = AssetState::Failed;
@@ -268,13 +319,9 @@ namespace york::engine {
             }
             const double w = weight(found->second);
             all += w;
-            switch (found->second.info.state) {
-            case AssetState::Ready: ++result.ready; done += w; break;
-            case AssetState::Failed: ++result.failed; done += w; break;
-            case AssetState::Decoded: done += w * 0.7; break;
-            case AssetState::Decoding: done += w * 0.2; break;
-            default: break;
-            }
+            if (found->second.info.state == AssetState::Ready) ++result.ready;
+            if (found->second.info.state == AssetState::Failed) ++result.failed;
+            done += w * share(found->second.info);
         }
         result.fraction = all > 0.0 ? std::min(1.0, done / all) : 1.0;
         return result;

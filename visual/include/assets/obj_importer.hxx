@@ -3,6 +3,7 @@
 
 #include <filesystem>
 
+#include "assets/image_decode.hxx"
 #include "types/scene_data.hxx"
 
 namespace york::assets {
@@ -12,7 +13,8 @@ namespace york::assets {
         // CPU scene data; no Vulkan resources are created here.
         [[nodiscard]] types::VisualAssetBundle load(
             const std::filesystem::path &path,
-            float aspectRatio = 4.0f / 3.0f) const;
+            float aspectRatio = 4.0f / 3.0f,
+            ImageStorage images = ImageStorage::Pixels) const;
     };
 }
 

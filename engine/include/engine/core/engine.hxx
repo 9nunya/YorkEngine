@@ -210,7 +210,7 @@ namespace york::engine {
         // Finds every asset ID a project's scenes and scripts mention and queues them all, so
         // the game's assets load while the window is already open. Call before initialize().
         void prefetchProject(const Project &project);
-        // The same for a built game: everything its pack carries.
+        // The same for a built game: what its scripts and scenes name.
         void prefetchPack();
         // While on, a script reading MeshAsset (and the skin and bounds with it) of an asset
         // that is not loaded yet gets nothing at once and the asset arrives a few frames later;
@@ -571,6 +571,9 @@ namespace york::engine {
         // End of boot: waits for every queued asset and uploads it, so large uploads land behind the
         // loading screen instead of stalling a frame of the game.
         void drainAssets();
+        // Puts what the assets are doing where loading screens read it (game.Loading:GetStage).
+        void reportLoading();
+        std::atomic<bool> assetsLoading_{false};
         // One frame of the default loading screen, drawn by the main thread while the boot thread works.
         void drawBootFrame();
         void repointMeshParts(const std::set<std::string, std::less<>> &assetIds);
@@ -586,6 +589,9 @@ namespace york::engine {
         std::atomic<bool> asyncAssets_{false};
         std::optional<std::filesystem::path> projectAssetsFor_;
         std::shared_ptr<const pack::GamePack> pack_;
+        std::thread packWarmer_;
+        std::atomic<bool> stopWarming_{false};
+        std::map<std::string, std::string, std::less<>> packedNames_;   // asset ID -> what its file was called
         std::map<std::string, std::shared_ptr<const MotionDatabase>, std::less<>> motionDatabases_;
         std::map<std::pair<std::string, std::string>, std::shared_ptr<const render::WoundSheet>> woundSheets_;
         std::optional<Project> sceneProject_;

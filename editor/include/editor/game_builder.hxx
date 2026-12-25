@@ -59,6 +59,7 @@ namespace york::editor {
                                                       const std::filesystem::path &player,
                                                       const std::filesystem::path &outputFolder);
         bool starts(const std::filesystem::path &binary);
+        bool fitsWindows(std::uint64_t bytes);
         bool fail(const std::string &message);
 
         const engine::Project &project_;

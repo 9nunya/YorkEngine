@@ -14,6 +14,18 @@ T.describe("loading", function()
 		t:expect(game.Loading:GetElapsed()):toBeGreaterThan(0)
 	end)
 
+	T.test("the details add up", function(t)
+		local details = game.Loading:GetDetails()
+		t:expect(details.Phase):toBe(game.Loading:GetPhase())
+		t:expect(details.Progress >= 0 and details.Progress <= 1):toBe(true)
+		t:expect(details.Loaded + details.Failed + details.Pending):toBe(details.Total)
+		t:expect(details.BytesLoaded <= details.BytesTotal):toBe(true)
+		t:expect(details.Pending > 0 or #details.Current == 0):toBe(true)
+		for _, one in details.Current do
+			t:expect(#one.Id > 0 and #one.Step > 0):toBe(true)
+		end
+	end)
+
 	T.test("the timeline names the engine's stages in order", function(t)
 		local timeline = game.Loading:GetTimeline()
 		t:expect(#timeline):toBeGreaterThan(3)

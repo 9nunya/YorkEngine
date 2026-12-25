@@ -797,13 +797,13 @@ namespace {
         const fs::path packFile = fs::temp_directory_path() / "york-audio-test.ypak";
         gamePack.writeTo(packFile, 0x5EEDull);
         const auto readBack = pack::GamePack::readFrom(packFile);
-        fs::remove(packFile);
         check(readBack.has_value(), "pack reads back");
         World packedWorld;
         AudioService packed{packedWorld, {.backend = AudioBackend::Null}};
         packed.setAssetProvider(audio::packProvider(std::make_shared<const pack::GamePack>(*readBack)));
         packed.setDiagnosticHandler([](std::string_view) {});
         check(packed.preload(hit.id), "a packed asset loads by the same ID");
+        fs::remove(packFile);   // its entries are read from it when they are wanted
         check(packed.playOneShot(hit.id), "and plays");
         auto &sound = static_cast<SoundInstance &>(packedWorld.addChild(std::make_unique<SoundInstance>()));
         sound.setSoundAsset(hit.id);

@@ -9,9 +9,7 @@
 namespace york::engine::audio {
     AudioService::AssetProvider packProvider(std::shared_ptr<const pack::GamePack> pack) {
         return [pack = std::move(pack)](std::string_view assetId) -> std::optional<std::string> {
-            if (const std::string *data = pack->find(std::string{pack::kAudioPrefix} + std::string{assetId}))
-                return *data;
-            return std::nullopt;
+            return pack->read(std::string{pack::kAudioPrefix} + std::string{assetId});
         };
     }
 

@@ -2,10 +2,16 @@
 
 #include <stb_image.h>
 
+#include <algorithm>
+#include <atomic>
 #include <cstdint>
+#include <exception>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <stdexcept>
+#include <system_error>
+#include <thread>
 #include <utility>
 
 #include "assets/image_decode.hxx"
@@ -45,5 +51,55 @@ namespace york::assets {
         };
         imageData.rgbaPixels.assign(decodedPixels.get(), decodedPixels.get() + rgbaByteCount);
         return imageData;
+    }
+
+    void decodeImages(std::vector<types::ImageData> &images, const ImageStorage storage,
+                      const std::function<void(float)> &progress) {
+        std::vector<types::ImageData *> waiting;
+        for (types::ImageData &image : images)
+            if (!image.encoded.empty())
+                waiting.push_back(&image);
+        if (waiting.empty())
+            return;
+        std::atomic<size_t> next{0}, done{0};
+        std::mutex failureMutex;
+        std::exception_ptr failure;
+        const auto work = [&] {
+            try {
+                for (size_t i = next++; i < waiting.size(); i = next++) {
+                    types::ImageData &image = *waiting[i];
+                    types::ImageData decoded = decodeImage({}, {}, image.encoded);
+                    image.width = decoded.width;
+                    image.height = decoded.height;
+                    if (storage == ImageStorage::Pixels) {
+                        image.rgbaPixels = std::move(decoded.rgbaPixels);
+                        image.encoded = {};
+                    }
+                    const size_t finished = ++done;
+                    if (progress)
+                        progress(static_cast<float>(finished) / static_cast<float>(waiting.size()));
+                }
+            } catch (...) {
+                next = waiting.size();   // the others need not go on
+                const std::scoped_lock lock{failureMutex};
+                if (!failure)
+                    failure = std::current_exception();
+            }
+        };
+        const size_t helpers = std::min<size_t>(
+            {waiting.size() - 1, 3, std::max(1u, std::thread::hardware_concurrency() / 3)});
+        std::vector<std::thread> threads;
+        threads.reserve(helpers);
+        try {
+            for (size_t i = 0; i < helpers; ++i)
+                threads.emplace_back(work);
+        } catch (const std::system_error &) {
+            // No thread to be had: the ones there are do the rest.
+        }
+        work();
+        for (std::thread &thread : threads)
+            thread.join();
+        if (failure)
+            std::rethrow_exception(failure);
     }
 }

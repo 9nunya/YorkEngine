@@ -78,6 +78,45 @@ namespace york::engine {
                 lua_pushnumber(S, from(S).service.progress());
                 return 1;
             });
+            // Everything at once, for a loading screen to show: the engine's phase, and each asset
+            // that has been asked for, by number and by size, with what is being worked on now.
+            member(L, "GetDetails", [](lua_State *S) {
+                const LoadingService &loading = from(S).service;
+                const AssetLoading assets = loading.assets();
+                const auto text = [S](const char *key, const std::string_view value) {
+                    lua_pushlstring(S, value.data(), value.size());
+                    lua_setfield(S, -2, key);
+                };
+                const auto number = [S](const char *key, const double value) {
+                    lua_pushnumber(S, value);
+                    lua_setfield(S, -2, key);
+                };
+                lua_createtable(S, 0, 11);
+                text("Phase", LoadingService::name(loading.phase()));
+                text("Stage", loading.stage());
+                number("Elapsed", platform::boot::elapsedMilliseconds() / 1000.0);
+                number("Progress", assets.fraction);
+                number("Total", static_cast<double>(assets.total));
+                number("Loaded", static_cast<double>(assets.ready));
+                number("Failed", static_cast<double>(assets.failed));
+                number("Pending", static_cast<double>(assets.pending));
+                number("BytesTotal", static_cast<double>(assets.bytesTotal));
+                number("BytesLoaded", static_cast<double>(assets.bytesDone));
+                lua_createtable(S, static_cast<int>(assets.current.size()), 0);
+                int index = 1;
+                for (const AssetInfo &asset : assets.current) {
+                    lua_createtable(S, 0, 6);
+                    text("Id", asset.id);
+                    text("Name", asset.name);
+                    text("Kind", assetKindName(asset.kind));
+                    text("Step", asset.step);
+                    number("Progress", asset.state == AssetState::Decoded ? 1.0 : asset.progress);
+                    number("Bytes", static_cast<double>(asset.sourceBytes));
+                    lua_rawseti(S, -2, index++);
+                }
+                lua_setfield(S, -2, "Current");
+                return 1;
+            });
             member(L, "IsReady", [](lua_State *S) {
                 lua_pushboolean(S, from(S).service.ready());
                 return 1;

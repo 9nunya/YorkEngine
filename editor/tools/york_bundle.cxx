@@ -63,7 +63,7 @@ int main(const int argc, char **argv) {
         // Seed 0: the bytes only depend on the inputs, so an unchanged build
         // writes an identical bundle (and the cache key stays the same).
         pack.writeTo(argv[1], 0);
-        std::cout << "york-bundle: " << pack.entries().size() << " files -> " << argv[1] << '\n';
+        std::cout << "york-bundle: " << pack.names().size() << " files -> " << argv[1] << '\n';
         return 0;
     } catch (const std::exception &error) {
         std::cerr << "york-bundle: " << error.what() << '\n';
