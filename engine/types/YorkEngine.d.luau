@@ -503,10 +503,19 @@ export type MuscleRig = {
     Joints: { MuscleJoint },
     Substep: number?, Softest: number?, LeadMost: number?,
 }
--- What is asked of the joints. Every list has an entry for each joint, in order (false for
--- none); a list left out leaves that as it was.
+-- What is asked of the joints. Every list has an entry for each joint (Spins and SpinHolds: for
+-- each bone), in order (false for none); a list left out leaves that as it was.
 export type MuscleAsks = {
     Targets: { Quaternion }?,
+    -- For a script that decides less often than the physics ticks: the targets go to these evenly
+    -- over the next `GoalTicks` ticks (1), then stay there. Targets ends a goal under way.
+    Goals: { Quaternion }?,
+    GoalTicks: number?,
+    -- Every tick each bone's angular velocity (rad/s, world) is drawn to its spin at `SpinRate`
+    -- (1/s), by its hold (0..1). It goes on until the hold is false or 0.
+    Spins: { Vector3 | boolean }?,
+    SpinHolds: { number | boolean }?,
+    SpinRate: number?,
     Stiffness: { number }?,
     Damping: { number }?,
     -- 0..1: given way, softer but as well damped.

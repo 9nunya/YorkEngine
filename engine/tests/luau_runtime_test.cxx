@@ -306,9 +306,15 @@ int main() {
                 assert(not pcall(function() muscles:Drive({ Stiffness = {} }) end), "a joint without a stiffness")
                 assert(not pcall(function() muscles:Drive({ Targets = { 1 } }) end), "a target that is no rotation")
                 assert(not pcall(function() muscles:GetDamping(2) end) and not pcall(function() muscles:GetDrive(0) end))
-                muscles:Drive({ Targets = { bent }, Stiffness = { 200 }, Damping = { 12 }, Yield = { false }, Torques = { false },
+                for _, wrong in { { Goals = { false } }, { GoalTicks = 0 }, { GoalTicks = 1.5 }, { SpinRate = -1 },
+                    { Spins = { false, 5 } }, { SpinHolds = { false, -1 } } } do
+                    assert(not pcall(function() muscles:Drive(wrong) end), "a wrong goal or spin is refused")
+                end
+                muscles:Drive({ Targets = { IDENTITY }, Stiffness = { 200 }, Damping = { 12 }, Yield = { false }, Torques = { false },
                     Eased = { false }, Loose = { false }, Active = { true } })
                 muscles:Drive({ Torques = { ZERO } }) -- the rest stays as it was
+                muscles:Drive({ Goals = { bent }, GoalTicks = 4 })
+                local reached = false
                 local ticks = 0
                 game:GetService("RunService").PostSimulation:Connect(function()
                     ticks += 1
@@ -316,8 +322,14 @@ int main() {
                         local turned = Quaternion.mul(Quaternion.conjugate(hips.PFrame.Rotation), chest.PFrame.Rotation)
                         local off = Quaternion.log(Quaternion.mul(turned, Quaternion.conjugate(bent)))
                         local stiffness, damping, _, zoneStiffness = muscles:GetDrive(1)
-                        game.World.Name = if vector.magnitude(off) < 0.02 and stiffness == 200 and damping > 0
-                            and muscles:GetDamping(1) > 0 and zoneStiffness == 0 then "reached" else "missed by " .. vector.magnitude(off)
+                        reached = vector.magnitude(off) < 0.02 and stiffness == 200 and damping > 0
+                            and muscles:GetDamping(1) > 0 and zoneStiffness == 0
+                        if not reached then game.World.Name = "missed by " .. vector.magnitude(off) end
+                        -- Let go of, but turned: the spin alone moves it.
+                        muscles:Drive({ Active = { false }, Spins = { false, Vector3.new(0, 2, 0) }, SpinHolds = { false, 1 }, SpinRate = 1e5 })
+                    elseif ticks == 401 and reached then
+                        local spin = chest.AngularVelocity -- its socket takes some of it back
+                        game.World.Name = if spin.y > 1 and spin.y < 2.1 then "reached" else "spun at " .. tostring(spin)
                         muscles:Destroy()
                         muscles:Destroy()
                         if pcall(function() muscles:Drive({}) end) then game.World.Name = "driven after Destroy" end

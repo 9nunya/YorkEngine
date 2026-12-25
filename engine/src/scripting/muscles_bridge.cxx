@@ -107,37 +107,51 @@ namespace york::engine::scripting::detail {
         }
 
         // muscles:Drive(asks): what is asked of the joints from this tick on. Every list is by
-        // joint; one left out leaves that as it was.
+        // joint, Spins and SpinHolds by bone; one left out leaves that as it was.
         int drive(lua_State *state) {
             MuscleRig &rig = checkRig(state);
             luaL_checktype(state, 2, LUA_TTABLE);
             const double substep = numberOr(state, 2, "Substep", rig.substep);
             const double softest = numberOr(state, 2, "Softest", rig.softest);
             if (substep <= 0.0 || softest < 0.0) luaL_error(state, "Substep must be positive and Softest not negative");
-            const auto each = [&](const char *name, auto &&apply) {
+            const double goalTicks = numberOr(state, 2, "GoalTicks", 1.0);
+            if (!(goalTicks >= 1.0 && goalTicks <= 240.0) || goalTicks != std::floor(goalTicks))
+                luaL_error(state, "GoalTicks must be a whole number from 1 to 240");
+            const double spinRate = numberOr(state, 2, "SpinRate", 0.0);
+            if (spinRate < 0.0) luaL_error(state, "SpinRate must not be negative");
+            const auto listed = [&](const char *name, auto &of, auto &&apply) {
                 lua_rawgetfield(state, 2, name);
                 if (!lua_isnil(state, -1)) {
                     if (!lua_istable(state, -1)) luaL_error(state, "%s must be a table", name);
-                    for (std::size_t at = 0; at < rig.joints.size(); ++at) {
+                    for (std::size_t at = 0; at < of.size(); ++at) {
                         lua_rawgeti(state, -1, static_cast<int>(at) + 1);
-                        apply(rig.joints[at], name);
+                        apply(of[at], name);
                         lua_pop(state, 1);
                     }
                 }
                 lua_pop(state, 1);
             };
+            const auto each = [&](const char *name, auto &&apply) { listed(name, rig.joints, apply); };
             const auto strength = [&](const char *name) {
                 int found = 0;
                 const double value = lua_tonumberx(state, -1, &found);
                 if (!found || !std::isfinite(value) || value < 0.0)
-                    luaL_error(state, "%s must hold a finite number, not negative, for every joint", name);
+                    luaL_error(state, "%s must hold a finite number, not negative, for every one", name);
                 return value;
             };
             const auto given = [&] { return lua_toboolean(state, -1) != 0; }; // neither nil nor false
-            each("Targets", [&](MuscleJoint &joint, const char *name) {
+            const auto rotation = [&](const char *name) {
                 if (lua_touserdatatagged(state, -1, QuaternionUserdata) == nullptr)
                     luaL_error(state, "%s must hold a Quaternion for every joint", name);
-                joint.target = checkQuaternion(state, -1);
+                return checkQuaternion(state, -1);
+            };
+            each("Targets", [&](MuscleJoint &joint, const char *name) {
+                joint.target = rotation(name);
+                joint.goalTicks = 0; // or the rest of the last goal would pull it away
+            });
+            each("Goals", [&](MuscleJoint &joint, const char *name) {
+                joint.goal = rotation(name);
+                joint.goalTicks = static_cast<std::uint32_t>(goalTicks);
             });
             each("Stiffness", [&](MuscleJoint &joint, const char *name) { joint.stiffness = strength(name); });
             each("Damping", [&](MuscleJoint &joint, const char *name) { joint.damping = strength(name); });
@@ -148,6 +162,16 @@ namespace york::engine::scripting::detail {
             each("Eased", [&](MuscleJoint &joint, const char *name) { joint.eased = given() ? vector(state, -1, name) : glm::vec3{0.0f}; });
             each("Loose", [&](MuscleJoint &joint, const char *) { joint.loose = given(); });
             each("Active", [&](MuscleJoint &joint, const char *) { joint.active = given(); });
+            listed("Spins", rig.bones, [&](physics::MuscleBone &bone, const char *name) {
+                bone.spin = given() ? vector(state, -1, name) : glm::vec3{0.0f};
+            });
+            listed("SpinHolds", rig.bones, [&](physics::MuscleBone &bone, const char *name) {
+                bone.spinHold = given() ? std::min(strength(name), 1.0) : 0.0;
+            });
+            lua_rawgetfield(state, 2, "SpinRate");
+            if (!lua_isnil(state, -1))
+                for (physics::MuscleBone &bone : rig.bones) bone.spinRate = spinRate;
+            lua_pop(state, 1);
             lua_rawgetfield(state, 2, "Compensate");
             if (!lua_isnil(state, -1)) rig.compensate = lua_toboolean(state, -1) != 0;
             rig.substep = substep;
