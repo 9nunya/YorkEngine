@@ -39,6 +39,7 @@ jobs:
       - uses: actions/download-artifact@v8
         with:
           path: dist
+          pattern: york-*   # not the symbols
           merge-multiple: true
 
       - name: Check that every platform is there
