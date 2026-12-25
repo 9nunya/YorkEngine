@@ -156,9 +156,11 @@ int main() {
             for (int i = 0; i < 3; ++i)
                 engine.renderFrame(glowing);
             const auto bloomed = engine.captureViewport();
-            const Rgb nearQuad = texel(bloomed, 100, 55);
+            const Rgb nearQuad = texel(bloomed, 100, 50);
             require(nearQuad.r > bottom.r + 8, "bloom does not spread light past the quad's edge");
             require(texel(bloomed, 100, 25).r > 120, "bloom washed out the quad itself");
+            // It moves light about and makes none.
+            require(texel(bloomed, 100, 25).r <= top.r + 2, "bloom made the quad brighter than it is");
 
             york::render::RenderFrame dim = frame;
             york::types::Light faint = light;
