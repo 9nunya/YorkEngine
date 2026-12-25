@@ -67,15 +67,17 @@ namespace york::engine {
     void UiService::removeExternalRoot(Instance &root) { std::erase(externalRoots_, &root); layoutStale_ = true; }
 
     void UiService::collectScreens() {
-        if (worldScreensStale_) {
-            worldScreensStale_ = false;
+        // While only the engine's own screens show, another thread may be building the
+        // World: do not even look at it. What it adds stays marked for the first look after.
+        const bool externalOnly = externalOnly_.load(std::memory_order_acquire);
+        if (!externalOnly && worldScreensStale_.exchange(false)) {
             worldScreens_.clear();
             for (Instance *instance : world_.descendants())
                 if (auto *screen = dynamic_cast<ScreenGui *>(instance))
                     worldScreens_.push_back(screen);
         }
         std::vector<ScreenGui *> found;
-        if (!externalOnly_.load(std::memory_order_acquire))
+        if (!externalOnly)
             for (ScreenGui *screen : worldScreens_)
                 if (screen->enabled())
                     found.push_back(screen);

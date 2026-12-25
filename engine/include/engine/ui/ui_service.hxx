@@ -69,7 +69,10 @@ namespace york::engine {
         void removeExternalRoot(Instance &root);
         // Draws only the external roots and leaves the World alone. The boot pump uses it on
         // the main thread while the script thread is still building the game's UI.
-        void setExternalOnly(const bool only) noexcept { externalOnly_.store(only, std::memory_order_release); }
+        void setExternalOnly(const bool only) noexcept {
+            externalOnly_.store(only, std::memory_order_release);
+            layoutStale_ = true;
+        }
 
         // Size of the drawing surface in UI pixels and the framebuffer pixels
         // per UI pixel (the display's content scale).
@@ -180,7 +183,7 @@ namespace york::engine {
         // Rebuilt only after a ScreenGui enters or leaves the World (a move
         // inside it fires both), which is all that can change this list.
         std::vector<ScreenGui *> worldScreens_;
-        bool worldScreensStale_{true};
+        std::atomic<bool> worldScreensStale_{true};
         std::vector<Instance *> externalRoots_;
         Event<Instance *, Instance *>::Connection addedConnection_;
         Event<Instance *, Instance *>::Connection removingConnection_;
