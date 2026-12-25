@@ -116,3 +116,12 @@ jobs:
           path: dist/*
           if-no-files-found: error
           retention-days: 14
+
+      # To read a crash report or a profile of these very programs.
+      - uses: actions/upload-artifact@v7
+        if: runner.os == 'Windows'
+        with:
+          name: symbols-${{ matrix.target }}
+          path: out/build/dist/**/york*.pdb
+          if-no-files-found: error
+          retention-days: 90

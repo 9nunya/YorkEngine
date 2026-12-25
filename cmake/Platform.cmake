@@ -14,6 +14,11 @@ if(MSVC)
     "$<$<COMPILE_LANGUAGE:C,CXX>:/utf-8>"
     "$<$<COMPILE_LANGUAGE:CXX>:/bigobj>"
     "$<$<COMPILE_LANGUAGE:CXX>:/Zc:__cplusplus>")
+  # Symbols for crash reports and profiles, in .pdb files that do not ship. /Z7
+  # keeps them in the objects, which ccache can store; /OPT undoes what /DEBUG
+  # does to the linker's defaults, so the program itself stays the same.
+  add_compile_options("$<$<AND:$<COMPILE_LANGUAGE:C,CXX>,$<CONFIG:Release>>:/Z7>")
+  add_link_options("$<$<CONFIG:Release>:/DEBUG;/OPT:REF;/OPT:ICF;/INCREMENTAL:NO>")
   # getenv, fopen and friends are standard; do not warn about them.
   add_compile_definitions(_CRT_SECURE_NO_WARNINGS)
   # Dependencies with an old cmake_minimum_required obey
