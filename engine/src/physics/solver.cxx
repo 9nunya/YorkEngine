@@ -503,8 +503,9 @@ namespace york::engine::physics::detail {
         // contact or a constraint share one. Each island keeps the serial order
         // of its contacts and constraints, and islands share no dynamic body, so
         // solving them on separate workers gives exactly the serial result.
-        // Empty when that cannot be guaranteed (a constraint touching a static or
-        // kinematic body, which more than one island could reach).
+        // A joint to a static or kinematic body belongs to its dynamic end; the
+        // other end is only read. One between two such bodies moves nothing: it
+        // goes with the first island, only so that it is prepared.
         struct SolverIsland {
             std::vector<std::size_t> contacts;
             std::vector<SolverConstraint *> constraints;
@@ -512,10 +513,10 @@ namespace york::engine::physics::detail {
 
         std::vector<SolverIsland> solverIslands(std::size_t bodyCount, const std::vector<Contact> &contactsFound,
                                                 const std::vector<SolverConstraint *> &constraints) {
-            for (const SolverConstraint *constraint : constraints)
-                if (constraint->a->mode != BodyMode::Dynamic || constraint->b->mode != BodyMode::Dynamic) return {};
             BodySets sets{bodyCount};
-            for (const SolverConstraint *constraint : constraints) sets.join(constraint->a, constraint->b);
+            for (const SolverConstraint *constraint : constraints)
+                if (constraint->a->mode == BodyMode::Dynamic && constraint->b->mode == BodyMode::Dynamic)
+                    sets.join(constraint->a, constraint->b);
             for (const Contact &contact : contactsFound)
                 if (contact.a->mode == BodyMode::Dynamic && contact.b->mode == BodyMode::Dynamic) sets.join(contact.a, contact.b);
             std::vector<SolverIsland> islands;
@@ -533,7 +534,15 @@ namespace york::engine::physics::detail {
                 const Contact &contact = contactsFound[at];
                 islandOf(contact.a->mode == BodyMode::Dynamic ? contact.a : contact.b).contacts.push_back(at);
             }
-            for (SolverConstraint *constraint : constraints) islandOf(constraint->a).constraints.push_back(constraint);
+            std::vector<SolverConstraint *> unmoving;
+            for (SolverConstraint *constraint : constraints) {
+                const RigidBody *moving = constraint->a->mode == BodyMode::Dynamic ? constraint->a
+                                        : constraint->b->mode == BodyMode::Dynamic ? constraint->b : nullptr;
+                if (moving) islandOf(moving).constraints.push_back(constraint);
+                else unmoving.push_back(constraint);
+            }
+            if (islands.empty()) return islands;
+            islands.front().constraints.insert(islands.front().constraints.end(), unmoving.begin(), unmoving.end());
             // Largest first, so the biggest island starts at once and the small
             // ones fill in around it. Each island is solved whole by one thread,
             // so the order changes nothing in the result.
@@ -897,6 +906,7 @@ namespace york::engine::physics::detail {
             // Ragdolls: each figure (with whatever it is touching) is an island.
             const auto islands = workers.count() > 1 && !constraints.empty()
                 ? solverIslands(bodies.size(), contactsFound, constraints) : std::vector<SolverIsland>{};
+            diagnostics.islands = std::max(diagnostics.islands, islands.size());
             if (islands.size() > 1) {
                 workers.parallelFor(islands.size(), [&](std::size_t begin, std::size_t end) {
                     for (std::size_t island = begin; island < end; ++island) {

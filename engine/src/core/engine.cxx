@@ -77,6 +77,12 @@ namespace york::engine {
             void addInputDelay(const double ms) { inputDelayMs_ += ms; }
             void addTicks(const double ran, const double dropped) { ticks_ += ran; dropped_ += dropped; }
 
+            // What the ticks have cost so far; the line shows the last second's, per tick.
+            void setTickCosts(const physics::SimulationCosts &costs, const std::size_t islands) {
+                costs_ = costs;
+                islands_ = islands;
+            }
+
             void endFrame(const double frameMs) {
                 static constexpr const char *kNames[kSections] = {
                     "poll", "submit", "assets", "joinWait", "gather", "simJob",
@@ -114,6 +120,16 @@ namespace york::engine {
                 std::fprintf(stderr, " | ticks %.1f of %.2f ms, dropped %.0f%% | input to picture %.1f\n", ticks_ / n,
                              ticks_ > 0.0 ? physicsMs / ticks_ : 0.0,
                              100.0 * dropped_ / std::chrono::duration<double>(now - lastReport_).count(), inputDelayMs_ / n);
+                if (ticks_ > 0.0) {
+                    const auto &a = costsBefore_, &b = costs_;
+                    std::fprintf(stderr, "[tick] scripts before %.3f muscles %.3f setup %.3f collision %.3f solver %.3f between %.3f "
+                                         "writeback %.3f scripts after %.3f ms | islands %zu\n",
+                                 (b.before - a.before) / ticks_, (b.muscles - a.muscles) / ticks_, (b.setup - a.setup) / ticks_,
+                                 (b.collision - a.collision) / ticks_, (b.solver - a.solver) / ticks_,
+                                 (b.between - a.between) / ticks_, (b.writeback - a.writeback) / ticks_,
+                                 (b.after - a.after) / ticks_, islands_);
+                }
+                costsBefore_ = costs_;
                 ticks_ = dropped_ = 0.0;
                 inputDelayMs_ = 0.0;
                 sections_.fill(0.0);
@@ -132,6 +148,8 @@ namespace york::engine {
 
             bool enabled_;
             double spikeMs_{0.0}, inputDelayMs_{0.0}, ticks_{0.0}, dropped_{0.0};
+            physics::SimulationCosts costs_{}, costsBefore_{};
+            std::size_t islands_{0};
             std::uint64_t frame_{0};
             std::array<double, kSections> sections_{}, before_{};
             std::chrono::steady_clock::time_point lastFrame_{std::chrono::steady_clock::now()};
@@ -2258,6 +2276,7 @@ namespace york::engine {
             const double dropped = simulation_.timeDropped();
             simulation_.advance(deltaSeconds);
             CpuFrameProfiler::instance().addTicks(static_cast<double>(simulation_.ticksRun() - ticks), simulation_.timeDropped() - dropped);
+            CpuFrameProfiler::instance().setTickCosts(simulation_.costs(), simulation_.diagnostics().islands);
         }
         // The liquid's reports since the last frame: Impacted fires before
         // the scripts' Heartbeat, stains spread and dry with the physics.

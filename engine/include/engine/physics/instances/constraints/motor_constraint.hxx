@@ -23,6 +23,13 @@ namespace york::engine {
         void setLimits(float maxForce, float maxTorque);
         // Proportional and derivative gains for linear and angular target error.
         void setResponse(float stiffness, float damping);
+        // What the simulation's muscles tell the motor each tick (Simulation::addMuscles):
+        // values already checked, and no ConstraintChanged.
+        void drive(float stiffness, float damping, const glm::quat &rotation) noexcept {
+            stiffness_ = stiffness;
+            damping_ = damping;
+            target_ = PFrame{glm::vec3{0.0f}, rotation};
+        }
     private:
         PFrame target_{};
         float maxForce_{100.0f};

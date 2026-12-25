@@ -88,6 +88,7 @@ namespace york::engine::physics::detail {
         float maxPenetration{};
         double collisionMilliseconds{};
         double solverMilliseconds{};
+        std::size_t islands{};
     };
 
     // Evaluate whole contact islands once per fixed tick, not once per substep.

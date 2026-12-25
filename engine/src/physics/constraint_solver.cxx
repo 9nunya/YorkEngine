@@ -17,6 +17,24 @@ namespace york::engine::physics::detail {
         glm::vec3 pointVelocity(const RigidBody &body, glm::vec3 offset) {
             return body.linearVelocity + glm::cross(body.angularVelocity, offset);
         }
+        // Static and kinematic bodies are shared read-only across islands: a joint
+        // to one must not write its velocity, not even an unchanged one.
+        void addSpin(RigidBody &body, glm::vec3 angular) {
+            if (body.mode == BodyMode::Dynamic) body.angularVelocity += angular;
+        }
+        void takeSpin(RigidBody &body, glm::vec3 angular) {
+            if (body.mode == BodyMode::Dynamic) body.angularVelocity -= angular;
+        }
+        void addVelocity(RigidBody &body, glm::vec3 linear, glm::vec3 angular) {
+            if (body.mode != BodyMode::Dynamic) return;
+            body.linearVelocity += linear;
+            body.angularVelocity += angular;
+        }
+        void takeVelocity(RigidBody &body, glm::vec3 linear, glm::vec3 angular) {
+            if (body.mode != BodyMode::Dynamic) return;
+            body.linearVelocity -= linear;
+            body.angularVelocity -= angular;
+        }
         // Matrix form of the cross product: skew(a) * b == cross(a, b).
         glm::mat3 skew(glm::vec3 v) {
             return {0.0f, v.z, -v.y,
@@ -124,11 +142,12 @@ namespace york::engine::physics::detail {
                 joint.angularImpulse += row.axis * lambda;
             } else {
                 joint.linearImpulse += row.axis * lambda;
-                a.linearVelocity -= row.axis * (lambda * a.inverseMass);
-                b.linearVelocity += row.axis * (lambda * b.inverseMass);
+                takeVelocity(a, row.axis * (lambda * a.inverseMass), row.responseA * lambda);
+                addVelocity(b, row.axis * (lambda * b.inverseMass), row.responseB * lambda);
+                return;
             }
-            a.angularVelocity -= row.responseA * lambda;
-            b.angularVelocity += row.responseB * lambda;
+            takeSpin(a, row.responseA * lambda);
+            addSpin(b, row.responseB * lambda);
         }
 
         void applySpring(SolverConstraint &joint, float dt) {
@@ -140,10 +159,8 @@ namespace york::engine::physics::detail {
             // mass depends on the offsets, so a center-mass velocity target is wrong.
             const glm::vec3 impulse = axis * (glm::clamp(force, -joint.maxForce, joint.maxForce) * dt);
             joint.linearImpulse = impulse;
-            joint.a->linearVelocity -= impulse * joint.a->inverseMass;
-            joint.b->linearVelocity += impulse * joint.b->inverseMass;
-            joint.a->angularVelocity -= joint.inverseInertiaA * glm::cross(joint.offsetA, impulse);
-            joint.b->angularVelocity += joint.inverseInertiaB * glm::cross(joint.offsetB, impulse);
+            takeVelocity(*joint.a, impulse * joint.a->inverseMass, joint.inverseInertiaA * glm::cross(joint.offsetA, impulse));
+            addVelocity(*joint.b, impulse * joint.b->inverseMass, joint.inverseInertiaB * glm::cross(joint.offsetB, impulse));
         }
 
         // Solves S x = b for symmetric S from its lower triangle (mathematical row,column
@@ -221,10 +238,8 @@ namespace york::engine::physics::detail {
                 joint.maxForce);
             const glm::vec3 impulse = force * dt;
             joint.linearImpulse = impulse;
-            joint.a->linearVelocity -= impulse * joint.a->inverseMass;
-            joint.b->linearVelocity += impulse * joint.b->inverseMass;
-            joint.a->angularVelocity -= inverseInertiaA * glm::cross(offsetA, impulse);
-            joint.b->angularVelocity += inverseInertiaB * glm::cross(offsetB, impulse);
+            takeVelocity(*joint.a, impulse * joint.a->inverseMass, inverseInertiaA * glm::cross(offsetA, impulse));
+            addVelocity(*joint.b, impulse * joint.b->inverseMass, inverseInertiaB * glm::cross(offsetB, impulse));
             }
             if (!angularActive) return;
             const glm::quat target = joint.frameA.rotation * joint.target.rotation;
@@ -235,8 +250,8 @@ namespace york::engine::physics::detail {
                 driveSolve(joint, angularMobility, response * dt, joint.stiffness * rotationError - response * relativeAngular),
                 joint.maxTorque);
             joint.angularImpulse = torque * dt;
-            joint.a->angularVelocity -= inverseInertiaA * joint.angularImpulse;
-            joint.b->angularVelocity += inverseInertiaB * joint.angularImpulse;
+            takeSpin(*joint.a, inverseInertiaA * joint.angularImpulse);
+            addSpin(*joint.b, inverseInertiaB * joint.angularImpulse);
         }
     }
 
@@ -320,10 +335,8 @@ namespace york::engine::physics::detail {
             for (int i = 0; i < 3; ++i) {
                 const SolverConstraint::Row &row = joint.rows[i];
                 joint.linearImpulse += row.axis * x[i];
-                a.linearVelocity -= row.axis * (x[i] * a.inverseMass);
-                b.linearVelocity += row.axis * (x[i] * b.inverseMass);
-                a.angularVelocity -= row.responseA * x[i];
-                b.angularVelocity += row.responseB * x[i];
+                takeVelocity(a, row.axis * (x[i] * a.inverseMass), row.responseA * x[i]);
+                addVelocity(b, row.axis * (x[i] * b.inverseMass), row.responseB * x[i]);
             }
         }
     }

@@ -208,6 +208,8 @@ namespace york::engine::physics {
             // The attachments this entry is filed under in constraintsByAttachment.
             const Instance *indexedA{};
             const Instance *indexedB{};
+            // Whether the joint was enabled when it was last filed.
+            bool linked{};
             Event<>::Connection changed;
             Event<Instance *>::Connection destroying;
         };
@@ -352,9 +354,14 @@ namespace york::engine::physics {
                         const auto found = constraintEntries.find(id);
                         if (found == constraintEntries.end()) return;
                         ++found->second.revision;
-                        fileConstraint(id, found->second);
-                        dirtyWakeLinks();
-                        wakeConstraint(found->second);
+                        // Only what it joins and whether it does shapes the wake graph.
+                        // Muscles change their strength every tick.
+                        ConstraintEntry &entry = found->second;
+                        if (entry.linked != entry.instance->enabled() || entry.indexedA != entry.instance->attachmentA() ||
+                            entry.indexedB != entry.instance->attachmentB())
+                            dirtyWakeLinks();
+                        fileConstraint(id, entry);
+                        wakeConstraint(entry);
                     });
                     entry.destroying = constraint->Destroying.connect([this, constraint](Instance *) {
                         untrack(*constraint);
@@ -431,31 +438,41 @@ namespace york::engine::physics {
             using Map = std::unordered_map<const RigidBody *, std::vector<RigidBody *>>;
             Map contact, constraint;
             bool valid{false};
+            // Joints change far less often than contacts, which every tick replaces.
+            bool constraintsValid{false};
         } wakeLinks;
 
-        void dirtyWakeLinks() { wakeLinks.valid = false; }
+        void dirtyWakeLinks() { wakeLinks.valid = wakeLinks.constraintsValid = false; }
+        void dirtyContactLinks() { wakeLinks.valid = false; }
         std::vector<RigidBody *> wakeScratch;
         std::uint32_t windowGeneration{0};
 
-        void ensureWakeLinks() {
-            if (wakeLinks.valid) return;
-            wakeLinks.contact.clear();
+        static void linkBodies(WakeLinks::Map &map, const RigidBody *from, RigidBody *to) {
+            if (to->mode == BodyMode::Dynamic) map[from].push_back(to);
+        }
+
+        void ensureConstraintLinks() {
+            if (wakeLinks.constraintsValid) return;
             wakeLinks.constraint.clear();
-            const auto link = [](WakeLinks::Map &map, const RigidBody *from, RigidBody *to) {
-                if (to->mode == BodyMode::Dynamic) map[from].push_back(to);
-            };
-            for (const detail::Contact &contact : contactCache) {
-                link(wakeLinks.contact, contact.a, contact.b);
-                link(wakeLinks.contact, contact.b, contact.a);
-            }
             for (const auto &[id, joint] : constraintEntries) {
                 (void)id;
                 if (!joint.instance->enabled()) continue;
                 const auto a = entries.find(joint.bodyA);
                 const auto b = entries.find(joint.bodyB);
                 if (a == entries.end() || b == entries.end()) continue;
-                link(wakeLinks.constraint, &a->second.body, &b->second.body);
-                link(wakeLinks.constraint, &b->second.body, &a->second.body);
+                linkBodies(wakeLinks.constraint, &a->second.body, &b->second.body);
+                linkBodies(wakeLinks.constraint, &b->second.body, &a->second.body);
+            }
+            wakeLinks.constraintsValid = true;
+        }
+
+        void ensureWakeLinks() {
+            if (wakeLinks.valid && wakeLinks.constraintsValid) return;
+            ensureConstraintLinks();
+            wakeLinks.contact.clear();
+            for (const detail::Contact &contact : contactCache) {
+                linkBodies(wakeLinks.contact, contact.a, contact.b);
+                linkBodies(wakeLinks.contact, contact.b, contact.a);
             }
             wakeLinks.valid = true;
             // A new window of edits: bodies marked with this generation have been reset along with
@@ -511,8 +528,9 @@ namespace york::engine::physics {
             body.grips.clear();
             // A posed mesh or accessory with no incident edges cannot wake another
             // body: no cached contact touches it and no enabled constraint leads from
-            // it to a dynamic body (the same edges the graph below walks).
-            ensureWakeLinks();
+            // it to a dynamic body (the same edges the graph below walks). Animated
+            // figures are posed every tick: the contact half is not built for them.
+            ensureConstraintLinks();
             if (!wakeLinks.constraint.contains(&body) &&
                 std::ranges::none_of(contactCache, [&](const auto &c) { return c.a == &body || c.b == &body; }))
                 return;
@@ -687,6 +705,7 @@ namespace york::engine::physics {
                 }
                 slot = nullptr;
             };
+            entry.linked = entry.instance->enabled();
             const Instance *a = entry.instance->attachmentA(), *b = entry.instance->attachmentB();
             if (entry.indexedA == a && entry.indexedB == b) return;
             unfile(entry.indexedA);
@@ -742,8 +761,12 @@ namespace york::engine::physics {
 
         void snapshotConstraint(std::uint64_t id, ConstraintEntry &entry) {
             Constraint &source = *entry.instance;
-            entry.bodyA = attachmentBody(source.attachmentA());
-            entry.bodyB = attachmentBody(source.attachmentB());
+            const std::uint64_t bodyA = attachmentBody(source.attachmentA());
+            const std::uint64_t bodyB = attachmentBody(source.attachmentB());
+            // An attachment moved to another body raises no change of the joint.
+            if (bodyA != entry.bodyA || bodyB != entry.bodyB) dirtyWakeLinks();
+            entry.bodyA = bodyA;
+            entry.bodyB = bodyB;
             if (!source.enabled() || !entry.bodyA || !entry.bodyB || entry.bodyA == entry.bodyB)
                 return;
             Entry &ownerA = entries.at(entry.bodyA);
@@ -915,6 +938,61 @@ namespace york::engine::physics {
                 owner.ContactEnd.fire(event);
         }
 
+        struct Muscles {
+            MuscleRig rig;
+            std::vector<std::uint64_t> bodies;                             // by bone
+            std::vector<std::pair<std::uint64_t, std::uint64_t>> motors;   // by joint
+            std::vector<std::uint8_t> asked;                               // joints that were active
+            bool enabled{true};
+        };
+        std::map<std::uint64_t, Muscles> figures;
+        std::uint64_t nextFigure{1};
+        std::vector<Muscles *> tickFigures;
+
+        void driveMuscles() {
+            tickFigures.clear();
+            for (auto &[id, figure] : figures) {
+                if (!figure.enabled) continue;
+                MuscleRig &rig = figure.rig;
+                figure.asked.resize(rig.joints.size());
+                bool whole = true;
+                for (std::size_t bone = 0; bone < figure.bodies.size(); ++bone) {
+                    const auto found = entries.find(figure.bodies[bone]);
+                    if (found == entries.end()) { whole = false; figure.bodies[bone] = 0; continue; }
+                    RigidBody &body = found->second.body;
+                    rig.bones[bone].rotation = body.worldPose.rotation;
+                    rig.bones[bone].position = body.worldPose.position;
+                    rig.bones[bone].dynamic = body.mode == BodyMode::Dynamic;
+                    // A figure holding itself up is not at rest.
+                    body.sleeping = false;
+                    body.sleepTime = 0.0f;
+                }
+                for (std::size_t at = 0; at < rig.joints.size(); ++at) {
+                    MuscleJoint &joint = rig.joints[at];
+                    figure.asked[at] = joint.active;
+                    if (!whole && (figure.bodies[joint.parent] == 0 || figure.bodies[joint.child] == 0)) joint.active = false;
+                }
+                tickFigures.push_back(&figure);
+            }
+            workers->parallelFor(tickFigures.size(), [this](const std::size_t begin, const std::size_t end) {
+                for (std::size_t index = begin; index < end; ++index)
+                    solveMuscles(tickFigures[index]->rig, settings.gravity);
+            });
+            const auto drive = [this](const std::uint64_t id, const MuscleJoint::Command &command) {
+                if (const auto found = constraintEntries.find(id); found != constraintEntries.end())
+                    static_cast<MotorConstraint *>(found->second.instance)->drive(command.stiffness, command.damping, command.target);
+            };
+            for (Muscles *figure : tickFigures)
+                for (std::size_t at = 0; at < figure->rig.joints.size(); ++at) {
+                    MuscleJoint &joint = figure->rig.joints[at];
+                    if (joint.active) {
+                        drive(figure->motors[at].first, joint.muscle);
+                        drive(figure->motors[at].second, joint.zone);
+                    }
+                    joint.active = figure->asked[at] != 0;
+                }
+        }
+
         void tick() {
             if (ticking)
                 throw std::logic_error("simulation cannot be stepped recursively");
@@ -923,11 +1001,18 @@ namespace york::engine::physics {
                 explicit TickGuard(bool &value) : active{value} { active = true; }
                 ~TickGuard() { active = false; }
             } guard{ticking};
+            const auto now = [] { return std::chrono::steady_clock::now(); };
+            const auto ms = [](auto from, auto to) { return std::chrono::duration<double, std::milli>(to - from).count(); };
+            const auto scriptsStart = now();
             owner.PreSimulation.fire(settings.fixedTimeStep);
-            dirtyWakeLinks();
+            dirtyContactLinks();
             flushWakes();
             tickContacts.clear();
-            const auto tickStart = std::chrono::steady_clock::now();
+            const auto musclesStart = now();
+            costs.before += ms(scriptsStart, musclesStart);
+            driveMuscles();
+            const auto tickStart = now();
+            costs.muscles += ms(musclesStart, tickStart);
             detail::SolverDiagnostics solverDiagnostics;
             diagnostics = {};
             diagnostics.bodies = entries.size();
@@ -1007,6 +1092,8 @@ namespace york::engine::physics {
             substepCache.epoch = staticEpoch;
             substepCache.beginTick();
             const std::uint64_t rebuildsBefore = substepCache.staticRebuilds;
+            const auto substepsStart = now();
+            costs.setup += ms(tickStart, substepsStart);
             for (unsigned index = 0; index < settings.substeps; ++index) {
                 detail::simulateSubstep(solverBodies, settings.gravity, deltaTime,
                                         settings.solverIterations, contactCache, solverDiagnostics, constraints,
@@ -1095,8 +1182,13 @@ namespace york::engine::physics {
                 diagnostics.maxAngularError = std::max(diagnostics.maxAngularError,
                                                        2.0f * std::acos(minRigidScalar));
             }
+            const auto substepsEnd = now();
+            costs.collision += solverDiagnostics.collisionMilliseconds;
+            costs.solver += solverDiagnostics.solverMilliseconds;
+            costs.between += ms(substepsStart, substepsEnd) - solverDiagnostics.collisionMilliseconds -
+                             solverDiagnostics.solverMilliseconds;
             detail::updateSleeping(solverBodies, contactCache, constraints, settings.gravity, settings.fixedTimeStep);
-            dirtyWakeLinks();
+            dirtyContactLinks();
             // Poses are final: query boxes refresh before any callback can read them.
             moverBoxesDirty = true;
 
@@ -1170,6 +1262,7 @@ namespace york::engine::physics {
                 activeContacts.clear();
             }
             diagnostics.staticRebuilds = substepCache.staticRebuilds - rebuildsBefore;
+            diagnostics.islands = solverDiagnostics.islands;
             diagnostics.candidatePairs = solverDiagnostics.candidatePairs;
             diagnostics.contactPoints = solverDiagnostics.contactPoints;
             diagnostics.maxPenetration = solverDiagnostics.maxPenetration;
@@ -1177,7 +1270,10 @@ namespace york::engine::physics {
             diagnostics.solverMilliseconds = solverDiagnostics.solverMilliseconds;
             diagnostics.simulationMilliseconds = std::chrono::duration<double, std::milli>(
                 std::chrono::steady_clock::now() - tickStart).count();
+            const auto finished = now();
+            costs.writeback += ms(substepsEnd, finished);
             owner.PostSimulation.fire(settings.fixedTimeStep);
+            costs.after += ms(finished, now());
         }
 
         Simulation &owner;
@@ -1188,6 +1284,7 @@ namespace york::engine::physics {
         RigidBody terrainBody;
         SimulationSettings settings;
         SimulationDiagnostics diagnostics;
+        SimulationCosts costs;
         std::unique_ptr<detail::Workers> workers;
         float accumulator{};
         float timeScale{1.0f};
@@ -1274,6 +1371,8 @@ namespace york::engine::physics {
         // A body was posed from outside the solver. Every move of a static changes the
         // solver's static boxes; only its first one changes which query index it is in.
         void poseEdited(const std::uint64_t id, const RigidBody &body) {
+            // With no colliders (a hidden rig that is only posed) it is in neither.
+            if (body.colliders.empty()) return;
             moverBoxesDirty = true;
             if (body.mode != BodyMode::Static) return;
             ++staticEpoch;
@@ -1568,6 +1667,52 @@ namespace york::engine::physics {
     std::uint64_t Simulation::ticksRun() const noexcept { return impl_->ticksRun; }
     double Simulation::timeDropped() const noexcept { return impl_->timeDropped; }
 
+    MusclesHandle Simulation::addMuscles(MuscleRig rig, const std::span<PhysicalInstance *const> parts,
+                                         const std::span<const std::pair<MotorConstraint *, MotorConstraint *>> motors) {
+        if (parts.size() != rig.bones.size() || motors.size() != rig.joints.size())
+            throw std::invalid_argument("muscles need a part for every bone and two motors for every joint");
+        for (const MuscleBone &bone : rig.bones)
+            if (!(bone.mass > 0.0) || !(bone.inertia.x > 0.0f) || !(bone.inertia.y > 0.0f) || !(bone.inertia.z > 0.0f))
+                throw std::invalid_argument("a bone needs a mass and inertia above zero");
+        for (const MuscleJoint &joint : rig.joints) {
+            if (joint.parent >= parts.size() || joint.child >= parts.size() || joint.parent == joint.child ||
+                std::ranges::any_of(joint.carried, [&](const std::uint32_t bone) { return bone >= parts.size(); }))
+                throw std::invalid_argument("a joint names a bone that is not there");
+            if (!(joint.limit.lowerZone > 0.0) || !(joint.limit.upperZone > 0.0) || !(joint.limit.swingZone > 0.0))
+                throw std::invalid_argument("a joint's zones need a width");
+        }
+        Impl::Muscles figure;
+        for (PhysicalInstance *part : parts) {
+            const auto body = part ? bodyFor(*part) : std::nullopt;
+            if (!body) throw std::invalid_argument("a bone's part is not in the World");
+            figure.bodies.push_back(body->value);
+        }
+        for (const auto &[muscle, zone] : motors) {
+            const auto a = impl_->constraintIds.find(muscle), b = impl_->constraintIds.find(zone);
+            if (a == impl_->constraintIds.end() || b == impl_->constraintIds.end())
+                throw std::invalid_argument("a joint's motor is not in the World");
+            figure.motors.emplace_back(a->second, b->second);
+        }
+        figure.rig = std::move(rig);
+        const std::uint64_t id = impl_->nextFigure++;
+        impl_->figures.emplace(id, std::move(figure));
+        return MusclesHandle{id};
+    }
+
+    void Simulation::removeMuscles(const MusclesHandle handle) noexcept { impl_->figures.erase(handle.value); }
+
+    MuscleRig *Simulation::muscles(const MusclesHandle handle) noexcept {
+        const auto found = impl_->figures.find(handle.value);
+        return found == impl_->figures.end() ? nullptr : &found->second.rig;
+    }
+
+    void Simulation::setMusclesEnabled(const MusclesHandle handle, const bool enabled) {
+        if (const auto found = impl_->figures.find(handle.value); found != impl_->figures.end())
+            found->second.enabled = enabled;
+    }
+
+    const SimulationCosts &Simulation::costs() const noexcept { return impl_->costs; }
+
     void Simulation::showBetweenTicks() {
         const float along = std::clamp(impl_->accumulator / impl_->settings.fixedTimeStep, 0.0f, 1.0f);
         impl_->betweenTicks = true;
@@ -1611,6 +1756,11 @@ namespace york::engine::physics {
                 total.weightedPoint / total.impulse, length > 1e-6f ? normal / length : glm::vec3{0.0f, 1.0f, 0.0f},
                 total.impulse});
         }
+        // The table is keyed by address: put them in the order the bodies were made,
+        // so that scripts see the same order on every run.
+        std::sort(result.begin(), result.end(), [](const ContactImpulse &x, const ContactImpulse &y) {
+            return x.a != y.a ? x.a < y.a : x.b < y.b;
+        });
         return result;
     }
 

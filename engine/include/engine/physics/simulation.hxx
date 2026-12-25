@@ -12,10 +12,12 @@
 
 #include "engine/core/event.hxx"
 #include "engine/physics/bodies.hxx"
+#include "engine/physics/muscles.hxx"
 
 namespace york::engine {
     class World;
     class PhysicalInstance;
+    class MotorConstraint;
 }
 
 namespace york::engine::physics {
@@ -23,6 +25,12 @@ namespace york::engine::physics {
         std::uint64_t value{};
         explicit operator bool() const noexcept { return value != 0; }
         auto operator<=>(const BodyHandle &) const = default;
+    };
+
+    struct MusclesHandle {
+        std::uint64_t value{};
+        explicit operator bool() const noexcept { return value != 0; }
+        auto operator<=>(const MusclesHandle &) const = default;
     };
 
     struct QueryFilter {
@@ -121,6 +129,21 @@ namespace york::engine::physics {
         std::size_t motorAngularSolves{};
         // Times the tick had to recompute every static box and its broadphase.
         std::size_t staticRebuilds{};
+        // Groups of joined and touching bodies that can be solved side by side
+        // (the most in a substep); 0 when joints are solved on one thread.
+        std::size_t islands{};
+    };
+
+    // Where ticks spend their time, summed since the start (milliseconds).
+    struct SimulationCosts {
+        double before{};     // PreSimulation listeners: the game's scripts
+        double muscles{};    // figures driven by addMuscles
+        double setup{};      // snapshots of bodies and joints
+        double collision{};
+        double solver{};
+        double between{};    // the rest of the substeps: integration, joint bookkeeping
+        double writeback{};  // sleeping, poses back to the Instances, contact events
+        double after{};      // PostSimulation listeners
     };
 
     struct SimulationSettings {
@@ -174,6 +197,7 @@ namespace york::engine::physics {
         // Since the start: the ticks run, and the time (s) given up because they took too long.
         [[nodiscard]] std::uint64_t ticksRun() const noexcept;
         [[nodiscard]] double timeDropped() const noexcept;
+        [[nodiscard]] const SimulationCosts &costs() const noexcept;
         // Ticks and frames do not line up: at 120 frames a second one shows
         // two ticks of movement and the next three. showBetweenTicks puts the
         // moving Instances where they were part way through the last tick, by
@@ -197,6 +221,17 @@ namespace york::engine::physics {
         void applyReactionImpulse(BodyHandle handle, glm::vec3 linear, glm::vec3 angular);
         // Force persists for one fixed tick and is applied at the world-space point.
         void applyForce(BodyHandle handle, glm::vec3 force, glm::vec3 worldPoint);
+        // Drives a figure's motors every tick, after PreSimulation, from where its
+        // bones are then (solveMuscles). `parts` are the rig's bones and `motors` a
+        // muscle and a zone for each of its joints, all in this World. A joint whose
+        // part or motor is gone is passed over. Figures are worked out side by side.
+        // Throws std::invalid_argument when the lists and the rig do not match.
+        [[nodiscard]] MusclesHandle addMuscles(MuscleRig rig, std::span<PhysicalInstance *const> parts,
+                                               std::span<const std::pair<MotorConstraint *, MotorConstraint *>> motors);
+        void removeMuscles(MusclesHandle handle) noexcept;
+        // To change what is asked of the joints; null once removed. Not to be kept.
+        [[nodiscard]] MuscleRig *muscles(MusclesHandle handle) noexcept;
+        void setMusclesEnabled(MusclesHandle handle, bool enabled);
         // Returns at most one hit per collider; distance is measured in world units.
         [[nodiscard]] std::vector<QueryHit> overlapSphere(glm::vec3 center, float radius,
                                                           QueryFilter filter = {}) const;
