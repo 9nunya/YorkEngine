@@ -1191,6 +1191,8 @@ namespace york::engine::physics {
         std::unique_ptr<detail::Workers> workers;
         float accumulator{};
         float timeScale{1.0f};
+        std::uint64_t ticksRun{};
+        double timeDropped{};
         struct TickContact {
             float impulse{};
             glm::vec3 weightedPoint{};
@@ -1538,17 +1540,22 @@ namespace york::engine::physics {
             throw std::invalid_argument("invalid frame time");
         const float maxTime = impl_->settings.fixedTimeStep *
                               static_cast<float>(impl_->settings.maxStepsPerFrame);
-        impl_->accumulator = std::min(impl_->accumulator + deltaSeconds * impl_->timeScale, maxTime);
+        const float owed = impl_->accumulator + deltaSeconds * impl_->timeScale;
+        impl_->accumulator = std::min(owed, maxTime);
+        impl_->timeDropped += owed - impl_->accumulator;
         const float budget = impl_->settings.frameBudgetSeconds;
         const auto started = std::chrono::steady_clock::now();
         while (impl_->accumulator >= impl_->settings.fixedTimeStep) {
             impl_->tick();
+            ++impl_->ticksRun;
             impl_->accumulator -= impl_->settings.fixedTimeStep;
             if (budget > 0.0f &&
                 std::chrono::duration<float>(std::chrono::steady_clock::now() - started).count() > budget) {
                 // Out of time: keep at most one tick owed so the next frame
                 // does not inherit the whole backlog.
-                impl_->accumulator = std::min(impl_->accumulator, impl_->settings.fixedTimeStep);
+                const float kept = std::min(impl_->accumulator, impl_->settings.fixedTimeStep);
+                impl_->timeDropped += impl_->accumulator - kept;
+                impl_->accumulator = kept;
                 break;
             }
         }
@@ -1557,6 +1564,9 @@ namespace york::engine::physics {
     void Simulation::step() {
         impl_->tick();
     }
+
+    std::uint64_t Simulation::ticksRun() const noexcept { return impl_->ticksRun; }
+    double Simulation::timeDropped() const noexcept { return impl_->timeDropped; }
 
     void Simulation::showBetweenTicks() {
         const float along = std::clamp(impl_->accumulator / impl_->settings.fixedTimeStep, 0.0f, 1.0f);

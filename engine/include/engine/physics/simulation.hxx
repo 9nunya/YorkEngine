@@ -171,6 +171,9 @@ namespace york::engine::physics {
         // std::logic_error; callbacks may change Instances for the next tick.
         void advance(float deltaSeconds);
         void step();
+        // Since the start: the ticks run, and the time (s) given up because they took too long.
+        [[nodiscard]] std::uint64_t ticksRun() const noexcept;
+        [[nodiscard]] double timeDropped() const noexcept;
         // Ticks and frames do not line up: at 120 frames a second one shows
         // two ticks of movement and the next three. showBetweenTicks puts the
         // moving Instances where they were part way through the last tick, by

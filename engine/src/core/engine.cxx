@@ -75,6 +75,7 @@ namespace york::engine {
             void add(const Section section, const double ms) { sections_[section] += ms; }
             // From reading the input to the GPU being done with the frame it shaped.
             void addInputDelay(const double ms) { inputDelayMs_ += ms; }
+            void addTicks(const double ran, const double dropped) { ticks_ += ran; dropped_ += dropped; }
 
             void endFrame(const double frameMs) {
                 static constexpr const char *kNames[kSections] = {
@@ -108,7 +109,12 @@ namespace york::engine {
                              pct(0.99), sorted.back());
                 for (int i = 0; i < kSections; ++i)
                     std::fprintf(stderr, " %s %.2f", kNames[i], sections_[i] / n);
-                std::fprintf(stderr, " | input to picture %.1f\n", inputDelayMs_ / n);
+                // Dropped: how much slower than life the second went by.
+                const double physicsMs = sections_[6];
+                std::fprintf(stderr, " | ticks %.1f of %.2f ms, dropped %.0f%% | input to picture %.1f\n", ticks_ / n,
+                             ticks_ > 0.0 ? physicsMs / ticks_ : 0.0,
+                             100.0 * dropped_ / std::chrono::duration<double>(now - lastReport_).count(), inputDelayMs_ / n);
+                ticks_ = dropped_ = 0.0;
                 inputDelayMs_ = 0.0;
                 sections_.fill(0.0);
                 before_.fill(0.0);
@@ -125,7 +131,7 @@ namespace york::engine {
             }
 
             bool enabled_;
-            double spikeMs_{0.0}, inputDelayMs_{0.0};
+            double spikeMs_{0.0}, inputDelayMs_{0.0}, ticks_{0.0}, dropped_{0.0};
             std::uint64_t frame_{0};
             std::array<double, kSections> sections_{}, before_{};
             std::chrono::steady_clock::time_point lastFrame_{std::chrono::steady_clock::now()};
@@ -2241,7 +2247,10 @@ namespace york::engine {
         if (options.simulate && (network_ == nullptr || network_->role() != NetworkService::Role::Client || !network_->replicatesWorld() || network_->ownsAnything())) {
             const CpuSection timed{CpuFrameProfiler::Physics};
             landscape_.updateTreePhysics(deltaSeconds);
+            const std::uint64_t ticks = simulation_.ticksRun();
+            const double dropped = simulation_.timeDropped();
             simulation_.advance(deltaSeconds);
+            CpuFrameProfiler::instance().addTicks(static_cast<double>(simulation_.ticksRun() - ticks), simulation_.timeDropped() - dropped);
         }
         // The liquid's reports since the last frame: Impacted fires before
         // the scripts' Heartbeat, stains spread and dry with the physics.
