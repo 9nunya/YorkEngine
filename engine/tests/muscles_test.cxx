@@ -209,7 +209,7 @@ namespace {
     // An arm on a post in the World, driven by muscles.
     struct Arm {
         york::engine::Part *post{}, *hand{};
-        york::engine::MotorConstraint *muscle{};
+        york::engine::MotorConstraint *muscle{}, *zone{};
         MusclesHandle handle;
     };
     Arm build(york::engine::World &world, Simulation &simulation) {
@@ -243,7 +243,7 @@ namespace {
         };
         join(std::make_unique<BallSocketConstraint>());
         arm_.muscle = join(std::make_unique<MotorConstraint>());
-        MotorConstraint *zone = join(std::make_unique<MotorConstraint>());
+        MotorConstraint *zone = arm_.zone = join(std::make_unique<MotorConstraint>());
         for (MotorConstraint *motor : {arm_.muscle, zone}) {
             motor->setLimits(0.0f, 500.0f);
             motor->setResponse(0.0f, 0.0f);
@@ -319,7 +319,7 @@ namespace {
     // the joints that lost something are passed over.
     void partsGoneFirst() {
         using namespace york::engine;
-        for (const std::string what : {"hand", "post", "motor", "everything"}) {
+        for (const std::string what : {"hand", "post", "motor", "zone", "everything"}) {
             World world;
             Simulation simulation{world, {.workerCount = 6}};
             const Arm broken = build(world, simulation), whole = build(world, simulation);
@@ -328,10 +328,13 @@ namespace {
             if (what == "hand") broken.hand->destroy();
             if (what == "post") broken.post->destroy();
             if (what == "motor") broken.muscle->destroy();
+            if (what == "zone") broken.zone->destroy();
             if (what == "everything") world.destroy();
             for (int tick = 0; tick < 240; ++tick) simulation.step();
             const MuscleRig *rig = simulation.muscles(broken.handle);
             check(rig && rig->joints[0].active, "what was asked of the joint is kept, " + what);
+            if (what == "hand") check(rig->joints[0].carried.empty(), "a bone that is gone weighs nothing");
+            if (what == "zone") check(broken.hand->worldPFrame().position.y < 1.9f, "without its zone the joint is limp");
             if (what != "everything")
                 check(near(whole.hand->worldPFrame().position.y, 2.0, 0.05), "the whole one is held, " + what);
             simulation.removeMuscles(broken.handle);
@@ -339,6 +342,36 @@ namespace {
             check(!simulation.muscles(broken.handle), "removed after the parts, " + what);
             simulation.step();
         }
+    }
+
+    // Held, then let go of, then held again.
+    void disabledAfterDriving() {
+        york::engine::World world;
+        Simulation simulation{world, {.workerCount = 1}};
+        const Arm figure = build(world, simulation);
+        figure.hand->setCollisionMask(0);
+        const auto lowest = [&] {
+            float least = 10.0f;
+            for (int tick = 0; tick < 240; ++tick) {
+                simulation.step();
+                least = std::min(least, figure.hand->worldPFrame().position.y);
+            }
+            return least;
+        };
+        check(near(lowest(), 2.0, 0.05), "held");
+        simulation.setMusclesEnabled(figure.handle, false);
+        check(lowest() < 1.8f, "limp once disabled");
+        simulation.setMusclesEnabled(figure.handle, true);
+        lowest();
+        check(near(lowest(), 2.0, 0.05), "held again");
+
+        MuscleRig wrong = arm();
+        wrong.joints[0].limit.strength = -50.0;
+        york::engine::PhysicalInstance *parts[]{figure.post, figure.hand};
+        const std::pair<york::engine::MotorConstraint *, york::engine::MotorConstraint *> motors[]{{figure.muscle, figure.zone}};
+        bool refused = false;
+        try { (void)simulation.addMuscles(wrong, parts, motors); } catch (const std::invalid_argument &) { refused = true; }
+        check(refused, "a limit that pushes the wrong way is refused");
     }
 
     // A figure of 18 joints in a random pose.
@@ -407,6 +440,7 @@ int main(const int argc, char **argv) {
         spun();
         removedMidTick();
         partsGoneFirst();
+        disabledAfterDriving();
         sideBySide(argc > 1 && std::string{argv[1]} == "--bench");
         std::cout << "MusclesTest passed\n";
         return 0;

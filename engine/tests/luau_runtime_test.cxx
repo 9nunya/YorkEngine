@@ -299,6 +299,8 @@ int main() {
                 refused(function(r) r.Joints[1].Child = 3 end)
                 refused(function(r) r.Joints[1].Zone = hips end)
                 refused(function(r) r.Joints[1].Limit.Swing = nil end)
+                refused(function(r) r.Joints[1].Limit.Strength = -1 end)
+                refused(function(r) r.Joints[1].Limit.Damping = -1 end)
                 refused(function(r) r.Joints[1].Carried = { 0 } end)
                 refused(function(r) r.Joints = nil end)
                 local muscles = game.World:AddMuscles(rig())

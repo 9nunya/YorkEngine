@@ -226,13 +226,14 @@ namespace york::engine::physics {
         // Drives a figure's motors every tick, after PreSimulation, from where its
         // bones are then (solveMuscles). `parts` are the rig's bones and `motors` a
         // muscle and a zone for each of its joints, all in this World. A joint whose
-        // part or motor is gone is passed over. Figures are worked out side by side.
+        // part or motor is gone goes limp. Figures are worked out side by side.
         // Throws std::invalid_argument when the lists and the rig do not match.
         [[nodiscard]] MusclesHandle addMuscles(MuscleRig rig, std::span<PhysicalInstance *const> parts,
                                                std::span<const std::pair<MotorConstraint *, MotorConstraint *>> motors);
         void removeMuscles(MusclesHandle handle) noexcept;
         // To change what is asked of the joints; null once removed. Not to be kept.
         [[nodiscard]] MuscleRig *muscles(MusclesHandle handle) noexcept;
+        // Disabled, a figure is limp and keeps what was asked of it.
         void setMusclesEnabled(MusclesHandle handle, bool enabled);
         // Returns at most one hit per collider; distance is measured in world units.
         [[nodiscard]] std::vector<QueryHit> overlapSphere(glm::vec3 center, float radius,

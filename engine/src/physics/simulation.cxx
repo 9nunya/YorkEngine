@@ -13,6 +13,7 @@
 #include <tuple>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 #include "engine/core/world/world.hxx"
@@ -957,6 +958,15 @@ namespace york::engine::physics {
         std::uint64_t nextFigure{1};
         std::vector<Muscles *> tickFigures;
 
+        void driveMotor(const std::uint64_t id, const MuscleJoint::Command &command) {
+            if (const auto found = constraintEntries.find(id); found != constraintEntries.end())
+                static_cast<MotorConstraint *>(found->second.instance)->drive(command.stiffness, command.damping, command.target);
+        }
+        void relax(const Muscles &figure, const std::size_t joint) {
+            driveMotor(figure.motors[joint].first, {});
+            driveMotor(figure.motors[joint].second, {});
+        }
+
         void driveMuscles() {
             tickFigures.clear();
             for (auto &[id, figure] : figures) {
@@ -966,7 +976,13 @@ namespace york::engine::physics {
                 bool whole = true;
                 for (std::size_t bone = 0; bone < figure.bodies.size(); ++bone) {
                     const auto found = entries.find(figure.bodies[bone]);
-                    if (found == entries.end()) { whole = false; figure.bodies[bone] = 0; continue; }
+                    if (found == entries.end()) {
+                        whole = false;
+                        // It weighs nothing any more on what carried it.
+                        if (std::exchange(figure.bodies[bone], 0) != 0)
+                            for (MuscleJoint &joint : rig.joints) std::erase(joint.carried, static_cast<std::uint32_t>(bone));
+                        continue;
+                    }
                     RigidBody &body = found->second.body;
                     rig.bones[bone].rotation = body.worldPose.rotation;
                     rig.bones[bone].position = body.worldPose.position;
@@ -980,7 +996,9 @@ namespace york::engine::physics {
                 for (std::size_t at = 0; at < rig.joints.size(); ++at) {
                     MuscleJoint &joint = rig.joints[at];
                     figure.asked[at] = joint.active;
-                    if (!whole && (figure.bodies[joint.parent] == 0 || figure.bodies[joint.child] == 0)) joint.active = false;
+                    if ((!whole && (figure.bodies[joint.parent] == 0 || figure.bodies[joint.child] == 0)) ||
+                        !constraintEntries.contains(figure.motors[at].first) || !constraintEntries.contains(figure.motors[at].second))
+                        joint.active = false;
                 }
                 tickFigures.push_back(&figure);
             }
@@ -988,16 +1006,14 @@ namespace york::engine::physics {
                 for (std::size_t index = begin; index < end; ++index)
                     solveMuscles(tickFigures[index]->rig, settings.gravity);
             });
-            const auto drive = [this](const std::uint64_t id, const MuscleJoint::Command &command) {
-                if (const auto found = constraintEntries.find(id); found != constraintEntries.end())
-                    static_cast<MotorConstraint *>(found->second.instance)->drive(command.stiffness, command.damping, command.target);
-            };
             for (Muscles *figure : tickFigures)
                 for (std::size_t at = 0; at < figure->rig.joints.size(); ++at) {
                     MuscleJoint &joint = figure->rig.joints[at];
                     if (joint.active) {
-                        drive(figure->motors[at].first, joint.muscle);
-                        drive(figure->motors[at].second, joint.zone);
+                        driveMotor(figure->motors[at].first, joint.muscle);
+                        driveMotor(figure->motors[at].second, joint.zone);
+                    } else if (figure->asked[at] != 0) {
+                        relax(*figure, at); // part of it is gone: what is left does not pull on
                     }
                     joint.active = figure->asked[at] != 0;
                 }
@@ -1702,6 +1718,9 @@ namespace york::engine::physics {
                 throw std::invalid_argument("a joint names a bone that is not there");
             if (!(joint.limit.lowerZone > 0.0) || !(joint.limit.upperZone > 0.0) || !(joint.limit.swingZone > 0.0))
                 throw std::invalid_argument("a joint's zones need a width");
+            if (!(joint.limit.strength >= 0.0) || !(joint.limit.damping >= 0.0) || !std::isfinite(joint.limit.strength) ||
+                !std::isfinite(joint.limit.damping))
+                throw std::invalid_argument("a joint's limit needs a strength and damping that are not negative");
         }
         Impl::Muscles figure;
         for (PhysicalInstance *part : parts) {
@@ -1729,8 +1748,14 @@ namespace york::engine::physics {
     }
 
     void Simulation::setMusclesEnabled(const MusclesHandle handle, const bool enabled) {
-        if (const auto found = impl_->figures.find(handle.value); found != impl_->figures.end())
-            found->second.enabled = enabled;
+        const auto found = impl_->figures.find(handle.value);
+        if (found == impl_->figures.end()) return;
+        Impl::Muscles &figure = found->second;
+        // The motors would go on pulling as they were last told.
+        if (figure.enabled && !enabled)
+            for (std::size_t at = 0; at < figure.motors.size(); ++at)
+                if (figure.rig.joints[at].active) impl_->relax(figure, at);
+        figure.enabled = enabled;
     }
 
     const SimulationCosts &Simulation::costs() const noexcept { return impl_->costs; }

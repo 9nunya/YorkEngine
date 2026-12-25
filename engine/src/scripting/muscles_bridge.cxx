@@ -287,6 +287,8 @@ namespace york::engine::scripting::detail {
                           number(state, limit, "Strength"), number(state, limit, "Damping")};
             if (made.limit.lowerZone <= 0.0 || made.limit.upperZone <= 0.0 || made.limit.swingZone <= 0.0)
                 luaL_error(state, "Joints[%d].Limit: zones must have a width", at);
+            if (made.limit.strength < 0.0 || made.limit.damping < 0.0)
+                luaL_error(state, "Joints[%d].Limit: Strength and Damping must not be negative", at);
             made.active = false; // until it is first driven
             rig.joints.push_back(std::move(made));
             lua_settop(state, joints);
