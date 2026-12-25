@@ -1222,12 +1222,13 @@ namespace york::engine {
             if (clientMade->contains(&instance)) return {};   // the client's own: nobody else has it
             const auto role = netService->role();
             if (role == NetworkService::Role::Server) return {};
+            // Only a client's script can be refused below. Asked first: this runs for every
+            // write, and a game played alone then never has to follow what is replicated.
+            if (role != NetworkService::Role::Client && callerContext(L) != RunContext::Client) return {};
             if (!netService->isReplicated(instance) || netService->ownsInstance(instance)) return {};
             if (role == NetworkService::Role::Client)
                 return "strict net mode: this instance belongs to the server; a client may only change what it owns (see Net:SetNetworkOwner)";
-            if (callerContext(L) == RunContext::Client)
-                return "strict net mode: a client script may not change a server-owned instance; do it from a server script or send a Net event";
-            return {};
+            return "strict net mode: a client script may not change a server-owned instance; do it from a server script or send a Net event";
         }
         std::vector<std::string> loading;
         std::function<void(std::string_view)> printHandler;

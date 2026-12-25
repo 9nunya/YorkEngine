@@ -1142,6 +1142,12 @@ namespace york::engine {
             const std::string_view key{luaL_checkstring(state, 2)};
             switch (handle.family) {
                 case Family::Part:
+                    // What scripts moving bodies read most, every physics tick.
+                    if (key == "PFrame" || key == "WorldPFrame") {
+                        const auto *part = static_cast<const BasePart *>(instance);
+                        scripting::detail::pushPFrame(state, key == "PFrame" ? part->localPFrame() : part->worldPFrame());
+                        return 1;
+                    }
                     if (bridge.indexPart(state, *static_cast<BasePart *>(instance), key)) return 1;
                     break;
                 case Family::Vignette:
