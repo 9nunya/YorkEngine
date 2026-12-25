@@ -470,6 +470,69 @@ declare extern type RaycastResult with
     read Instance: YorkInstance?
 end
 
+-- A jointed figure whose muscles the engine works out itself, every physics tick, after
+-- PreSimulation. Each joint has two motors: `Muscle` pulls the child bone to a target rotation,
+-- led so that it settles there under the load, and `Zone` pushes back near the ends of `Limit`.
+-- Bones are numbered as listed, from 1. Rotations are of the child's joint frame in the
+-- parent's; the bend is about that frame's X axis (rad).
+export type MuscleBone = {
+    Part: YorkInstance,
+    Mass: number,
+    -- About the part's own X, Y and Z (kg m^2).
+    Inertia: Vector3,
+}
+export type MuscleLimit = {
+    Lower: number, Upper: number, LowerZone: number, UpperZone: number,
+    Swing: number, SwingZone: number,
+    -- N m at the end of a zone, and its damping there.
+    Strength: number, Damping: number,
+}
+export type MuscleJoint = {
+    Parent: number, Child: number,
+    -- MotorConstraints between the two parts.
+    Muscle: YorkInstance, Zone: YorkInstance,
+    ParentFrame: Quaternion, ChildFrame: Quaternion,
+    -- The joint, in the parent part's frame.
+    Anchor: Vector3,
+    -- The bones it carries, the child among them.
+    Carried: { number },
+    Limit: MuscleLimit,
+}
+export type MuscleRig = {
+    Bones: { MuscleBone },
+    Joints: { MuscleJoint },
+    Substep: number?, Softest: number?, LeadMost: number?,
+}
+-- What is asked of the joints. Every list has an entry for each joint, in order (false for
+-- none); a list left out leaves that as it was.
+export type MuscleAsks = {
+    Targets: { Quaternion }?,
+    Stiffness: { number }?,
+    Damping: { number }?,
+    -- 0..1: given way, softer but as well damped.
+    Yield: { number | boolean }?,
+    -- On the child bone (world, N m), in place of holding up what the joint carries.
+    Torques: { Vector3 | boolean }?,
+    Eased: { Vector3 | boolean }?,
+    -- Holds only its twist about upright.
+    Loose: { boolean }?,
+    -- A joint is left alone until it is made active.
+    Active: { boolean }?,
+    Compensate: boolean?,
+    Substep: number?,
+    Softest: number?,
+}
+declare extern type Muscles with
+    function Drive(self, asks: MuscleAsks): ()
+    -- The damping the joint's muscle had on the last tick.
+    function GetDamping(self, joint: number): number
+    -- What its motors were last told: stiffness, damping and target of the muscle, then of the zone.
+    function GetDrive(self, joint: number): (number, number, Quaternion, number, number, Quaternion)
+    function SetEnabled(self, enabled: boolean): ()
+    -- They last until this is called.
+    function Destroy(self): ()
+end
+
 declare extern type World extends YorkInstance with
     -- The runtime owns the World: it cannot be destroyed or reparented.
     read Destroy: nil
@@ -483,6 +546,7 @@ declare extern type World extends YorkInstance with
     function RaycastBatch(self, origins: { Vector3 }, direction: Vector3, maxDistance: number, ignored: (YorkInstance | number)?): { RaycastResult | boolean }
     -- Each part's local PFrame, in input order: the values reading `part.PFrame` one by one gives.
     function GetPartFrames(self, parts: { YorkInstance }): { PFrame }
+    function AddMuscles(self, rig: MuscleRig): Muscles
     -- Applies drive commands in order: entry {motor, stiffness, damping, target?} is
     -- motor:SetResponse then, when a target is given, motor:SetTarget(target).
     function SetMotorDrives(self, commands: { { any } }): ()

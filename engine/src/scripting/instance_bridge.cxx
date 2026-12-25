@@ -2,6 +2,7 @@
 #include "engine/scripting/detail/animation_bridge.hxx"
 #include "engine/scripting/detail/audio_bridge.hxx"
 #include "engine/scripting/detail/constraint_bridge.hxx"
+#include "engine/scripting/detail/muscles_bridge.hxx"
 #include "engine/scripting/detail/value_bridge.hxx"
 #include "engine/scripting/detail/run_service_bridge.hxx"
 #include "engine/scripting/detail/ui_bridge.hxx"
@@ -981,6 +982,13 @@ namespace york::engine {
         // World:RaycastBatch(origins, direction, maxDistance, ignored?) -> { RaycastResult | false }:
         // one ray per origin, same direction, results in input order. Each entry is
         // what Raycast would return for that origin (false for a miss).
+        static int addMuscles(lua_State *state) {
+            Impl &bridge = from(state);
+            requireInstance(state, 1);
+            if (!bridge.simulation) luaL_error(state, "physics simulation is unavailable");
+            return scripting::detail::addMuscles(state, *bridge.simulation);
+        }
+
         // World:GetPartFrames(parts): each part's local PFrame, in input order, from one call.
         static int getPartFrames(lua_State *state) {
             requireInstance(state, 1);
@@ -1306,7 +1314,7 @@ namespace york::engine {
             } else if (key == "CollisionGroup") {
                 auto *physical = asPhysical(*instance);
                 if (!physical) luaL_error(state, "Instance has no CollisionGroup");
-                lua_pushinteger(state, static_cast<lua_Integer>(physical->collisionGroup()));
+                lua_pushunsigned(state, physical->collisionGroup()); // not negative: it is given back to Raycast and GetContacts
             } else if (key == "CollisionCategory") {
                 auto *physical = asPhysical(*instance);
                 if (!physical) luaL_error(state, "Instance has no CollisionCategory");
@@ -1350,6 +1358,8 @@ namespace york::engine {
                 bridge.pushMethod(state, raycastBatch, "RaycastBatch");
             } else if (key == "GetPartFrames" && dynamic_cast<World *>(instance)) {
                 bridge.pushMethod(state, getPartFrames, "GetPartFrames");
+            } else if (key == "AddMuscles" && dynamic_cast<World *>(instance)) {
+                bridge.pushMethod(state, addMuscles, "AddMuscles");
             } else if (key == "SetMotorDrives" && dynamic_cast<World *>(instance)) {
                 bridge.pushMethod(state, setMotorDrives, "SetMotorDrives");
             } else if (key == "GetContacts" && dynamic_cast<World *>(instance)) {
@@ -1610,6 +1620,7 @@ namespace york::engine {
             });
 
             scripting::detail::installValues(state);
+            scripting::detail::installMuscles(state);
             lua_newtable(state);
             pushMethod(state, create, "Instance.new");
             lua_setfield(state, -2, "new");

@@ -14,6 +14,7 @@ namespace york::engine::scripting::detail {
         QuaternionUserdata = 2,
         PFrameUserdata = 3,
         Color3Userdata = 4,
+        MusclesUserdata = 5,
     };
 
     // Values are immutable userdata; no native Instance is owned by a value.

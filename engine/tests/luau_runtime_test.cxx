@@ -249,9 +249,84 @@ int main() {
                 end
                 assert(#world:GetContacts(nil, floor) == 3 and #world:GetContacts(0, 0) == 3 and #world:GetContacts(0, 99) == 0)
                 assert(#world:GetContacts(1e6, box) == 0, "the least impulse still counts")
+                local far = Instance.new("Part")
+                far.CollisionGroup = -1
+                assert(far.CollisionGroup == 4294967295 and #world:GetContacts(0, far.CollisionGroup) == 0)
                 assert(not pcall(function() world:GetContacts(0, -1) end) and not pcall(function() world:GetContacts(0, "box") end))
             )", "pile.luau");
             if (!asked.empty()) throw std::runtime_error(asked);
+        }
+        {
+            york::engine::World figureWorld;
+            york::engine::physics::Simulation figure{figureWorld, {.gravity = {0, 0, 0}}};
+            york::engine::LuauRuntime figureScripts{figureWorld, figure};
+            const std::string made = figureScripts.execute(R"(
+                local IDENTITY, ZERO = Quaternion.new(1, 0, 0, 0), Vector3.new(0, 0, 0)
+                local function part(name, at)
+                    local made = Instance.new("Part")
+                    made.Name, made.Position, made.BodyMode, made.Parent = name, at, "Dynamic", game.World
+                    made:SetMass(1)
+                    local joint = Instance.new("Attachment")
+                    joint.Parent = made
+                    return made, joint
+                end
+                local hips, a = part("Hips", ZERO)
+                local chest, b = part("Chest", Vector3.new(0, 3, 0))
+                local function motor(name)
+                    local made = Instance.new("MotorConstraint")
+                    made.Name, made.AttachmentA, made.AttachmentB = name, a, b
+                    made:SetLimits(0, 500)
+                    made.Parent = game.World
+                    return made
+                end
+                local muscle, zone = motor("Muscle"), motor("Zone")
+                local inertia = Vector3.new(0.2, 0.2, 0.2)
+                local function rig()
+                    return {
+                        Bones = { { Part = hips, Mass = 1, Inertia = inertia }, { Part = chest, Mass = 1, Inertia = inertia } },
+                        Joints = { { Parent = 1, Child = 2, Muscle = muscle, Zone = zone,
+                            ParentFrame = IDENTITY, ChildFrame = IDENTITY, Anchor = Vector3.new(0, 1, 0), Carried = { 2 },
+                            Limit = { Lower = -1, Upper = 1, LowerZone = 0.1, UpperZone = 0.1, Swing = 1, SwingZone = 0.1, Strength = 10, Damping = 1 } } },
+                    }
+                end
+                local function refused(change)
+                    local wrong = rig()
+                    change(wrong)
+                    assert(not pcall(function() game.World:AddMuscles(wrong) end), "a wrong rig is refused")
+                end
+                refused(function(r) r.Bones[1].Mass = 0 end)
+                refused(function(r) r.Bones[2].Part = 5 end)
+                refused(function(r) r.Joints[1].Child = 3 end)
+                refused(function(r) r.Joints[1].Zone = hips end)
+                refused(function(r) r.Joints[1].Limit.Swing = nil end)
+                refused(function(r) r.Joints[1].Carried = { 0 } end)
+                refused(function(r) r.Joints = nil end)
+                local muscles = game.World:AddMuscles(rig())
+                local bent = Quaternion.fromAxisAngle(Vector3.new(1, 0, 0), 0.4)
+                assert(not pcall(function() muscles:Drive({ Stiffness = {} }) end), "a joint without a stiffness")
+                assert(not pcall(function() muscles:Drive({ Targets = { 1 } }) end), "a target that is no rotation")
+                assert(not pcall(function() muscles:GetDamping(2) end) and not pcall(function() muscles:GetDrive(0) end))
+                muscles:Drive({ Targets = { bent }, Stiffness = { 200 }, Damping = { 12 }, Yield = { false }, Torques = { false },
+                    Eased = { false }, Loose = { false }, Active = { true } })
+                muscles:Drive({ Torques = { ZERO } }) -- the rest stays as it was
+                local ticks = 0
+                game:GetService("RunService").PostSimulation:Connect(function()
+                    ticks += 1
+                    if ticks == 400 then
+                        local turned = Quaternion.mul(Quaternion.conjugate(hips.PFrame.Rotation), chest.PFrame.Rotation)
+                        local off = Quaternion.log(Quaternion.mul(turned, Quaternion.conjugate(bent)))
+                        local stiffness, damping, _, zoneStiffness = muscles:GetDrive(1)
+                        game.World.Name = if vector.magnitude(off) < 0.02 and stiffness == 200 and damping > 0
+                            and muscles:GetDamping(1) > 0 and zoneStiffness == 0 then "reached" else "missed by " .. vector.magnitude(off)
+                        muscles:Destroy()
+                        muscles:Destroy()
+                        if pcall(function() muscles:Drive({}) end) then game.World.Name = "driven after Destroy" end
+                    end
+                end)
+            )", "muscles.luau");
+            if (!made.empty()) throw std::runtime_error(made);
+            for (int i = 0; i < 402; ++i) figure.step();
+            if (figureWorld.name() != "reached") throw std::runtime_error("muscles from a script: " + figureWorld.name());
         }
         const std::string methodResult = bridge.execute(R"(
             -- Methods are remembered per class: the right one for each class and name, whatever
