@@ -7,7 +7,7 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 project(YorkEngine
-  VERSION 0.0.3
+  VERSION 0.0.4
   LANGUAGES CXX)
 
 # dep setup
