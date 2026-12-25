@@ -2964,6 +2964,12 @@ namespace york::render {
         frame.jittered = true;
     }
 
+    void Renderer::waitForFrameSlot() const {
+        // A result other than success is drawFrame's to report: it waits again.
+        if (!inFlightFences_.empty())
+            (void)device_.getDevice().waitForFences(*inFlightFences_[currentFrame_], true, UINT64_MAX);
+    }
+
     void Renderer::drawFrame(const VisualAssets &assets, const RenderFrame &input) {
         const bool windowless = device_.isHeadless();
         if (windowless && (!viewportExtent_ || viewportExtent_->width == 0 || viewportExtent_->height == 0))

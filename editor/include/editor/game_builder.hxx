@@ -22,7 +22,8 @@ namespace york::editor {
     // pack (Contents/Resources/game.ypak, kept out of the signed binary),
     // every non-system dylib relinked into the bundle, the Vulkan loader and
     // MoltenVK with an ICD manifest, Info.plist, and an ad-hoc signature.
-    // Other platforms: a single executable with the pack appended to it.
+    // Other platforms: a single executable with the pack appended to it; on
+    // Windows a large pack lies beside it instead, as <Name>.ypak.
     //
     // The build fails on any Luau or shader error before writing anything,
     // then launches the result once with --check to prove it starts.
@@ -59,7 +60,7 @@ namespace york::editor {
                                                       const std::filesystem::path &player,
                                                       const std::filesystem::path &outputFolder);
         bool starts(const std::filesystem::path &binary);
-        bool fitsWindows(std::uint64_t bytes);
+        void addWindowsData(const engine::pack::GamePack &pack, const std::filesystem::path &product, std::uint64_t seed);
         bool fail(const std::string &message);
 
         const engine::Project &project_;

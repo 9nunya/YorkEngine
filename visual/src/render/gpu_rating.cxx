@@ -152,19 +152,27 @@ namespace york::render {
             return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - begin).count();
         };
 
-        // An idle GPU starts out slow: keep it busy until it runs no faster,
-        // but never for long. The short run's time is taken off the long one's,
+        // An idle GPU starts out slow, a laptop's by five times and for half a
+        // second or more: keep it busy until it has run no faster for a while.
+        // The short run's time is taken off the long one's,
         // which leaves out what every submission costs.
         const auto begin = std::chrono::steady_clock::now();
         const auto spent = [&] {
             return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - begin).count();
         };
+        const double least = rating.integrated ? 60.0 : 700.0, most = rating.integrated ? 150.0 : 1500.0;
+        const double settled = rating.integrated ? 0.0 : 300.0;
         double best = std::numeric_limits<double>::infinity();
-        for (int round = 0; round < 12 && (round < 3 || spent() < 60.0) && spent() < 150.0; ++round) {
+        double improvedAt = 0.0;
+        for (int round = 0; (round < 3 || spent() < least || spent() - improvedAt < settled) && spent() < most; ++round) {
             const double shorter = run(2);
             const double longer = run(10);
-            if (longer > shorter)
-                best = std::min(best, (longer - shorter) / 8.0);
+            if (longer <= shorter)
+                continue;
+            const double pass = (longer - shorter) / 8.0;
+            if (pass < best * 0.95)
+                improvedAt = spent();
+            best = std::min(best, pass);
         }
         rating.passMs = std::isfinite(best) ? best : 0.0;
         return rating;

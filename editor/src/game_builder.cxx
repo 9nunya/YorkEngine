@@ -436,18 +436,21 @@ namespace york::editor {
         return products.empty() ? std::nullopt : std::optional{products.front()};
     }
 
-    // Windows does not start a larger program, and does not say why.
-    bool GameBuilder::fitsWindows(const std::uint64_t bytes) {
-        constexpr std::uint64_t kLargest = 0xFFFF'FFFFull;
-        if (bytes <= kLargest)
-            return true;
-        const auto gigabytes = [](const std::uint64_t size) {
-            std::ostringstream text;
-            text << std::fixed << std::setprecision(1) << static_cast<double>(size) / 1.0e9;
-            return text.str();
-        };
-        return fail("The game would be " + gigabytes(bytes) + " GB, and Windows cannot run a program over 4.3 GB. "
-                    "Make its models, textures or sounds smaller, or keep unused files out of the asset folders.");
+    // Windows reads a program it does not know all the way through, for viruses,
+    // before it starts it: 40 s for one of 1.7 GB. It does not start one over 4 GB
+    // at all. So only a small game is one file there; the data of any other lies
+    // beside it, under the same name.
+    void GameBuilder::addWindowsData(const engine::pack::GamePack &pack, const fs::path &product, const std::uint64_t seed) {
+        constexpr std::uint64_t kLargestInside = 64ull * 1024 * 1024;
+        const fs::path data = fs::path{product}.replace_extension(".ypak");
+        if (pack.tailSize() > kLargestInside) {
+            pack.writeTo(data, seed);
+            log_.info(LogSource::Build, "Its data is in " + data.filename().string() + ": keep the two files together");
+            return;
+        }
+        std::error_code error;
+        fs::remove(data, error);   // of an earlier, larger build
+        pack.appendTo(product, seed);
     }
 
     // The game around a self-contained player, whatever this machine runs.
@@ -460,9 +463,6 @@ namespace york::editor {
         std::random_device entropy;
         const std::uint64_t seed = (static_cast<std::uint64_t>(entropy()) << 32) ^ entropy() ^ 0x59'4F'52'4B'01ull;
         const std::string program = readBinary(player / (windows ? "york-player.exe" : "york-player"));
-
-        if (windows && !fitsWindows(program.size() + pack.tailSize()))
-            return std::nullopt;
 
         std::map<std::string, ProductFile> files;
         if (mac) {
@@ -501,7 +501,9 @@ namespace york::editor {
             stream.close();
             if (!stream)
                 throw std::runtime_error("cannot write " + target.string());
-            if (!mac)
+            if (windows)
+                addWindowsData(pack, target, seed);
+            else if (!mac)
                 pack.appendTo(target, seed);
             if (file.executable)
                 fs::permissions(target, fs::perms::owner_exec | fs::perms::group_exec | fs::perms::others_exec,
@@ -607,7 +609,7 @@ namespace york::editor {
             const fs::path product = destination;
             const fs::path checkBinary = destination / "Contents" / "MacOS" / executable;
 #else
-            // Single file: the pack is appended to a private copy of the player.
+            // The pack is appended to a private copy of the player.
             const fs::path product = outputFolder /
 #if defined(_WIN32)
                 (executable + ".exe");
@@ -615,10 +617,6 @@ namespace york::editor {
                 executable;
 #endif
             std::error_code error;
-#if defined(_WIN32)
-            if (!fitsWindows(fs::file_size(runtime) + pack.tailSize()))
-                return std::nullopt;
-#endif
             fs::create_directories(outputFolder, error);
             fs::copy_file(runtime, product, fs::copy_options::overwrite_existing, error);
             if (error) {
@@ -626,8 +624,8 @@ namespace york::editor {
                 return std::nullopt;
             }
             fs::permissions(product, fs::perms::owner_exec | fs::perms::owner_write, fs::perm_options::add, error);
-            pack.appendTo(product, seed);
 #if defined(_WIN32)
+            addWindowsData(pack, product, seed);
             // A runtime linked against DLLs (a vcpkg dynamic triplet copies
             // them beside york-player.exe) needs them beside the game too.
             for (const auto &entry : fs::directory_iterator(runtime.parent_path(), error)) {
@@ -640,6 +638,8 @@ namespace york::editor {
                     return std::nullopt;
                 }
             }
+#else
+            pack.appendTo(product, seed);
 #endif
             const fs::path checkBinary = product;
 #endif

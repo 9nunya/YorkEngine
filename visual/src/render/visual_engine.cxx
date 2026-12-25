@@ -120,6 +120,11 @@ namespace york::render {
         renderer_.drawFrame(assets_, frame);
     }
 
+    void VisualEngine::waitForFrameSlot() const {
+        if (initialized_)
+            renderer_.waitForFrameSlot();
+    }
+
     void VisualEngine::stepLiquid(const fluid::LiquidFrame &frame) {
         if (!initialized_)
             throw std::logic_error("initialize VisualEngine before stepping its liquid");

@@ -108,6 +108,8 @@ namespace york::render {
 
         // Acquires an image, submits the draw and presents it.
         void drawFrame(const VisualAssets &assets, const RenderFrame &frame);
+        // Waits until the GPU has room for another frame, as drawFrame would.
+        void waitForFrameSlot() const;
 
         // ---- The GPU liquid (fluid::LiquidWorld, made on first use) -------
         // Queues a frame's liquid commands (RenderFrame::liquid); call for

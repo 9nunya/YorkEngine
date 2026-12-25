@@ -61,6 +61,9 @@ namespace york::render {
         // that serialises loadSceneData against renderFrame.
         void swapMaterialResources(MaterialId a, MaterialId b) { assets_.swapMaterialResources(a, b); }
         void renderFrame(const RenderFrame &frame);
+        // Until the GPU has room for another frame. Input read after this is not
+        // kept waiting for it. Safe from the thread that calls renderFrame.
+        void waitForFrameSlot() const;
         // The GPU liquid (Renderer::stepLiquid and takeLiquidResults).
         void stepLiquid(const fluid::LiquidFrame &frame);
         [[nodiscard]] std::vector<fluid::LiquidResult> takeLiquidResults() { return renderer_.takeLiquidResults(); }

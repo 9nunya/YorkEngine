@@ -11,8 +11,11 @@
 
 namespace york::engine {
     namespace {
-        // The last rating of this machine's GPU, kept between runs so only the
-        // first one measures and a preset never flips by a hair.
+        // The best rating of this machine's GPU so far, kept between runs. Only the
+        // first few measure: one alone may have found the machine busy, hot or
+        // on battery, and would hold it to a low preset for good.
+        constexpr int kMeasuredRuns = 3;
+
         std::filesystem::path gpuRatingFile() {
 #if defined(_WIN32)
             const char *local = std::getenv("LOCALAPPDATA");
@@ -24,7 +27,7 @@ namespace york::engine {
             const std::filesystem::path home = platform::homeDirectory();
             const std::filesystem::path base = home.empty() ? home : home / ".cache";
 #endif
-            return base.empty() ? base : base / "YorkEngine" / "gpu_rating_1.txt";
+            return base.empty() ? base : base / "YorkEngine" / "gpu_rating_2.txt";
         }
     }
 
@@ -32,20 +35,28 @@ namespace york::engine {
         render::GpuRating rating = visual.describeGpu();
         const std::filesystem::path file = gpuRatingFile();
         std::error_code error;
+        double known = 0.0;
+        int runs = 0;
         if (!file.empty()) {
             std::ifstream in{file};
             std::string device;
-            double passMs = 0.0;
-            if (std::getline(in, device) && in >> passMs && device == rating.device && passMs > 0.0) {
-                rating.passMs = passMs;
-                return rating;
+            if (!(std::getline(in, device) && in >> known >> runs && device == rating.device && known > 0.0)) {
+                known = 0.0;
+                runs = 0;
             }
         }
-        rating = visual.rateGpu();
-        if (!file.empty() && rating.passMs > 0.0) {
+        if (runs < kMeasuredRuns) {
+            rating = visual.rateGpu();
+            ++runs;
+        }
+        const double measured = rating.passMs;
+        // A hair faster is no reason for another preset.
+        if (known > 0.0 && (measured <= 0.0 || measured > known * 0.9))
+            rating.passMs = known;
+        if (!file.empty() && rating.passMs > 0.0 && measured > 0.0) {
             std::filesystem::create_directories(file.parent_path(), error);
             if (!error)
-                std::ofstream{file} << rating.device << '\n' << rating.passMs << '\n';
+                std::ofstream{file} << rating.device << '\n' << rating.passMs << ' ' << runs << '\n';
         }
         return rating;
     }

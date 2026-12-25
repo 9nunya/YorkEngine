@@ -1,8 +1,11 @@
 #include "render/atmosphere.hxx"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstring>
+#include <functional>
+#include <thread>
 #include <vector>
 
 #include <glm/glm.hpp>
@@ -43,26 +46,52 @@ namespace york::render {
             return ((c % period) + period) % period;
         }
 
-        // Distance to the nearest feature point, one per cell, wrapping
-        // every `cells` cells so the volume tiles.
-        [[nodiscard]] float worley(const glm::vec3 p01, const int cells, const uint32_t seed) {
-            const glm::vec3 p = p01 * static_cast<float>(cells);
-            const glm::ivec3 base{glm::floor(p)};
-            float nearest = 10.0f;
-            for (int z = -1; z <= 1; ++z)
-                for (int y = -1; y <= 1; ++y)
-                    for (int x = -1; x <= 1; ++x) {
-                        const glm::ivec3 cell = base + glm::ivec3{x, y, z};
-                        const glm::vec3 feature = glm::vec3{cell} + randomPoint(wrap(cell, cells), seed);
-                        nearest = std::min(nearest, glm::distance(p, feature));
-                    }
-            return std::clamp(nearest, 0.0f, 1.0f);
-        }
+        // One feature point per cell, wrapping every `cells` cells so the volume
+        // tiles. Kept in a table: a volume asks for each of them thousands of times.
+        class Worley {
+        public:
+            Worley(const int cells, const uint32_t seed) : cells_{cells} {
+                points_.reserve(static_cast<std::size_t>(cells) * cells * cells);
+                for (int z = 0; z < cells; ++z)
+                    for (int y = 0; y < cells; ++y)
+                        for (int x = 0; x < cells; ++x)
+                            points_.push_back(randomPoint({x, y, z}, seed));
+            }
 
-        [[nodiscard]] float worleyFbm(const glm::vec3 p, const int cells, const uint32_t seed) {
-            return 1.0f - (worley(p, cells, seed) * 0.625f + worley(p, cells * 2, seed + 1) * 0.25f +
-                           worley(p, cells * 4, seed + 2) * 0.125f);
-        }
+            // Distance from p01 (each axis 0..1) to the nearest one.
+            [[nodiscard]] float operator()(const glm::vec3 p01) const {
+                const glm::vec3 p = p01 * static_cast<float>(cells_);
+                const glm::ivec3 base{glm::floor(p)};
+                float nearest = 100.0f;
+                for (int z = base.z - 1; z <= base.z + 1; ++z)
+                    for (int y = base.y - 1; y <= base.y + 1; ++y)
+                        for (int x = base.x - 1; x <= base.x + 1; ++x) {
+                            const glm::vec3 away = glm::vec3{glm::ivec3{x, y, z}} +
+                                points_[(static_cast<std::size_t>(inside(z)) * cells_ + inside(y)) * cells_ + inside(x)] - p;
+                            nearest = std::min(nearest, glm::dot(away, away));
+                        }
+                return std::clamp(std::sqrt(nearest), 0.0f, 1.0f);
+            }
+
+        private:
+            [[nodiscard]] int inside(const int c) const { return c < 0 ? c + cells_ : c >= cells_ ? c - cells_ : c; }
+
+            int cells_;
+            std::vector<glm::vec3> points_;
+        };
+
+        class WorleyFbm {
+        public:
+            WorleyFbm(const int cells, const uint32_t seed)
+                : coarse_{cells, seed}, middle_{cells * 2, seed + 1}, fine_{cells * 4, seed + 2} {}
+
+            [[nodiscard]] float operator()(const glm::vec3 p) const {
+                return 1.0f - (coarse_(p) * 0.625f + middle_(p) * 0.25f + fine_(p) * 0.125f);
+            }
+
+        private:
+            Worley coarse_, middle_, fine_;
+        };
 
         [[nodiscard]] float gradientDot(const glm::ivec3 c, const glm::vec3 offset, const int period) {
             static constexpr glm::vec3 gradients[12]{
@@ -91,10 +120,32 @@ namespace york::render {
             return static_cast<uint8_t>(std::clamp(value, 0.0f, 1.0f) * 255.0f + 0.5f);
         }
 
+        // Calls slice(z) for every z below `size`, on a few threads.
+        void forEachSlice(const uint32_t size, const std::function<void(uint32_t)> &slice) {
+            std::atomic<uint32_t> next{0};
+            const auto work = [&] {
+                for (uint32_t z = next++; z < size; z = next++)
+                    slice(z);
+            };
+            std::vector<std::thread> threads;
+            const unsigned helpers = std::clamp(std::thread::hardware_concurrency() / 2, 1u, 4u) - 1;
+            threads.reserve(helpers);
+            try {
+                for (unsigned i = 0; i < helpers; ++i)
+                    threads.emplace_back(work);
+            } catch (...) {
+                // Those there are do the rest.
+            }
+            work();
+            for (std::thread &thread : threads)
+                thread.join();
+        }
+
         // R: Perlin-Worley (billowy base shape), GBA: Worley FBM at three scales.
         [[nodiscard]] std::vector<uint8_t> shapeVolume() {
             std::vector<uint8_t> texels(kShapeSize * kShapeSize * kShapeSize * 4);
-            for (uint32_t z = 0; z < kShapeSize; ++z)
+            const WorleyFbm at4{4, 11U}, at8{8, 23U}, at16{16, 37U};
+            forEachSlice(kShapeSize, [&](const uint32_t z) {
                 for (uint32_t y = 0; y < kShapeSize; ++y)
                     for (uint32_t x = 0; x < kShapeSize; ++x) {
                         const glm::vec3 p = (glm::vec3{x, y, z} + 0.5f) / static_cast<float>(kShapeSize);
@@ -107,9 +158,9 @@ namespace york::render {
                             amplitude *= 0.5f;
                         }
                         perlinFbm = perlinFbm / total * 0.5f + 0.5f;
-                        const float w4 = worleyFbm(p, 4, 11U);
-                        const float w8 = worleyFbm(p, 8, 23U);
-                        const float w16 = worleyFbm(p, 16, 37U);
+                        const float w4 = at4(p);
+                        const float w8 = at8(p);
+                        const float w16 = at16(p);
                         // Perlin remapped by Worley: rounded, connected billows.
                         const float perlinWorley = std::clamp((perlinFbm - (w4 - 1.0f)) / (2.0f - w4), 0.0f, 1.0f);
                         const std::size_t at = ((z * kShapeSize + y) * kShapeSize + x) * 4;
@@ -118,21 +169,24 @@ namespace york::render {
                         texels[at + 2] = unorm(w8);
                         texels[at + 3] = unorm(w16);
                     }
+            });
             return texels;
         }
 
         [[nodiscard]] std::vector<uint8_t> detailVolume() {
             std::vector<uint8_t> texels(kDetailSize * kDetailSize * kDetailSize * 4);
-            for (uint32_t z = 0; z < kDetailSize; ++z)
+            const WorleyFbm at2{2, 51U}, at4{4, 67U}, at8{8, 79U};
+            forEachSlice(kDetailSize, [&](const uint32_t z) {
                 for (uint32_t y = 0; y < kDetailSize; ++y)
                     for (uint32_t x = 0; x < kDetailSize; ++x) {
                         const glm::vec3 p = (glm::vec3{x, y, z} + 0.5f) / static_cast<float>(kDetailSize);
                         const std::size_t at = ((z * kDetailSize + y) * kDetailSize + x) * 4;
-                        texels[at + 0] = unorm(worleyFbm(p, 2, 51U));
-                        texels[at + 1] = unorm(worleyFbm(p, 4, 67U));
-                        texels[at + 2] = unorm(worleyFbm(p, 8, 79U));
+                        texels[at + 0] = unorm(at2(p));
+                        texels[at + 1] = unorm(at4(p));
+                        texels[at + 2] = unorm(at8(p));
                         texels[at + 3] = 255;
                     }
+            });
             return texels;
         }
 
@@ -369,7 +423,7 @@ namespace york::render {
     }
 
     void Atmosphere::createNoise() {
-        // Generated once per process; a few hundred milliseconds of CPU.
+        // Generated once per process; some tens of milliseconds.
         static const std::vector<uint8_t> shape = shapeVolume();
         static const std::vector<uint8_t> detail = detailVolume();
         uploadVolume(shapeNoise_, kShapeSize, shape);

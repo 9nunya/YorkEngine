@@ -24,7 +24,7 @@ namespace york::render {
 
     // Reads the device's description only.
     [[nodiscard]] GpuRating describeGpu(const Device &device);
-    // Runs the pass a few dozen times (30 to 150 ms) and waits for it. Call
+    // Runs the pass a few dozen times (60 to 150 ms, up to 1.5 s on a graphics card) and waits for it. Call
     // on the render thread between frames.
     [[nodiscard]] GpuRating rateGpu(const Device &device, const RenderPipeline &pipeline);
 }

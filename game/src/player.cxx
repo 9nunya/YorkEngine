@@ -8,7 +8,19 @@
 #include <optional>
 #include <stdexcept>
 #include <string_view>
+#include <string>
 #include <system_error>
+#include <vector>
+
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
 
 #include "platform/boot_timeline.hxx"
 #include "engine/core/engine.hxx"
@@ -118,10 +130,30 @@ int main(int argc, char **argv) {
                 loaded = york::engine::pack::GamePack::readFrom(candidate);
         }
         if (!loaded) {
-            // Single-file build: the pack is appended to this executable.
+            // Single-file build: the pack is appended to this executable. A large
+            // Windows game has it beside itself, under its own name.
             const fs::path self = york::engine::platform::executablePath();
             if (!self.empty())
                 loaded = york::engine::pack::GamePack::readFrom(self);
+#if defined(_WIN32)
+            if (!loaded && !self.empty()) {
+                loaded = york::engine::pack::GamePack::readFrom(fs::path{self}.replace_extension(".ypak"));
+                // The program was renamed: the only data there is.
+                std::vector<fs::path> others;
+                if (!loaded)
+                    for (const auto &entry : fs::directory_iterator(self.parent_path(), error))
+                        if (entry.path().extension() == ".ypak")
+                            others.push_back(entry.path());
+                if (others.size() == 1)
+                    loaded = york::engine::pack::GamePack::readFrom(others.front());
+                if (!loaded && argc == 1 && !fs::is_regular_file(manifest, error)) {
+                    const std::wstring name = self.stem().wstring();
+                    MessageBoxW(nullptr, (name + L".ypak, the game's data, is missing. Keep it in the same folder as " +
+                                          name + L".exe.").c_str(), name.c_str(), MB_OK | MB_ICONERROR);
+                    return 1;
+                }
+            }
+#endif
         }
 
         if (loaded) {

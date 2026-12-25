@@ -73,6 +73,8 @@ namespace york::engine {
             [[nodiscard]] bool enabled() const { return enabled_; }
 
             void add(const Section section, const double ms) { sections_[section] += ms; }
+            // From reading the input to the GPU being done with the frame it shaped.
+            void addInputDelay(const double ms) { inputDelayMs_ += ms; }
 
             void endFrame(const double frameMs) {
                 static constexpr const char *kNames[kSections] = {
@@ -106,7 +108,8 @@ namespace york::engine {
                              pct(0.99), sorted.back());
                 for (int i = 0; i < kSections; ++i)
                     std::fprintf(stderr, " %s %.2f", kNames[i], sections_[i] / n);
-                std::fprintf(stderr, "\n");
+                std::fprintf(stderr, " | input to picture %.1f\n", inputDelayMs_ / n);
+                inputDelayMs_ = 0.0;
                 sections_.fill(0.0);
                 before_.fill(0.0);
                 frameMs_.clear();
@@ -122,7 +125,7 @@ namespace york::engine {
             }
 
             bool enabled_;
-            double spikeMs_{0.0};
+            double spikeMs_{0.0}, inputDelayMs_{0.0};
             std::uint64_t frame_{0};
             std::array<double, kSections> sections_{}, before_{};
             std::chrono::steady_clock::time_point lastFrame_{std::chrono::steady_clock::now()};
@@ -1897,7 +1900,20 @@ namespace york::engine {
         bool haveSnapshot = false;
         int gatherSlot = 0;
         int framesRun = 0;
+        // When the input of the last few frames was read, the newest first.
+        std::array<std::chrono::steady_clock::time_point, 4> inputRead;
+        inputRead.fill(previous);
         while (!quitRequested() && (frameLimit_ <= 0 || framesRun++ < frameLimit_)) {
+            // Wait for the GPU before reading the input, not after: what the player
+            // did meanwhile is then in this frame instead of the next one.
+            if (haveSnapshot) {
+                const CpuSection timed{CpuFrameProfiler::Submit};
+                visualEngine_->waitForFrameSlot();
+                // The slot was last used two turns ago, for the frame before that.
+                if (CpuFrameProfiler::instance().enabled())
+                    CpuFrameProfiler::instance().addInputDelay(std::chrono::duration<double, std::milli>(
+                        std::chrono::steady_clock::now() - inputRead[2]).count());
+            }
             {
                 const CpuSection timed{CpuFrameProfiler::Poll};
                 // All GLFW and window-system work stays on the main thread here.
@@ -1915,6 +1931,8 @@ namespace york::engine {
             previous = now;
 
             // Input is sampled on the main thread, before the job that reads it.
+            std::shift_right(inputRead.begin(), inputRead.end(), 1);
+            inputRead[0] = now;
             if (auto *input = getService<InputService>()) input->update(deltaSeconds);
 
             // Simulate frame k on the worker; render the previous snapshot now.
