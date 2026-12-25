@@ -77,12 +77,14 @@ namespace york::engine::scripting::detail {
 
         int quaternionIndex(lua_State *state) {
             const glm::quat value = checkQuaternion(state, 1);
-            const std::string_view key{luaL_checkstring(state, 2)};
-            if (key == "W") lua_pushnumber(state, value.w);
-            else if (key == "X") lua_pushnumber(state, value.x);
-            else if (key == "Y") lua_pushnumber(state, value.y);
-            else if (key == "Z") lua_pushnumber(state, value.z);
-            else luaL_error(state, "unknown Quaternion property");
+            const char *key = luaL_checkstring(state, 2);
+            switch (key[0] != '\0' && key[1] == '\0' ? key[0] : '\0') {
+                case 'W': lua_pushnumber(state, value.w); break;
+                case 'X': lua_pushnumber(state, value.x); break;
+                case 'Y': lua_pushnumber(state, value.y); break;
+                case 'Z': lua_pushnumber(state, value.z); break;
+                default: luaL_error(state, "unknown Quaternion property");
+            }
             return 1;
         }
 
@@ -155,6 +157,42 @@ namespace york::engine::scripting::detail {
             return 1;
         }
 
+        // What a script would write with the components, in one call: characters
+        // do these thousands of times a tick. A Quaternion is always unit length.
+        int quaternionConjugate(lua_State *state) {
+            pushQuaternion(state, checkedQuaternion(state, glm::conjugate(checkQuaternion(state, 1))));
+            return 1;
+        }
+
+        int quaternionNormalize(lua_State *state) {
+            pushQuaternion(state, checkedQuaternion(state, checkQuaternion(state, 1)));
+            return 1;
+        }
+
+        int quaternionRotate(lua_State *state) {
+            const glm::quat q = checkQuaternion(state, 1);
+            const glm::vec3 v = checkVector(state, 2);
+            const glm::vec3 axis{q.x, q.y, q.z};
+            pushVector(state, v + glm::cross(axis, glm::cross(axis, v) + v * q.w) * 2.0f);
+            return 1;
+        }
+
+        int quaternionDot(lua_State *state) {
+            const glm::dquat a{checkQuaternion(state, 1)}, b{checkQuaternion(state, 2)};
+            lua_pushnumber(state, a.w * b.w + a.x * b.x + a.y * b.y + a.z * b.z);
+            return 1;
+        }
+
+        // Axis times angle (radians) of the short way round.
+        int quaternionLog(lua_State *state) {
+            glm::dquat q{checkQuaternion(state, 1)};
+            if (q.w < 0.0) q = -q;
+            const double s = std::sqrt(q.x * q.x + q.y * q.y + q.z * q.z);
+            const double k = s < 1e-9 ? 0.0 : 2.0 * std::atan2(s, q.w) / s;
+            pushVector(state, glm::vec3{glm::dvec3{q.x, q.y, q.z} * k});
+            return 1;
+        }
+
         int quaternionLookAt(lua_State *state) {
             // The camera looks down local -Z, matching glm::quatLookAtRH and the
             // renderer's view convention.
@@ -224,6 +262,16 @@ namespace york::engine::scripting::detail {
         lua_setfield(state, -2, "alignY");
         lua_pushcfunction(state, quaternionMul, "Quaternion.mul");
         lua_setfield(state, -2, "mul");
+        lua_pushcfunction(state, quaternionConjugate, "Quaternion.conjugate");
+        lua_setfield(state, -2, "conjugate");
+        lua_pushcfunction(state, quaternionNormalize, "Quaternion.normalize");
+        lua_setfield(state, -2, "normalize");
+        lua_pushcfunction(state, quaternionRotate, "Quaternion.rotate");
+        lua_setfield(state, -2, "rotate");
+        lua_pushcfunction(state, quaternionDot, "Quaternion.dot");
+        lua_setfield(state, -2, "dot");
+        lua_pushcfunction(state, quaternionLog, "Quaternion.log");
+        lua_setfield(state, -2, "log");
         lua_pushcfunction(state, quaternionLookAt, "Quaternion.lookAt");
         lua_setfield(state, -2, "lookAt");
         lua_pop(state, 1);

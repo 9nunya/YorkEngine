@@ -1426,6 +1426,11 @@ declare Quaternion: {
     read fromAxisAngle: (axis: Vector3, angle: number) -> Quaternion,
     read alignY: (direction: Vector3) -> Quaternion,
     read mul: (a: Quaternion, b: Quaternion) -> Quaternion,
+    read conjugate: (q: Quaternion) -> Quaternion,
+    read normalize: (q: Quaternion) -> Quaternion,
+    read rotate: (q: Quaternion, v: Vector3) -> Vector3,
+    read dot: (a: Quaternion, b: Quaternion) -> number,
+    read log: (q: Quaternion) -> Vector3,
     read lookAt: (forward: Vector3, up: Vector3) -> Quaternion,
 }
 declare PFrame: { read new: (position: Vector3?, rotation: Quaternion?) -> PFrame }

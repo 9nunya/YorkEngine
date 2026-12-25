@@ -97,6 +97,26 @@ int main() {
             local rotation = Quaternion.new(2, 0, 0, 0)
             assert(rotation.W == 1 and rotation.X == 0)
             assert(not pcall(function() Quaternion.new(0, 0, 0, 0) end))
+            local function near(a, b) assert(math.abs(a - b) < 1e-5, a .. " is not " .. b) end
+            local function nearQ(q, w, x, y, z) near(q.W, w) near(q.X, x) near(q.Y, y) near(q.Z, z) end
+            local function nearV(v, x, y, z) near(v.x, x) near(v.y, y) near(v.z, z) end
+            local function one() return math.random() * 2 - 1 end
+            for _ = 1, 200 do
+                local q, r = Quaternion.new(one(), one(), one(), 1), Quaternion.new(one(), 1, one(), one())
+                local v = Vector3.new(one(), one(), one())
+                nearQ(Quaternion.conjugate(q), q.W, -q.X, -q.Y, -q.Z)
+                nearQ(Quaternion.normalize(q), q.W, q.X, q.Y, q.Z)
+                near(Quaternion.dot(q, r), q.W * r.W + q.X * r.X + q.Y * r.Y + q.Z * r.Z)
+                local axis = Vector3.new(q.X, q.Y, q.Z)
+                local turned = v + vector.cross(axis, vector.cross(axis, v) + v * q.W) * 2
+                nearV(Quaternion.rotate(q, v), turned.x, turned.y, turned.z)
+                local angle = one() * 3
+                local about = vector.normalize(Vector3.new(one(), one(), 1.5))
+                local back = Quaternion.log(Quaternion.fromAxisAngle(about, angle))
+                nearV(back, about.x * angle, about.y * angle, about.z * angle)
+            end
+            nearV(Quaternion.log(Quaternion.new(1, 0, 0, 0)), 0, 0, 0)
+            assert(not pcall(function() return Quaternion.new(1, 0, 0, 0).XY end))
             assert(not pcall(function() rotation.W = 0 end))
             part.PFrame = PFrame.new(Vector3.new(0, -0.5, 0), rotation)
             assert(part.PFrame.Position == Vector3.new(0, -0.5, 0))
