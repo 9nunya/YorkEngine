@@ -44,9 +44,37 @@ namespace {
     }
 }
 
+namespace {
+    // "Auto" gives way while the game runs slower than life; a choice never does.
+    void testPresetPace() {
+        using york::engine::GraphicsService;
+        const auto play = [](GraphicsService &graphics, const double seconds, const double droppedShare) {
+            int changes = 0;
+            for (double at = 0.0; at < seconds; at += 0.03) changes += graphics.notePace(0.03, 0.03 * droppedShare);
+            return changes;
+        };
+        GraphicsService graphics;
+        graphics.setDetectedPreset({"High", 2.1f});
+        check(graphics.applyPreset("Auto"), "Auto was refused");
+        check(play(graphics, 60.0, 0.0) == 0 && play(graphics, 60.0, 0.1) == 0, "a game that keeps up lost quality");
+        check(play(graphics, 3.5, 0.7) == 0, "one slow moment lowered the quality");
+        check(play(graphics, 60.0, 0.0) == 0, "a slow moment long past was held against it");
+        for (int i = 0; i < 40; ++i) check(!graphics.notePace(1.5, 1.4), "loading lowered the quality");
+        check(play(graphics, 13.0, 0.7) == 1 && graphics.settings().preset != "High", "it stayed slow on High");
+        check(graphics.settings().shadowResolution == GraphicsService::presetSettings("Medium")->shadowResolution &&
+              graphics.settings().pixelBudget < 2.0f && !graphics.settings().reflections, "High did not give way to Medium");
+        check(play(graphics, 60.0, 0.7) == 1, "Medium should give way to Low, and Low to nothing");
+        check(graphics.applyPreset("Auto") && !graphics.settings().bloom == !GraphicsService::presetSettings("Low")->bloom &&
+              graphics.settings().shadowResolution == GraphicsService::presetSettings("Low")->shadowResolution, "Auto forgot what it learned");
+        check(graphics.applyPreset("High") && play(graphics, 60.0, 0.9) == 0 && graphics.settings().preset == "High",
+              "a preset someone chose was changed");
+    }
+}
+
 int main() {
     try {
         testPresetPicking();
+        testPresetPace();
         using namespace york::engine;
         Engine engine{EngineConfig{.windowVisible = false, .headless = true, .headlessTickRate = 240.0}};
         engine.initialize();

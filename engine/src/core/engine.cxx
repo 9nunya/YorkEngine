@@ -1906,6 +1906,7 @@ namespace york::engine {
         bool haveSnapshot = false;
         int gatherSlot = 0;
         int framesRun = 0;
+        double droppedBefore = simulation_.timeDropped();
         // When the input of the last few frames was read, the newest first.
         std::array<std::chrono::steady_clock::time_point, 4> inputRead;
         inputRead.fill(previous);
@@ -1972,6 +1973,12 @@ namespace york::engine {
             {
                 const CpuSection timed{CpuFrameProfiler::JoinWait};
                 joinSimJob();
+            }
+            if (autoGraphics_ && graphics_ != nullptr) {
+                const double dropped = simulation_.timeDropped();
+                if (graphics_->notePace(deltaSeconds, dropped - droppedBefore))
+                    std::cerr << "[graphics] the game cannot keep up: preset " << graphics_->settings().preset << '\n';
+                droppedBefore = dropped;
             }
 
             // The world is now the post-frame-k state; snapshot it for the next

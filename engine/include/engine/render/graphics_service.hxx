@@ -95,6 +95,13 @@ namespace york::engine {
         [[nodiscard]] static Pick presetFor(const render::GpuRating &gpu, double pixels, int refreshHz = 0);
         // Remembers what "Auto" stands for.
         void setDetectedPreset(const Pick &pick);
+        // Told of every frame: how long it took, and how much time the simulation
+        // gave up in it because it could not keep up. The GPU's rating cannot know
+        // of a laptop that slows its CPU down to feed the GPU. When the game keeps
+        // running slower than life on "Auto", that comes to stand for a preset
+        // less. Never raised again, and a preset someone chose is left alone.
+        // True when it changed.
+        bool notePace(double seconds, double dropped);
 
         // Replaces everything with a preset. False when the name is unknown.
         bool applyPreset(std::string_view name);
@@ -150,6 +157,10 @@ namespace york::engine {
         std::filesystem::path captureDirectory_;
         GraphicsSettings settings_;
         Pick detected_{"High", 2.1f};
+        // notePace: the stretch being watched (s), what was dropped in it, and how many in a row were bad.
+        double paceTime_{0.0}, paceDropped_{0.0};
+        int slowStretches_{0};
+        bool automatic_{false};   // the settings are "Auto"'s, not someone's choice
         bool dirty_{true};   // the first frame applies the initial values
     };
 }

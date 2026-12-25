@@ -102,6 +102,7 @@ namespace york::engine {
     void GraphicsService::commit(GraphicsSettings next) {
         next.preset = nameFor(next);
         const std::scoped_lock lock{mutex_};
+        automatic_ = false;
         if (next == settings_)
             return;
         settings_ = std::move(next);
@@ -123,6 +124,37 @@ namespace york::engine {
         GraphicsSettings settings = *presetSettings(pick.preset);
         settings.pixelBudget = pick.pixelBudget;
         commit(std::move(settings));
+        const std::scoped_lock lock{mutex_};
+        automatic_ = true;
+        return true;
+    }
+
+    bool GraphicsService::notePace(const double seconds, const double dropped) {
+        constexpr double kStretch = 3.0, kTolerated = 0.15, kHitch = 0.5;
+        if (seconds > kHitch) {   // loading, or the window was dragged: says nothing of the pace
+            paceTime_ = paceDropped_ = 0.0;
+            return false;
+        }
+        paceTime_ += seconds;
+        paceDropped_ += dropped;
+        if (paceTime_ < kStretch)
+            return false;
+        slowStretches_ = paceDropped_ > kTolerated * paceTime_ ? slowStretches_ + 1 : 0;
+        paceTime_ = paceDropped_ = 0.0;
+        if (slowStretches_ < 3)   // a short slowdown can fall into two
+            return false;
+        slowStretches_ = 0;
+        {
+            const std::scoped_lock lock{mutex_};
+            const auto &names = presetNames();
+            const auto at = std::find(names.begin(), names.end(), detected_.preset);
+            if (!automatic_ || at == names.begin() || at == names.end())
+                return false;
+            detected_.preset = *std::prev(at);
+            const float most = presetSettings(detected_.preset)->pixelBudget;
+            detected_.pixelBudget = detected_.pixelBudget > 0.0f ? std::min(detected_.pixelBudget, most) : most;
+        }
+        applyPreset("Auto");
         return true;
     }
 

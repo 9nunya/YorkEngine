@@ -24,13 +24,17 @@ jobs:
     name: ${{ matrix.target }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 150
+    env:
+      # On x64 a fight's physics tick is about a tenth faster built by Clang than by MSVC.
+      CC: ${{ matrix.cc }}
+      CXX: ${{ matrix.cc }}
     strategy:
       fail-fast: false
       matrix:
         include:
           - { target: linux-x64, os: ubuntu-24.04 }
           - { target: linux-arm64, os: ubuntu-24.04-arm }
-          - { target: windows-x64, os: windows-2022, vcvars: amd64 }
+          - { target: windows-x64, os: windows-2022, vcvars: amd64, cc: clang-cl }
           - { target: windows-arm64, os: windows-11-arm, vcvars: arm64 }
           # One package for Apple silicon and Intel.
           - { target: macos-universal, os: macos-15-intel, configure: "-DCMAKE_OSX_ARCHITECTURES=arm64;x86_64" }
