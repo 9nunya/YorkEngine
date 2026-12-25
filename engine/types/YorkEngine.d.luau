@@ -489,7 +489,8 @@ declare extern type World extends YorkInstance with
     -- Body pairs the solver held apart during the last fixed tick, with the
     -- normal impulse (N s) it applied, summed over substeps and contact points.
     -- The normal points from A toward B. Pairs below minimumImpulse are left out.
-    function GetContacts(self, minimumImpulse: number?): {ContactResult}
+    -- `about`: only the contacts of this part, or of the parts in this CollisionGroup.
+    function GetContacts(self, minimumImpulse: number?, about: (YorkInstance | number)?): {ContactResult}
 end
 
 declare extern type PositionalInstance extends YorkInstance with

@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <memory>
 #include <new>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -1092,13 +1093,31 @@ namespace york::engine {
             if (!bridge.simulation) luaL_error(state, "physics simulation is unavailable");
             const float minimum = static_cast<float>(luaL_optnumber(state, 2, 0.0));
             if (!std::isfinite(minimum)) luaL_error(state, "minimum impulse must be finite");
+            // Only the contacts of one part, or of a CollisionGroup (one figure's body): in a
+            // crowd that is a few of them, and every other one costs a table to hand over.
+            const Instance *only = nullptr;
+            std::optional<std::uint32_t> group;
+            if (lua_type(state, 3) == LUA_TNUMBER) {
+                const double number = lua_tonumber(state, 3);
+                if (!(number >= 0.0 && number <= 4294967295.0) || number != std::floor(number))
+                    luaL_error(state, "CollisionGroup must be a whole non-negative number");
+                group = static_cast<std::uint32_t>(number);
+            } else if (!lua_isnoneornil(state, 3)) {
+                only = requireInstance(state, 3);
+            }
+            const auto wanted = [&](Instance &instance) {
+                if (only != nullptr) return &instance == only;
+                const auto *physical = asPhysical(instance);
+                return physical != nullptr && physical->collisionGroup() == *group;
+            };
             const auto list = bridge.simulation->contactImpulses(minimum);
-            lua_createtable(state, static_cast<int>(list.size()), 0);
+            lua_createtable(state, only || group ? 0 : static_cast<int>(list.size()), 0);
             int index = 0;
             for (const auto &contact : list) {
                 Instance *a = bridge.instanceForBody(contact.a);
                 Instance *b = bridge.instanceForBody(contact.b);
                 if (!a || !b) continue;
+                if ((only || group) && !wanted(*a) && !wanted(*b)) continue;
                 lua_createtable(state, 0, 5);
                 bridge.push(state, a);
                 lua_setfield(state, -2, "A");

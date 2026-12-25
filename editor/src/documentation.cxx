@@ -165,7 +165,7 @@ namespace york::editor {
             static const std::map<std::string, std::string> notes{
                 {"World.Gravity", "Acceleration applied to dynamic bodies, in m/s². Defaults to (0, -9.81, 0)."},
                 {"World.Raycast", "Returns the first hit along a ray, or nil. The ignored Instance and its descendants are skipped."},
-                {"World.GetContacts", "Body pairs the solver held apart during the last fixed tick, with the normal impulse summed over substeps."},
+                {"World.GetContacts", "Body pairs the solver held apart during the last fixed tick, with the normal impulse summed over substeps. Pass a part or a CollisionGroup second to get only its own."},
                 {"PositionalInstance.Position", "Position local to the nearest positional parent, in metres."},
                 {"PositionalInstance.PFrame", "Position and rotation local to the nearest positional parent."},
                 {"PositionalInstance.WorldPFrame", "The computed frame in the World."},

@@ -218,6 +218,41 @@ int main() {
         for (int i = 0; i < 30; ++i) simulation.step();
         check(std::abs(dynamic->worldPosition().x - 32.0f) < 0.1f,
               "script-created weld did not constrain body motion");
+        {
+            york::engine::World pileWorld;
+            york::engine::physics::Simulation pile{pileWorld, {}};
+            york::engine::LuauRuntime pileScripts{pileWorld, pile};
+            const std::string made = pileScripts.execute(R"(
+                local function part(name, at, size, mode, group)
+                    local made = Instance.new("Part")
+                    made.Name, made.Position, made.Size, made.CollisionGroup = name, at, size, group
+                    made.Parent = game.World
+                    made.BodyMode = mode
+                end
+                part("Floor", Vector3.new(0, -0.5, 0), Vector3.new(20, 1, 20), "Static", 0)
+                for k = 1, 3 do part("Box" .. k, Vector3.new(k * 3, 0.5, 0), Vector3.new(1, 1, 1), "Dynamic", 40 + k) end
+            )", "pile.luau");
+            if (!made.empty()) throw std::runtime_error(made);
+            for (int i = 0; i < 60; ++i) pile.step();
+            const std::string asked = pileScripts.execute(R"(
+                local world = game.World
+                local floor, box
+                for _, contact in world:GetContacts() do
+                    for _, part in { contact.A, contact.B } do
+                        if part.Name == "Floor" then floor = part elseif part.Name == "Box2" then box = part end
+                    end
+                end
+                assert(#world:GetContacts() == 3, "three boxes on the floor")
+                for _, about in { box, 42 } do
+                    local own = world:GetContacts(0, about)
+                    assert(#own == 1 and (own[1].A == box or own[1].B == box), "only its own contact")
+                end
+                assert(#world:GetContacts(nil, floor) == 3 and #world:GetContacts(0, 0) == 3 and #world:GetContacts(0, 99) == 0)
+                assert(#world:GetContacts(1e6, box) == 0, "the least impulse still counts")
+                assert(not pcall(function() world:GetContacts(0, -1) end) and not pcall(function() world:GetContacts(0, "box") end))
+            )", "pile.luau");
+            if (!asked.empty()) throw std::runtime_error(asked);
+        }
         const std::string batchResult = bridge.execute(R"(
             local a = Instance.new("Part")
             a.Position = Vector3.new(60, 0, 0)

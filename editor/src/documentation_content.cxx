@@ -567,7 +567,9 @@ end
 `Raycast` returns the first hit or nil. The ignored Instance and its
 descendants are skipped. `GetContacts(minimumImpulse)` returns body pairs the
 solver held apart during the last fixed tick, with the normal impulse summed
-over substeps and contact points; the normal points from A to B.
+over substeps and contact points; the normal points from A to B. A second
+argument, a part or a `CollisionGroup` number, returns only the pairs with
+that part, or a part of that group, in them.
 
 ## Constraints
 
