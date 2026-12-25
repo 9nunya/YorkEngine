@@ -7,6 +7,7 @@
 #include "engine/scripting/detail/ui_bridge.hxx"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <memory>
@@ -14,6 +15,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <typeinfo>
 #include <unordered_map>
 #include <utility>
 
@@ -216,6 +218,25 @@ namespace york::engine {
             // Tagged: the destructor and metatable belong to the tag (install).
             new (lua_newuserdatataggedwithmetatable(state, sizeof(Userdata), scripting::detail::InstanceUserdata))
                 Userdata{std::move(handle)};
+        }
+
+        struct Method {
+            const std::type_info *type{};
+            const char *key{}; // the interned string itself: `name` keeps it alive
+            int function{LUA_NOREF};
+            int name{LUA_NOREF};
+        };
+
+        Method &methodSlot(const Instance &instance, const char *key) {
+            const auto mixed = reinterpret_cast<std::uintptr_t>(&typeid(instance)) * 31 + reinterpret_cast<std::uintptr_t>(key);
+            return methods[(mixed >> 4 ^ mixed >> 13) % methods.size()];
+        }
+
+        // Keeps the function on top of the stack as the class's method of this name (argument 2).
+        static void keepMethod(lua_State *state, Method &slot, const Instance &instance, const char *key) {
+            if (slot.function != LUA_NOREF) lua_unref(state, slot.function);
+            if (slot.name != LUA_NOREF) lua_unref(state, slot.name);
+            slot = {&typeid(instance), key, lua_ref(state, -1), lua_ref(state, 2)};
         }
 
         static Impl &from(lua_State *state) {
@@ -1197,6 +1218,26 @@ namespace york::engine {
                     }
                     if (bridge.indexPart(state, *static_cast<BasePart *>(instance), key)) return 1;
                     break;
+                default:
+                    break;
+            }
+            // A method is the same function for every Instance of a class, and scripts call the
+            // same few every tick: found once, not searched for and made again at each call.
+            Method &method = bridge.methodSlot(*instance, key.data());
+            if (method.key == key.data() && method.type == &typeid(*instance)) {
+                lua_getref(state, method.function);
+                return 1;
+            }
+            const int pushed = indexOther(state, bridge, handle, key);
+            if (pushed == 1 && lua_iscfunction(state, -1)) bridge.keepMethod(state, method, *instance, key.data());
+            return pushed;
+        }
+
+        static int indexOther(lua_State *state, Impl &bridge, Handle &handle, const std::string_view key) {
+            Instance *instance = handle.instance;
+            switch (handle.family) {
+                case Family::Part:
+                    break;
                 case Family::Vignette:
                     if (pushVignette(state, *static_cast<VignetteInstance *>(instance), key)) return 1;
                     break;
@@ -1552,6 +1593,7 @@ namespace york::engine {
         }
 
         void install(lua_State *state) {
+            methods.fill({}); // of another Luau state, if any
             luaL_newmetatable(state, instanceMetatable);
             pushMethod(state, index, "Instance.__index");
             lua_setfield(state, -2, "__index");
@@ -1591,6 +1633,7 @@ namespace york::engine {
         reflection::PropertyContext assets;
         std::unordered_map<Instance *, std::unique_ptr<Instance>> detached;
         std::unordered_map<Instance *, std::weak_ptr<Handle>> handles;
+        std::array<Method, 256> methods{};
     };
 
     InstanceBridge::InstanceBridge(World &world, physics::Simulation *simulation, RunServiceBridge *signals)

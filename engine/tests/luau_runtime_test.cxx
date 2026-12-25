@@ -253,6 +253,28 @@ int main() {
             )", "pile.luau");
             if (!asked.empty()) throw std::runtime_error(asked);
         }
+        const std::string methodResult = bridge.execute(R"(
+            -- Methods are remembered per class: the right one for each class and name, whatever
+            -- was asked before and whatever has been collected since.
+            local a, b, model = Instance.new("Part"), Instance.new("Part"), Instance.new("Model")
+            a.Name, b.Name, model.Name = "a", "b", "model"
+            a.Parent, b.Parent, model.Parent = game.World, model, game.World
+            for round = 1, 300 do
+                assert(#a:GetChildren() == 0 and #model:GetChildren() == 1 and model:FindFirstChild("b") == b)
+                assert(b:IsDescendantOf(model) and not a:IsDescendantOf(model))
+                assert(a.Name == "a" and b.Name == "b" and model.Name == "model")
+                assert(not pcall(function() return a["No" .. round] end), "an unknown name is still an error")
+                assert(not pcall(function() return a["Get" .. "Contacts"] end) and game.World.GetContacts ~= nil)
+                local junk = {}
+                for k = 1, 50 do junk[k] = "junk" .. round .. "." .. k end
+            end
+            local gone = Instance.new("Part")
+            gone:Destroy()
+            assert(not pcall(function() return gone.GetChildren end), "a destroyed Instance has no methods")
+            a:Destroy()
+            model:Destroy()
+        )", "methods.luau");
+        if (!methodResult.empty()) throw std::runtime_error(methodResult);
         const std::string batchResult = bridge.execute(R"(
             local a = Instance.new("Part")
             a.Position = Vector3.new(60, 0, 0)
