@@ -169,7 +169,7 @@ namespace york::engine::net {
         std::unordered_map<std::uint32_t, double> tombstones;   // id -> expiry
         std::uint32_t nextId{kWorldId + 1};
         std::map<PeerId, Client> clients;
-        bool serverOn{false};
+        bool serverOn{false}, tracking{false};
         bool streaming{false};
         float enter{300.0f}, leave{360.0f};
         // client side
@@ -280,7 +280,12 @@ namespace york::engine::net {
             }
         }
 
-        void start() {
+        // Follows the World from the first time anyone asks about it: a client, or
+        // a script reading or setting how something is replicated. A game played
+        // alone need not pay for it with every Instance it makes.
+        void ensureTracking() {
+            if (!serverOn || tracking) return;
+            tracking = true;
             for (Instance *d : world.descendants()) track(*d);
             added = world.DescendantAdded.connect([this](Instance *child, Instance *) { if (child) trackTree(*child); });
             removing = world.DescendantRemoving.connect([this](Instance *child, Instance *) { if (child) untrackTree(*child); });
@@ -1040,16 +1045,17 @@ namespace york::engine::net {
         impl_->removing.disconnect();
     }
 
-    void Replicator::enableServer() { if (!impl_->serverOn) { impl_->serverOn = true; impl_->start(); } }
+    void Replicator::enableServer() { impl_->serverOn = true; }
     void Replicator::setStreaming(const bool on, const float enter, const float exit) {
         impl_->streaming = on; impl_->enter = enter; impl_->leave = std::max(exit, enter);
     }
-    void Replicator::addClient(const PeerId peer) { impl_->clients[peer].peer = peer; }
+    void Replicator::addClient(const PeerId peer) { impl_->ensureTracking(); impl_->clients[peer].peer = peer; }
     void Replicator::removeClient(const PeerId peer) { impl_->dropClientOwnership(peer); impl_->clients.erase(peer); }
     void Replicator::setViewpoint(const PeerId peer, const glm::vec3 position) {
         if (const auto it = impl_->clients.find(peer); it != impl_->clients.end()) { it->second.viewpoint = position; it->second.haveViewpoint = true; it->second.anchor = position; it->second.haveAnchor = true; }
     }
     void Replicator::setReplication(Instance &instance, const Replication mode) {
+        impl_->ensureTracking();
         const auto it = impl_->ids.find(&instance);
         if (it == impl_->ids.end()) return;
         impl_->entities.at(it->second).mode = mode;
@@ -1060,11 +1066,12 @@ namespace york::engine::net {
                 impl_->entities.at(child->second).mode = Replication::Never;
     }
     Replication Replicator::replication(const Instance &instance) const {
+        impl_->ensureTracking();
         const auto it = impl_->ids.find(&instance);
         return it == impl_->ids.end() ? Replication::Never : impl_->entities.at(it->second).mode;
     }
     void Replicator::tick(const double now, std::vector<Outgoing> &out) {
-        if (!impl_->serverOn) return;
+        if (!impl_->tracking) return;
         stats_.entities = impl_->entities.size();
         impl_->tick(now, out);
     }
@@ -1079,7 +1086,7 @@ namespace york::engine::net {
     void Replicator::setFreezeNonOwned(const bool on) { impl_->freezeNonOwned = on; }
     void Replicator::setClock(const double now) { impl_->now = now; }
     void Replicator::interpolate(const double now) { impl_->now = now; impl_->interpolate(now); }
-    bool Replicator::setOwner(Instance &instance, const PeerId peer) { return impl_->setOwner(instance, peer); }
+    bool Replicator::setOwner(Instance &instance, const PeerId peer) { impl_->ensureTracking(); return impl_->setOwner(instance, peer); }
     PeerId Replicator::ownerOf(const Instance &instance) const {
         const auto it = impl_->ids.find(&instance);
         if (it == impl_->ids.end()) return 0;
@@ -1092,6 +1099,7 @@ namespace york::engine::net {
 
     bool Replicator::isReplicated(const Instance &instance) const {
         if (impl_->serverOn) {
+            impl_->ensureTracking();
             const auto it = impl_->ids.find(&instance);
             return it != impl_->ids.end() && !impl_->entities.at(it->second).excluded;
         }
@@ -1099,6 +1107,7 @@ namespace york::engine::net {
     }
     std::uint32_t Replicator::idOf(const Instance *instance) const {
         if (instance == &impl_->world) return kWorldId;
+        impl_->ensureTracking();
         if (impl_->serverOn) return impl_->entityOf(instance);
         const auto it = impl_->remoteIds.find(instance);
         return it == impl_->remoteIds.end() ? 0u : it->second;
@@ -1106,6 +1115,7 @@ namespace york::engine::net {
     Instance *Replicator::find(const std::uint32_t id) const {
         if (id == kWorldId) return &impl_->world;
         if (impl_->serverOn) {
+            impl_->ensureTracking();
             const auto it = impl_->entities.find(id);
             return it == impl_->entities.end() ? nullptr : it->second.instance;
         }

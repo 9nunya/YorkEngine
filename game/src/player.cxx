@@ -12,6 +12,13 @@
 #include <system_error>
 #include <vector>
 
+#include "platform/boot_timeline.hxx"
+#include "engine/core/engine.hxx"
+#include "engine/pack/game_pack.hxx"
+#include "engine/platform/platform.hxx"
+#include "engine/project/project.hxx"
+
+// Last: it defines words the engine's headers use as names.
 #if defined(_WIN32)
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -21,12 +28,6 @@
 #endif
 #include <windows.h>
 #endif
-
-#include "platform/boot_timeline.hxx"
-#include "engine/core/engine.hxx"
-#include "engine/pack/game_pack.hxx"
-#include "engine/platform/platform.hxx"
-#include "engine/project/project.hxx"
 
 // york-player: the runtime every built game ships (F5). It carries no
 // project of its own; it finds the game beside itself:

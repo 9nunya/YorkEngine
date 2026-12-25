@@ -1,6 +1,8 @@
 #include "engine/reflection/reflection.hxx"
 
 #include <algorithm>
+#include <unordered_map>
+#include <typeinfo>
 #include <cmath>
 #include <iomanip>
 #include <sstream>
@@ -1622,10 +1624,20 @@ namespace york::engine::reflection {
     }
 
     const ClassInfo *Registry::classOf(const Instance &instance) const {
+        // Asked for with every property a script touches, and of what type an
+        // Instance is never changes: looked for once per type, on each thread.
+        thread_local std::unordered_map<const std::type_info *, const ClassInfo *> known;
+        const std::type_info *type = &typeid(instance);
+        if (const auto found = known.find(type); found != known.end())
+            return found->second;
+        const ClassInfo *match = nullptr;
         for (const ClassInfo &info : classes_)
-            if (info.matches(instance))
-                return &info;
-        return nullptr;
+            if (info.matches(instance)) {
+                match = &info;
+                break;
+            }
+        known.emplace(type, match);
+        return match;
     }
 
     const ClassInfo *Registry::find(const std::string_view className) const {
