@@ -350,7 +350,7 @@ namespace york::render {
         float exposureCompensation{0.0f};
         // Auto exposure limits, as exposure multipliers.
         float minExposure{1.0f / 16.0f};
-        float maxExposure{16.0f};
+        float maxExposure{64.0f};
         // How fast auto exposure follows, per second (1 - e^(-rate * dt)).
         float adaptationRate{1.5f};
         // How much of the image is bloom (0..1, mixed in before exposure).

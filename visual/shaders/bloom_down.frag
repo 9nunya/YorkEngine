@@ -10,13 +10,25 @@ layout(location = 0) out vec4 outColor;
 layout(set = 0, binding = 0) uniform sampler2D source;
 
 layout(push_constant) uniform Down {
-    // xy: one source texel in uv, z: 1 for the Karis-averaged first pass.
+    // xy: one source texel in uv, z: 1 for the Karis-averaged first pass,
+    // w: that pass's exposure, to know how bright a texel is to the eye.
     vec4 params;
 } down;
 
 #include "finite.glsl"
 
 float luminance(vec3 c) { return dot(c, vec3(0.2126, 0.7152, 0.0722)); }
+
+// A lamp may be hundreds of times brighter than white. Past a few times white
+// it only looks like a lamp: its glow grows ever slower and then no more, or
+// it lies over the whole picture as a haze.
+vec3 held(vec3 c) {
+    const float from = 3.0, most = 16.0;
+    float seen = max(c.r, max(c.g, c.b)) * down.params.w;
+    if (seen <= from)
+        return c;
+    return c * ((from + (most - from) * (1.0 - exp((from - seen) / (most - from)))) / seen);
+}
 
 vec3 karis(vec3 a, vec3 b, vec3 c, vec3 d) {
     float wa = 1.0 / (1.0 + luminance(a));
@@ -36,6 +48,10 @@ void main() {
     vec3 j = S(-1.0, -1.0), k = S(1.0, -1.0);
     vec3 l = S(-1.0,  1.0), m = S(1.0,  1.0);
     #undef S
+    if (down.params.z > 0.5) {
+        a = held(a); b = held(b); c = held(c); d = held(d); e = held(e); f = held(f); g = held(g);
+        h = held(h); i = held(i); j = held(j); k = held(k); l = held(l); m = held(m);
+    }
 
     vec3 result;
     if (down.params.z > 0.5) {

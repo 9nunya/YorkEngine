@@ -16,6 +16,14 @@ namespace york::render {
     namespace {
         constexpr vk::Format kBloomFormat = RenderPipeline::kSceneColorFormat;
         constexpr vk::Format kLuminanceFormat = vk::Format::eR16Sfloat;
+        // The luminance the eye's adaptation is exposed to.
+        constexpr float kAdaptedGrey = 0.28f;
+        // The exposure from which on the eye no longer makes up for all of it.
+        constexpr float kDimFrom = 3.4f;
+        // How far above what the eye is adapted to one point still counts.
+        constexpr float kMeterMost = 32.0f;
+        // Each bloom level's share against all the wider ones.
+        constexpr float kBloomSpread = 0.6f;
 
         void barrier(vk::raii::CommandBuffer &commandBuffer, const vk::Image image,
                      const vk::ImageLayout oldLayout, const vk::ImageLayout newLayout,
@@ -174,7 +182,7 @@ namespace york::render {
 
     vk::raii::Pipeline PostProcess::buildPipeline(const char *fragment, const vk::Format format,
                                                   const vk::raii::PipelineLayout &layout, const bool additive,
-                                                  const bool subtract) const {
+                                                  const bool subtract, const bool mixed) const {
         const std::array stages{
             vk::PipelineShaderStageCreateInfo{
                 .stage = vk::ShaderStageFlagBits::eVertex, .module = pipeline_.shaderModule("fullscreen.vert"),
@@ -196,9 +204,9 @@ namespace york::render {
         constexpr vk::PipelineMultisampleStateCreateInfo multisample{.rasterizationSamples = vk::SampleCountFlagBits::e1};
         const vk::PipelineDepthStencilStateCreateInfo depthStencil{};
         const vk::PipelineColorBlendAttachmentState blend{
-            .blendEnable = additive || subtract,
-            .srcColorBlendFactor = vk::BlendFactor::eOne,
-            .dstColorBlendFactor = vk::BlendFactor::eOne,
+            .blendEnable = additive || subtract || mixed,
+            .srcColorBlendFactor = mixed ? vk::BlendFactor::eSrcAlpha : vk::BlendFactor::eOne,
+            .dstColorBlendFactor = mixed ? vk::BlendFactor::eOneMinusSrcAlpha : vk::BlendFactor::eOne,
             // Subtract: what is already there minus the output.
             .colorBlendOp = subtract ? vk::BlendOp::eReverseSubtract : vk::BlendOp::eAdd,
             .srcAlphaBlendFactor = vk::BlendFactor::eZero,
@@ -248,7 +256,7 @@ namespace york::render {
             .setLayoutCount = 1, .pSetLayouts = &tonemap, .pushConstantRangeCount = 1, .pPushConstantRanges = &tonemapPush,
         });
         downPipeline_ = buildPipeline("bloom_down.frag", kBloomFormat, singlePipelineLayout_, false);
-        upPipeline_ = buildPipeline("bloom_up.frag", kBloomFormat, singlePipelineLayout_, true);
+        upPipeline_ = buildPipeline("bloom_up.frag", kBloomFormat, singlePipelineLayout_, false, false, true);
         luminancePipeline_ = buildPipeline("luminance.frag", kLuminanceFormat, singlePipelineLayout_, false);
         tonemapPipeline_ = buildPipeline("tonemap.frag", outputFormat_, tonemapPipelineLayout_, false);
         tonemapLdrPipeline_ = buildPipeline("tonemap.frag", RenderPipeline::kSceneColorFormat, tonemapPipelineLayout_, false);
@@ -482,8 +490,10 @@ namespace york::render {
         if (slot.readbackPending) {
             uint16_t half{};
             std::memcpy(&half, slot.readbackMapped, sizeof(half));
-            const float measured = glm::unpackHalf1x16(half);
-            if (std::isfinite(measured)) {
+            // The meter averages luminance to the power 0.75 (luminance.frag).
+            const float power = glm::unpackHalf1x16(half);
+            if (std::isfinite(power)) {
+                const float measured = std::log2(std::max(power, 1.0e-3f)) / 0.75f;
                 if (!adaptedLog2Luminance_)
                     adaptedLog2Luminance_ = measured;
                 // Real eyes protect against a sudden brightness fast (the
@@ -501,11 +511,17 @@ namespace york::render {
                 *adaptedLog2Luminance_ += (measured - *adaptedLog2Luminance_) * blend;
             }
         }
-        // Expose the adapted geometric mean to middle grey.
-        const float adapted = adaptedLog2Luminance_ ? std::exp2(*adaptedLog2Luminance_) : 0.18f;
+        // Expose what the eye is adapted to to a little over middle grey: that
+        // mean leans to the bright parts of the picture.
+        const float adapted = adaptedLog2Luminance_ ? std::exp2(*adaptedLog2Luminance_) : kAdaptedGrey;
         const float lower = std::max(settings.minExposure, 1.0e-6f);
         const float upper = std::max(settings.maxExposure, lower);
-        exposure_ = std::clamp(0.18f / std::max(adapted, 1.0e-6f), lower, upper) * compensation;
+        const float wanted = kAdaptedGrey / std::max(adapted, 1.0e-6f);
+        // In dim light an eye makes up for only part of the darkness, less the
+        // darker it is: a night stays a night. It never stops answering to more
+        // or less light, as a mere upper limit would have it do.
+        const float dim = wanted / kDimFrom;
+        exposure_ = std::clamp(wanted * std::pow(1.0f + dim * dim, -0.2f), lower, upper) * compensation;
     }
 
     void PostProcess::prepare(const uint32_t slotIndex, const vk::Extent2D extent,
@@ -983,7 +999,7 @@ namespace york::render {
                 vk::PipelineStageFlagBits::eColorAttachmentOutput, vk::AccessFlagBits::eColorAttachmentWrite,
                 vk::PipelineStageFlagBits::eFragmentShader, vk::AccessFlagBits::eShaderRead);
 
-        // ---- Bloom: down the chain, then tent-upsample back up additively.
+        // ---- Bloom: down the chain, then tent-upsample back up, mixing the levels.
         const bool bloom = settings.bloomIntensity > 0.0f;
         const auto toBloomTarget = [&](Image &target) {
             barrier(commandBuffer, *target.image, vk::ImageLayout::eUndefined, vk::ImageLayout::eColorAttachmentOptimal,
@@ -1013,7 +1029,7 @@ namespace york::render {
             beginColorPass(commandBuffer, *target.view, target.extent, vk::AttachmentLoadOp::eDontCare);
             const vk::Extent2D source = level == 0 ? slot.extent : slot.bloom[level - 1].extent;
             const glm::vec4 params{1.0f / static_cast<float>(source.width), 1.0f / static_cast<float>(source.height),
-                                   level == 0 ? 1.0f : 0.0f, 0.0f};
+                                   level == 0 ? 1.0f : 0.0f, level == 0 ? exposure_ : 0.0f};
             commandBuffer.bindPipeline(vk::PipelineBindPoint::eGraphics, *downPipeline_);
             commandBuffer.bindDescriptorSets(vk::PipelineBindPoint::eGraphics, *singlePipelineLayout_, 0,
                                              *slot.downSets[level], {});
@@ -1037,7 +1053,7 @@ namespace york::render {
                 commandBuffer.bindDescriptorSets(vk::PipelineBindPoint::eGraphics, *singlePipelineLayout_, 0,
                                                  *slot.upSets[level], {});
                 commandBuffer.pushConstants<glm::vec4>(*singlePipelineLayout_, vk::ShaderStageFlagBits::eFragment, 0,
-                                                       glm::vec4{radius / aspect, radius, 0.0f, 0.0f});
+                                                       glm::vec4{radius / aspect, radius, kBloomSpread, 0.0f});
                 commandBuffer.draw(3, 1, 0, 0);
                 commandBuffer.endRendering();
                 barrier(commandBuffer, *target.image, vk::ImageLayout::eColorAttachmentOptimal,
@@ -1048,7 +1064,7 @@ namespace york::render {
         }
 
         gpu_markers::mark(commandBuffer, "bloom");
-        // ---- Auto exposure: log-luminance, averaged to 1x1 by blits, copied
+        // ---- Auto exposure: luminance, averaged to 1x1 by blits, copied
         // to a host buffer that prepare() reads once this slot comes round.
         if (settings.autoExposure && canMeasureLuminance_) {
             const uint32_t mips = slot.luminanceMips;
@@ -1060,6 +1076,12 @@ namespace york::render {
             commandBuffer.bindPipeline(vk::PipelineBindPoint::eGraphics, *luminancePipeline_);
             commandBuffer.bindDescriptorSets(vk::PipelineBindPoint::eGraphics, *singlePipelineLayout_, 0,
                                              *slot.luminanceSet, {});
+            // One bulb in a dark room must not black out the room: a point
+            // counts for no more than this many times what the eye is set for.
+            const float most = adaptedLog2Luminance_ ? kMeterMost * std::exp2(*adaptedLog2Luminance_) : 65000.0f;
+            constexpr float texel = 1.0f / static_cast<float>(kLuminanceSize);
+            commandBuffer.pushConstants<glm::vec4>(*singlePipelineLayout_, vk::ShaderStageFlagBits::eFragment, 0,
+                                                   glm::vec4{texel, texel, most, 0.0f});
             commandBuffer.draw(3, 1, 0, 0);
             commandBuffer.endRendering();
             barrier(commandBuffer, *slot.luminance.image, vk::ImageLayout::eColorAttachmentOptimal,

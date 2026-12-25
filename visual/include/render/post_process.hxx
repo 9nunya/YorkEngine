@@ -193,7 +193,7 @@ namespace york::render {
                                 float bloomMix);
         [[nodiscard]] vk::raii::Pipeline buildPipeline(const char *fragment, vk::Format format,
                                                        const vk::raii::PipelineLayout &layout, bool additive,
-                                                       bool subtract = false) const;
+                                                       bool subtract = false, bool mixed = false) const;
         void readFocus(Slot &slot);
         [[nodiscard]] Image createImage(vk::Extent2D extent, vk::Format format, vk::ImageUsageFlags usage,
                                         uint32_t mips = 1) const;
