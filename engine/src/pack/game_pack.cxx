@@ -1,5 +1,6 @@
 #include "engine/pack/game_pack.hxx"
 
+#include <algorithm>
 #include <bit>
 #include <cstring>
 #include <fstream>
@@ -154,6 +155,20 @@ namespace york::engine::pack {
         return load(found->second);
     }
 
+    void GamePack::warm(const std::string_view name, const std::atomic<bool> &stop) const {
+        const auto found = entries_.find(name);
+        if (found == entries_.end() || !found->second.inFile)
+            return;
+        std::ifstream stream{file_, std::ios::binary};
+        stream.seekg(static_cast<std::streamoff>(found->second.offset));
+        std::string piece(256 * 1024, '\0');
+        for (std::uint64_t left = found->second.size; left > 0 && stream && !stop;) {
+            const std::uint64_t count = std::min<std::uint64_t>(left, piece.size());
+            stream.read(piece.data(), static_cast<std::streamsize>(count));
+            left -= count;
+        }
+    }
+
     std::vector<std::string> GamePack::names() const {
         std::vector<std::string> all;
         all.reserve(entries_.size());
@@ -226,6 +241,10 @@ namespace york::engine::pack {
     }
 
     void GamePack::writeTo(const std::filesystem::path &file, const std::uint64_t seed) const {
+        // Opening it would empty it before its entries were read.
+        std::error_code error;
+        if (!file_.empty() && std::filesystem::equivalent(file, file_, error))
+            throw std::runtime_error("cannot write a game pack over the file it is read from: " + file.string());
         std::ofstream stream{file, std::ios::binary | std::ios::trunc};
         write(stream, seed);
         stream.close();
@@ -260,8 +279,11 @@ namespace york::engine::pack {
                 throw std::runtime_error("cannot read " + file.string());
             return bytes;
         };
-        if (fileSize < kHeaderSize)
+        if (fileSize < kHeaderSize) {
+            if (fileSize >= 4 && bytesAt(0, 4) == std::string_view{kMagic, 4})
+                throw std::runtime_error("game pack is truncated");
             return std::nullopt;
+        }
         std::uint64_t start = 0, end = fileSize;
         if (bytesAt(0, 4) != std::string_view{kMagic, 4}) {
             const std::string footer = bytesAt(fileSize - 16, 16);

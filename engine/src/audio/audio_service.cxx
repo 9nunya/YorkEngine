@@ -159,10 +159,23 @@ namespace york::engine {
             if (failedAssets.contains(assetId))
                 return nullptr;
             std::string message;
+            std::optional<std::string> bytes;
+            try {
+                if (assetProvider)
+                    bytes = assetProvider(assetId);
+            } catch (const std::exception &error) {
+                // The file could not be read now (a drive that dropped out, say): the
+                // next play tries again. Said once, until it has been read.
+                if (unreadableAssets.emplace(assetId).second)
+                    report("cannot read audio asset " + std::string{assetId} + ": " + error.what());
+                return nullptr;
+            }
+            if (const auto unread = unreadableAssets.find(assetId); unread != unreadableAssets.end())
+                unreadableAssets.erase(unread);
             try {
                 if (!assetProvider) {
                     message = "no audio assets are available";
-                } else if (auto bytes = assetProvider(assetId)) {
+                } else if (bytes) {
                     auto clip = audio::decode(std::move(*bytes), config.streamAfterSeconds);
                     return clips.emplace(std::string{assetId}, std::move(clip)).first->second;
                 } else {
@@ -575,7 +588,8 @@ namespace york::engine {
         std::vector<std::unique_ptr<audio::Voice>> voices;
         std::vector<SoundInstance *> sounds;
         std::map<std::string, std::shared_ptr<const AudioClip>, std::less<>> clips;
-        std::set<std::string, std::less<>> failedAssets;
+        std::set<std::string, std::less<>> failedAssets;       // missing or not audio: not tried again
+        std::set<std::string, std::less<>> unreadableAssets;   // reported, and tried again
         std::map<std::string, float, std::less<>> groups;
         const PositionalInstance *listenerOverride{};
         Event<Instance *>::Connection listenerDestroying;
@@ -633,6 +647,7 @@ namespace york::engine {
     void AudioService::forgetAssets() {
         impl_->clips.clear();
         impl_->failedAssets.clear();
+        impl_->unreadableAssets.clear();
     }
 
     void AudioService::stopAll() { impl_->stopAll(); }

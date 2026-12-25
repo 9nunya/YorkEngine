@@ -97,7 +97,7 @@ int main() {
             check(decoded.read(name) == pack.read(name), "in-memory round-trip of " + name);
 
         // Cut short, it says so instead of giving out garbage.
-        for (const std::size_t kept : {std::size_t{30}, encoded.size() / 2, encoded.size() - 1}) {
+        for (const std::size_t kept : {std::size_t{4}, std::size_t{23}, std::size_t{30}, encoded.size() / 2, encoded.size() - 1}) {
             const fs::path cut = fs::temp_directory_path() / "york-pack-cut.bin";
             std::ofstream{cut, std::ios::binary}.write(encoded.data(), static_cast<std::streamsize>(kept));
             bool threw = false;
@@ -105,6 +105,25 @@ int main() {
             fs::remove(cut);
             check(threw, "a truncated pack must be refused");
         }
+
+        // Onto its own file it is refused, with the file left as it was.
+        const auto sizeBefore = fs::file_size(file);
+        bool protectedFile = false;
+        try { loaded->writeTo(file, 1); } catch (const std::exception &) { protectedFile = true; }
+        check(protectedFile && fs::file_size(file) == sizeBefore, "a pack must not overwrite its own file");
+        const fs::path copy = fs::temp_directory_path() / "york-pack-copy.bin";
+        loaded->writeTo(copy, 2);
+        check(GamePack::readFrom(copy)->read(kMetaEntry) == pack.read(kMetaEntry), "a copy elsewhere is fine");
+        // Once the file cannot be read, read() throws and warm() just returns.
+        const auto gone = GamePack::readFrom(copy);
+        const std::atomic<bool> stop{false};
+        gone->warm(kMetaEntry, stop);
+        fs::remove(copy);
+        gone->warm(kMetaEntry, stop);
+        gone->warm("nothing", stop);
+        bool unreadable = false;
+        try { (void)gone->read(kMetaEntry); } catch (const std::exception &) { unreadable = true; }
+        check(unreadable, "an unreadable entry must be an error");
 
         const auto meta = decodeMeta(loaded->read(kMetaEntry).value());
         check(meta.name == "Secret Game" && meta.entryModule == "main.luau" && meta.startupScene == "scene/Arena",
@@ -164,6 +183,8 @@ int main() {
         const fs::path plain = fs::temp_directory_path() / "york-pack-none.bin";
         { std::ofstream{plain, std::ios::binary} << "not a pack"; }
         check(!GamePack::readFrom(plain).has_value(), "a non-pack file must return nothing");
+        { std::ofstream{plain, std::ios::binary} << "YP"; }
+        check(!GamePack::readFrom(plain).has_value(), "nor must a very short one");
         fs::remove(plain);
     } catch (const std::exception &error) {
         std::cerr << error.what() << '\n';

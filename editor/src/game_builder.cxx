@@ -3,6 +3,7 @@
 #include "editor/run_tool.hxx"
 #include "editor/runtime_bundle.hxx"
 
+#include <algorithm>
 #include <cstdio>
 #include <cctype>
 #include <cstdlib>
@@ -321,7 +322,10 @@ namespace york::editor {
             // For loading screens: assets are keyed by ID, which says nothing to a player.
             std::string names;
             for (const auto &record : database.scan()) {
-                names += record.id + '\t' + record.source.stem().string() + '\n';
+                // One a line, so a name may not break the line.
+                std::string name = record.source.stem().string();
+                std::ranges::replace_if(name, [](const unsigned char c) { return c < 0x20; }, ' ');
+                names += record.id + '\t' + name + '\n';
                 if (record.type == "audio") {
                     std::string encoded = engine::scene::readFile(project_.resolve(record.source));
                     (void)engine::audio::probe(encoded);

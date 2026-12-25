@@ -93,8 +93,9 @@ namespace york::assets {
         try {
             for (size_t i = 0; i < helpers; ++i)
                 threads.emplace_back(work);
-        } catch (const std::system_error &) {
-            // No thread to be had: the ones there are do the rest.
+        } catch (...) {
+            // No thread to be had, or no memory for one: the ones there are do the
+            // rest. Nothing may leave here before they are joined.
         }
         work();
         for (std::thread &thread : threads)

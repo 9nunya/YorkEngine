@@ -1,6 +1,7 @@
 #ifndef YORK_ENGINE_GAME_PACK_HXX
 #define YORK_ENGINE_GAME_PACK_HXX
 
+#include <atomic>
 #include <cstdint>
 #include <filesystem>
 #include <iosfwd>
@@ -49,6 +50,9 @@ namespace york::engine::pack {
         [[nodiscard]] std::uint64_t size(std::string_view name) const;
         // nullopt if there is no such entry; throws if the file cannot be read.
         [[nodiscard]] std::optional<std::string> read(std::string_view name) const;
+        // Reads an entry through and drops it, so the system has it at hand for a
+        // later read(). Gives up between small pieces once `stop` is set.
+        void warm(std::string_view name, const std::atomic<bool> &stop) const;
         [[nodiscard]] std::vector<std::string> names() const;
 
         // The complete pack (header, masked index and entries).
@@ -60,6 +64,7 @@ namespace york::engine::pack {
         [[nodiscard]] std::string encodeTail(std::uint64_t start, std::uint64_t seed) const;
         // Appends the encoded pack to an existing file (an executable).
         void appendTo(const std::filesystem::path &file, std::uint64_t seed) const;
+        // Not onto the file this pack is itself read from: that throws.
         void writeTo(const std::filesystem::path &file, std::uint64_t seed) const;
 
         // A pack stored in `file` on its own, or appended to its end. Reads

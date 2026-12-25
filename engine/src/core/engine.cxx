@@ -871,9 +871,14 @@ namespace york::engine {
             audio->setAssetProvider(audio::packProvider(pack_));
         if (auto *ui = getService<UiService>())
             ui->setAssetProvider([pack = pack_](std::string_view assetId) -> std::optional<std::string> {
-                if (auto bytes = pack->read(std::string{pack::kImagePrefix} + std::string{assetId}))
-                    return bytes;
-                return pack->read(std::string{pack::kFontPrefix} + std::string{assetId});
+                // As with loose files: an unreadable one is a missing asset.
+                try {
+                    if (auto bytes = pack->read(std::string{pack::kImagePrefix} + std::string{assetId}))
+                        return bytes;
+                    return pack->read(std::string{pack::kFontPrefix} + std::string{assetId});
+                } catch (const std::exception &) {
+                    return std::nullopt;
+                }
             });
         if (visualEngine_) visualEngine_->setShaderProvider([pack = pack_](std::string_view name) -> std::optional<std::vector<uint32_t>> {
             const auto words = pack->read(std::string{pack::kShaderPrefix} + std::string{name});
@@ -1469,7 +1474,7 @@ namespace york::engine {
                         if (stopWarming_)
                             return;
                         else if (name.starts_with(pack::kAudioPrefix))
-                            (void)pack->read(name);
+                            pack->warm(name, stopWarming_);
                 } catch (const std::exception &) {
                     // Whoever plays it will report it.
                 }

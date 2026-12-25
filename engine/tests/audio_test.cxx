@@ -673,6 +673,31 @@ namespace {
         }
     }
 
+    // A read that fails is tried again; what is missing or not audio is not.
+    void testReadFailures() {
+        Rig rig;
+        rig.assets["noise"] = "this is not audio";
+        bool unplugged = true;
+        rig.audio->setAssetProvider([&](std::string_view id) -> std::optional<std::string> {
+            ++rig.providerCalls;
+            if (unplugged)
+                throw std::runtime_error("the drive is gone");
+            const auto found = rig.assets.find(std::string{id});
+            return found != rig.assets.end() ? std::optional{found->second} : std::nullopt;
+        });
+        check(!rig.audio->playOneShot("dc") && !rig.audio->playOneShot("dc"), "an unreadable sound does not play");
+        check(rig.providerCalls == 2 && rig.diagnostics.size() == 1, "each play tries again, reported once");
+        unplugged = false;
+        check(rig.audio->playOneShot("dc"), "it plays once it can be read");
+        check(rig.providerCalls == 3 && rig.diagnostics.size() == 1, "and says nothing more");
+        for (const char *bad : {"nowhere", "noise"}) {
+            const int calls = rig.providerCalls;
+            check(!rig.audio->playOneShot(bad) && !rig.audio->playOneShot(bad), "a bad sound does not play");
+            check(rig.providerCalls == calls + 1, "missing or invalid audio is not tried again");
+        }
+        check(rig.diagnostics.size() == 3, "each of those is reported once");
+    }
+
     void testFailSoft() {
         // Asking for the system device on a machine (or test run) without one,
         // or with YORK_AUDIO=null, must give a working silent service.
@@ -969,6 +994,7 @@ int main() {
         testFailSoft();
         testReflectionAndScenes();
         testProjectAndPack();
+        testReadFailures();
         testLuau();
     } catch (const std::exception &error) {
         std::cerr << "AudioTest: " << error.what() << '\n';
