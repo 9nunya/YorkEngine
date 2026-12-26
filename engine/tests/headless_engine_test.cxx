@@ -78,12 +78,33 @@ namespace {
         check(graphics.applyPreset("High") && play(graphics, 60.0, 0.9) == 0 && graphics.settings().preset == "High",
               "a preset someone chose was changed");
     }
+
+    // Low draws fewer pixels while the GPU stays slow, however it was chosen, and nothing else does.
+    void testLowGivesPixels() {
+        using york::engine::GraphicsService;
+        const auto play = [](GraphicsService &graphics, const double gpuMs, const double window = 2.07) {
+            int changes = 0;
+            for (double at = 0.0; at < 60.0; at += 0.03) changes += graphics.noteGpu(0.03, gpuMs, window);
+            return changes;
+        };
+        GraphicsService graphics;
+        graphics.setDetectedPreset({"Low", 0.95f});
+        check(graphics.applyPreset("Low"), "Low was refused");
+        check(play(graphics, 15.0) == 0 && play(graphics, 0.0) == 0, "a GPU that keeps up lost pixels");
+        check(play(graphics, 30.0) == 2 && graphics.settings().pixelBudget == 0.5f && graphics.settings().preset == "Low",
+              "Low should give way twice, to half a million pixels");
+        check(graphics.applyPreset("High") && play(graphics, 60.0) == 0, "High gave up pixels");
+        check(graphics.applyPreset("Low") && graphics.settings().pixelBudget == 0.5f, "Low forgot what it learned");
+        GraphicsService small;
+        check(small.applyPreset("Low") && play(small, 30.0, 0.5) == 0, "a small window was scaled up");
+    }
 }
 
 int main() {
     try {
         testPresetPicking();
         testPresetPace();
+        testLowGivesPixels();
         using namespace york::engine;
         Engine engine{EngineConfig{.windowVisible = false, .headless = true, .headlessTickRate = 240.0}};
         engine.initialize();
