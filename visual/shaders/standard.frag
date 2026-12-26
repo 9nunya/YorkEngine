@@ -30,6 +30,7 @@ layout(constant_id = 1) const uint kKind = 99u;   // material.unlit
 layout(constant_id = 2) const bool kMarked = true; // stains or wounds
 layout(constant_id = 3) const uint kMaps = 31u;   // which maps it has, by binding
 layout(constant_id = 4) const bool kRelief = true; // parallax
+layout(constant_id = 6) const bool kColourOnly = false; // the ambient and surface targets are not read
 
 layout(set = 1, binding = 0) uniform sampler2D baseColorMap;
 layout(set = 1, binding = 1) uniform sampler2D metallicRoughnessMap;
@@ -168,7 +169,7 @@ float applyWetness(vec3 position, vec3 flatNormal, float occlusion, inout vec3 a
     float porous = clamp((roughness - 0.35) / 0.4, 0.0, 1.0) * (1.0 - metallic);
     albedo *= mix(1.0, 0.5, porous * soak);
     // The film over the ground is uneven: matte and shiny patches.
-    float film = valueNoise(position.xz * 1.7) * 0.6 + valueNoise(position.xz * 6.3) * 0.4;
+    float film = kLite ? 0.5 : valueNoise(position.xz * 1.7) * 0.6 + valueNoise(position.xz * 6.3) * 0.4;
     roughness = mix(roughness, mix(0.6, 0.3, film), soak * 0.85);
     normal = normalize(mix(normal, flatNormal, 0.35 * soak));
 
@@ -176,7 +177,7 @@ float applyWetness(vec3 position, vec3 flatNormal, float occlusion, inout vec3 a
     if (level <= 0.0)
         return 0.0;
     float hollow = valueNoise(position.xz * 0.42 + 11.3) * 0.62 + valueNoise(position.xz * 1.35 + 4.1) * 0.28
-                 + valueNoise(position.xz * 5.1) * 0.10;
+                 + (kLite ? 0.05 : valueNoise(position.xz * 5.1) * 0.10);
     float edge = mix(0.95, 0.5, wet);
     float puddle = level * smoothstep(edge, edge + 0.07, hollow) * smoothstep(0.1, 0.4, wet);
     if (puddle > 0.0) {
@@ -436,6 +437,74 @@ void terrainSurface(vec3 Ng, out vec3 albedo, out vec3 normal, out float roughne
     roughness = ormSum.y;
 }
 
+// The Low preset's light: the same lamps, sun, probes and sky, but what the
+// lights bring is summed first and the surface applied once at the end, in half
+// precision. An integrated GPU has few registers per pixel and falls to half
+// speed when a shader needs more; the full loop in main() does.
+vec3 liteLight(vec3 N, vec3 albedo, float metallic, float roughness, float occlusion, float puddle, bool skin) {
+    vec3 V = normalize(ubo.cameraPosition.xyz - vWorldPosition);
+    mediump float nDotV = max(dot(N, V), 0.0);
+    mediump float alpha2 = roughness * roughness * roughness * roughness;
+    mediump vec3 diffuse = vec3(0.0);
+    mediump vec3 shine = vec3(0.0);
+    // Skin is lit a little past the edge, red the most.
+    mediump vec3 wrap = skin ? vec3(0.32, 0.14, 0.07) : vec3(0.0);
+    float faint = uintBitsToFloat(ubo.counts.z);
+    uint reaching = ((1u << ubo.counts.x) - 1u) & ~(uint(max(objectTransform.params.z, 0.0) + 0.5) >> 1);
+    for (; reaching != 0u; reaching &= reaching - 1u) {
+        uint index = uint(findLSB(reaching));
+        LightData light = ubo.lights[index];
+        vec3 L;
+        float attenuation;
+        if (!lightIncidence(light, vWorldPosition, L, attenuation))
+            continue;
+        mediump float nDotL = dot(N, L);
+        if (nDotL <= -wrap.r)
+            continue;
+        vec3 radiance = light.colorIntensity.rgb * (light.colorIntensity.a * attenuation);
+        if (max(radiance.r, max(radiance.g, radiance.b)) * (nDotL + wrap.r) <= faint)
+            continue;
+        vec3 facing = nDotL < 0.0 ? -N : N;
+        mediump float visibility = isShadowLight(index) ? sampleShadow(vWorldPosition, abs(nDotL), facing)
+            : light.spotAndShadow.w > 0.5 ? lampShadowHard(light, vWorldPosition, facing, abs(nDotL)) : 1.0;
+        if (visibility <= 0.0)
+            continue;
+        radiance *= visibility;
+        diffuse += radiance * clamp((nDotL + wrap) / (1.0 + wrap), 0.0, 1.0);
+        // GGX with Smith's masking folded into one term (Karis' mobile fit).
+        vec3 H = normalize(V + L);
+        float nDotH = max(dot(N, H), 0.0);
+        float d = nDotH * nDotH * (alpha2 - 1.0) + 1.0;
+        shine += radiance * (max(nDotL, 0.0) * alpha2 / max(d * d, 1.0e-6));
+    }
+    vec3 diffuseColor = albedo * (1.0 - metallic);
+    vec3 f0 = skin ? vec3(0.028) : mix(vec3(mix(0.04, 0.02, puddle)), albedo, metallic);
+    vec2 gloss = environmentBrdf(roughness, nDotV);
+    vec3 mirror = (f0 * gloss.x + gloss.y) * (skin ? 0.8 : 1.0);
+    vec3 color = (diffuseColor * diffuse + mirror * shine * (0.25 * roughness + 0.25)) / kPi
+               + ubo.ambientColor.rgb * diffuseColor * occlusion;
+    vec3 R = reflect(-V, N);
+    if (ubo.probeOrigin.w > 0.0) {
+        vec3 mirrored;
+        vec3 bounced = bouncedLight(vWorldPosition, N, R, mirrored);
+        color += (bounced * diffuseColor + mirrored * mirror * roughness) / kPi;
+    }
+    if (ubo.atmosphere.w > 0.0) {
+        float maxMip = float(textureQueryLevels(skyMap) - 1);
+        vec3 scattered = textureLod(skyMap, skyMapUv(N), max(maxMip - 1.0, 0.0)).rgb;
+        vec3 sky = scattered * diffuseColor;
+        float horizon = clamp(1.0 + dot(R, N), 0.0, 1.0);
+        if ((uint(max(objectTransform.params.z, 0.0) + 0.5) & 1u) != 0u)
+            R.y = abs(R.y);
+        // What a rough surface mirrors is as blurred as what it scatters.
+        sky += (roughness > 0.6 ? scattered
+                                : textureLod(skyMap, skyMapUv(R), roughness * max(maxMip - 1.0, 0.0)).rgb)
+             * mirror * (horizon * horizon);
+        color += sky * (ubo.atmosphere.w * occlusion);
+    }
+    return color;
+}
+
 void main() {
     vec3 N = normalize(vNormalWorld);
     if (!gl_FrontFacing && material.doubleSided != 0u)
@@ -446,6 +515,7 @@ void main() {
     float roughness;
     float occlusion;
     float translucency = 0.0;
+    float skinVariance = 0.0;
     vec3 emissive = vec3(0.0);
     bool skin = false;
     if (materialKind() == 4u) {
@@ -495,6 +565,10 @@ void main() {
     smoothN = N;
     if ((kMaps & 4u) != 0u) {
         vec3 tangentNormal = texture(normalMap, normalUv + shift).xyz * 2.0 - 1.0;
+        // Pores and creases finer than a pixel average out to a shorter
+        // normal: they still scatter the shine (Toksvig).
+        float kept = clamp(length(tangentNormal), 0.5, 1.0);
+        skinVariance = (1.0 - kept) / kept;
         tangentNormal.xy *= material.normalScale;
         N = normalize(mat3(T, B, N) * tangentNormal);
     }
@@ -523,6 +597,10 @@ void main() {
 
     }
 
+    // Skin is matte. What shines on a man is a wide, weak sheen off a surface
+    // broken up by pores; blood and wet flesh, laid on below, stay glossy.
+    if (skin)
+        roughness = sqrt(sqrt(min(pow(mix(roughness, 1.0, 0.12), 4.0) + min(skinVariance, 0.25), 1.0)));
     if (kMarked) {
         applyWounds(vUv0, vWorldPosition, baseColor.rgb, roughness, N, occlusion);
         applyStain(vUv0, objectTransform.params.y, baseColor.rgb, roughness);
@@ -544,15 +622,27 @@ void main() {
                        baseColor.rgb, roughness, metallic, N)
         : 0.0;
 
+    if (kLite && kColourOnly && kKind != 2u) {
+        fragColor = vec4(finiteRadiance(liteLight(N, baseColor.rgb, metallic, roughness, occlusion, puddle, skin) + emissive),
+                         baseColor.a);
+        ambientColor = vec4(0.0);
+        surfaceOut = vec4(0.0);
+        return;
+    }
+
     vec3 V = normalize(ubo.cameraPosition.xyz - vWorldPosition);
     float nDotV = max(dot(N, V), 0.0);
-    // Skin reflects a little less than most dielectrics (index ~1.4).
+    // Skin reflects a little less than most dielectrics (index ~1.4), and its
+    // pores and creases hide a good part of that again, until something wet
+    // fills them.
+    float wetSkin = skin ? 1.0 - smoothstep(0.3, 0.5, roughness) : 0.0;
+    float sheen = skin ? mix(0.8, 1.0, wetSkin) : 1.0;
     vec3 f0 = skin ? vec3(0.028) : mix(vec3(mix(0.04, 0.02, puddle)), baseColor.rgb, metallic);
     // Red light travels furthest under skin before it comes back out, blue
     // the least: per channel, the diffuse sees a blurrier surface and wraps
     // further past the terminator, and shadow edges bleed red.
     const vec3 kSkinBlur = vec3(0.75, 0.45, 0.2);
-    const vec3 kSkinWrap = vec3(0.45, 0.2, 0.1);
+    const vec3 kSkinWrap = vec3(0.32, 0.14, 0.07);
     vec3 skinNr, skinNg, skinNb;
     if (skin) {
         skinNr = normalize(mix(N, smoothN, kSkinBlur.r));
@@ -618,20 +708,32 @@ void main() {
             vec3 nDotLc = vec3(dot(skinNr, L), dot(skinNg, L), dot(skinNb, L));
             vec3 wrapped = clamp((nDotLc + kSkinWrap) / (1.0 + kSkinWrap), 0.0, 1.0);
             vec3 shadowC = pow(vec3(max(visibility, 0.0)), vec3(0.55, 0.85, 1.0));
-            vec3 lit = baseColor.rgb / kPi * wrapped * shadowC;
+            // A lamp is not a point: close by, its size takes the edge off
+            // both how bright it gets and how sharp its shine is.
+            float away2 = light.positionType.w < 0.5 ? 1.0e6 : dot(light.positionType.xyz - vWorldPosition,
+                                                                  light.positionType.xyz - vWorldPosition);
+            const float kLampRadius = 0.12;
+            radiance *= away2 / (away2 + kLampRadius * kLampRadius);
+            // What is reflected off the top does not go in; and light that
+            // wraps round to the dark side is taken from the lit one.
+            float entering = 1.0 - fresnelSchlick(max(nDotL, 0.05), f0).g;
+            vec3 lit = baseColor.rgb / kPi * wrapped * shadowC * (entering * 0.92);
             // Through thin parts: strongest looking into the light.
             float through = translucency * (pow(clamp(dot(V, -L), 0.0, 1.0), 4.0) * 0.7 +
                                             max(-dot(smoothN, L), 0.0) * 0.3);
             lit += baseColor.rgb * vec3(1.0, 0.3, 0.16) * through * visibility / kPi;
             if (nDotL > 0.0) {
-                // Two lobes: the skin's sheen plus a tighter one from its oil.
+                // Two lobes: the skin's sheen and, much weaker, a somewhat
+                // tighter one from its oil.
+                float lamp = 0.5 * kLampRadius * inversesqrt(max(away2, 1.0e-4));
+                float wide = sqrt(min(roughness * roughness + lamp, 1.0));
+                float tight = sqrt(min(roughness * roughness * 0.55 + lamp, 1.0));
                 vec3 H = normalize(V + L);
                 float nDotH = max(dot(N, H), 0.0);
                 vec3 F = fresnelSchlick(max(dot(H, V), 0.0), f0);
-                float D = mix(distributionGgx(nDotH, roughness),
-                              distributionGgx(nDotH, max(roughness * 0.55, 0.08)), 0.2);
+                float D = mix(distributionGgx(nDotH, wide), distributionGgx(nDotH, tight), 0.15);
                 float G = geometrySchlickGgx(nDotV, roughness) * geometrySchlickGgx(nDotL, roughness);
-                lit += D * G * F / max(4.0 * nDotV, 1.0e-5) * visibility * mix(1.0, occlusion, 0.7);
+                lit += D * G * F * sheen / max(4.0 * nDotV, 1.0e-5) * visibility * mix(1.0, occlusion, 0.7);
             }
             directLighting += lit * radiance;
             continue;
@@ -656,7 +758,7 @@ void main() {
         vec3 bounced = bouncedLight(vWorldPosition, skin ? skinNg : N, reflect(-V, N), mirrored);
         vec2 gloss = environmentBrdf(roughness, nDotV);
         ambient += bounced / kPi * baseColor.rgb * (1.0 - metallic)
-                 + mirrored / kPi * (f0 * gloss.x + gloss.y) * roughness;
+                 + mirrored / kPi * (f0 * gloss.x + gloss.y) * roughness * sheen;
     }
     // The share of what a mirror here would show that this pixel reflects,
     // for the screen-space reflections.
@@ -676,16 +778,21 @@ void main() {
         vec2 brdf = environmentBrdf(roughness, nDotV);
         float horizon = clamp(1.0 + dot(R, N), 0.0, 1.0);
         vec3 diffuseSky = irradiance * baseColor.rgb * (1.0 - metallic) / kPi;
-        vec3 specularSky = prefiltered * (f0 * brdf.x + brdf.y) * horizon * horizon;
+        vec3 specularSky = prefiltered * (f0 * brdf.x + brdf.y) * horizon * horizon * sheen;
         ambient += ubo.atmosphere.w * occlusion * (diffuseSky + specularSky);
         // One scalar channel holds the share, so the per-channel F term is
         // taken at its luminance (nearly constant for dielectrics).
         float reflectance = dot(f0 * brdf.x + brdf.y, vec3(0.2126, 0.7152, 0.0722));
-        reflectionShare = max(reflectance, 0.0) * horizon * horizon;
+        reflectionShare = max(reflectance, 0.0) * horizon * horizon * (skin ? wetSkin : 1.0); // (dry skin mirrors nothing)
     }
     vec3 color = ambient + directLighting + emissive;
     // Linear HDR radiance; exposure and tonemapping happen in the post pass.
     fragColor = vec4(finiteRadiance(color), baseColor.a);
+    if (kColourOnly) {
+        ambientColor = vec4(0.0);
+        surfaceOut = vec4(0.0);
+        return;
+    }
     ambientColor = vec4(finiteRadiance(ambient), 1.0);
     // The surface as screen-space reflections see it: rg the world normal
     // (octahedral), b the occlusion its sky light was dimmed by in 15 steps

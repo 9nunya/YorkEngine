@@ -16,7 +16,7 @@ namespace york::render {
         // through a null Vulkan handle.
         if (!device_.isInitialized())
             return;
-        device_.getDevice().waitIdle();
+        device_.drain();
         destroy();
     }
 

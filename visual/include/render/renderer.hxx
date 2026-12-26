@@ -8,10 +8,12 @@
 #include <chrono>
 #include <span>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include <optional>
 
+#include "compute/context.hxx"
 #include "device.hxx"
 #include "depth_buffer.hxx"
 #include "frame_overlay.hxx"
@@ -152,6 +154,9 @@ namespace york::render {
         // fill (terrain + trees), so this scales frame time roughly with the
         // pixel count. YORK_RENDER_SCALE overrides it for tuning.
         void setRenderScale(float scale);
+        // What the GPU took for the last frame it finished (ms), told once; 0 when
+        // unknown or nothing has finished since.
+        [[nodiscard]] double takeGpuFrameMs() { return std::exchange(gpuFrameMs_, 0.0); }
         // Shadow atlas edge; takes effect at initialize() (0 = default).
         // Before initialize() it only records the size; after, it rebuilds the
         // atlas (idling the GPU), so call it from the thread that renders.
@@ -306,6 +311,8 @@ namespace york::render {
         std::unique_ptr<FluidRenderer> fluidRenderer_;
         // Null until a frame asks for liquid, and if it could not be made.
         [[nodiscard]] fluid::LiquidWorld *liquidWorld();
+        // The liquid that failed, kept: frames in flight may still read its buffers.
+        std::unique_ptr<fluid::LiquidWorld> failedLiquid_;
         std::unique_ptr<fluid::LiquidWorld> liquid_;
         bool liquidFailed_{false};
         std::vector<fluid::LiquidResult> liquidResults_;
@@ -336,6 +343,24 @@ namespace york::render {
         // Scratch for drawing solid objects nearest first.
         mutable std::vector<std::pair<uint32_t, std::size_t>> nearFirst_;
         mutable std::vector<std::size_t> nearFirstItems_;
+        // The solid draws of this pass, shaded once all their depth is down.
+        struct ObjectConstants {
+            glm::mat4 model;
+            glm::vec4 color;
+            glm::vec4 params;
+        };
+        struct LaterDraw {
+            vk::Pipeline pipeline;
+            vk::DescriptorSet material, wound, stain;
+            uint32_t object, indexCount, firstIndex;
+        };
+        struct LaterObject {
+            vk::Buffer vertices, indices;
+            vk::DeviceSize vertexOffset;
+            ObjectConstants constants;
+        };
+        mutable std::vector<LaterDraw> laterDraws_;
+        mutable std::vector<LaterObject> laterObjects_;
         std::unique_ptr<ShadowMap> lampFixed_;
         std::unique_ptr<ShadowMap> lampLive_;
         std::array<LampTile, types::kMaxFrameLights> lampTiles_{};
@@ -389,9 +414,8 @@ namespace york::render {
         // one after instead of standing idle in between.
         static constexpr uint32_t maxFramesInFlight = 2;
 
-        // Host-visible vertex memory for CPU-skinned meshes, one per frame
-        // slot so the CPU never writes what the GPU may still read. Grows to
-        // fit and is kept mapped.
+        // Mapped vertex memory written by the CPU, one per frame slot so it
+        // never writes what the GPU may still read. Grows to fit.
         struct DeformedVertexRing {
             vk::raii::DeviceMemory memory{nullptr};
             vk::raii::Buffer buffer{nullptr};
@@ -405,7 +429,25 @@ namespace york::render {
         static constexpr vk::DeviceSize kNoDeformation = ~vk::DeviceSize{0};
         // A frame reads its own skinned vertices and, for motion, those of the
         // frame before. With the frames in flight that makes one more than them.
+        // They are in the GPU's own memory (every pass reads them again), filled
+        // by recordSkinning: deformed there, or copied from `deformedStaging_`.
         std::array<DeformedVertexRing, maxFramesInFlight + 1> deformedRings_;
+        std::array<compute::Buffer, maxFramesInFlight> deformedStaging_, skinMatrices_;
+        struct RestingSkin {
+            compute::Buffer vertices, influences;
+            // Until they are copied, and while a frame may still read them.
+            compute::Buffer vertexStaging, influenceStaging;
+            uint64_t uploaded{0}, used{0}; // frame numbers
+        };
+        std::unordered_map<uint64_t, RestingSkin> restingSkins_; // by SkinBind::key
+        struct SkinDispatch {
+            uint64_t key{};
+            uint32_t count{}, firstMatrix{}, joints{}, firstFloat{};
+        };
+        std::vector<SkinDispatch> skinDispatches_;
+        std::vector<vk::BufferCopy> deformedCopies_;
+        std::unique_ptr<compute::Context> skinCompute_;
+        void recordSkinning(vk::raii::CommandBuffer &commandBuffer, uint32_t frameIndex, const RenderFrame &frame);
         std::size_t ringNow_{0};
         [[nodiscard]] const DeformedVertexRing &skinned() const { return deformedRings_[ringNow_]; }
         [[nodiscard]] const DeformedVertexRing &skinnedBefore() const {
@@ -557,6 +599,8 @@ namespace york::render {
         vk::raii::QueryPool timestampPool_{nullptr};
         double timestampPeriodNs_{0.0};
         bool gpuTimingEnabled_{false};
+        bool gpuStamps_{false};
+        double gpuFrameMs_{0.0};
         std::array<bool, maxFramesInFlight> gpuStageWritten_{};
         // The liquid's solver frame each slot recorded (0: none).
         std::array<uint64_t, maxFramesInFlight> liquidFrames_{};

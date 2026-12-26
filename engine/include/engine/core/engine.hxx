@@ -462,6 +462,8 @@ namespace york::engine {
             std::vector<render::RenderItem> items;
             // Backing store for every item's deformedVertices span, concatenated.
             std::vector<types::Vertex> deformedStore;
+            // And for their skinMatrices.
+            std::vector<glm::mat4> jointStore;
             // Backing store for every item's stainImpacts span, concatenated.
             std::vector<render::StainImpact> stainImpactStore;
             std::vector<render::InstanceBatch> batches;

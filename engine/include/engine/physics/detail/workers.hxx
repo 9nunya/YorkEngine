@@ -16,9 +16,26 @@ namespace york::engine::physics::detail {
         Workers &operator=(const Workers &) = delete;
         [[nodiscard]] unsigned count() const noexcept;
         void parallelFor(std::size_t count, const std::function<void(std::size_t, std::size_t)> &work);
+        // While on, idle workers wait spinning instead of going to sleep: for a run of
+        // short parallelFor calls whose serial gaps outlast the usual spin. Waking a
+        // sleeping thread takes longer than most of these jobs.
+        void stayAwake(bool on);
     private:
         class Impl;
         std::unique_ptr<Impl> impl_;
+    };
+
+    // Workers::stayAwake for a scope.
+    class AwakeWorkers {
+    public:
+        AwakeWorkers(Workers &workers, bool wanted) : workers_{wanted && workers.count() > 1 ? &workers : nullptr} {
+            if (workers_) workers_->stayAwake(true);
+        }
+        ~AwakeWorkers() { if (workers_) workers_->stayAwake(false); }
+        AwakeWorkers(const AwakeWorkers &) = delete;
+        AwakeWorkers &operator=(const AwakeWorkers &) = delete;
+    private:
+        Workers *workers_;
     };
 }
 

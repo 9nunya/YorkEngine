@@ -191,8 +191,7 @@ namespace york::render {
     Renderer::~Renderer() {
         // A failed device initialization must not turn into a crash during
         // exception unwinding; the null device has nothing to wait for.
-        if (device_.isInitialized())
-            device_.getDevice().waitIdle();
+        device_.drain();
         if (gpuTimingEnabled_)
             gpu_markers::destroy();
     }
@@ -244,8 +243,11 @@ namespace york::render {
 
     void Renderer::createGpuTimestamps() {
         gpuTimingEnabled_ = std::getenv("YORK_FRAME_TIMING") != nullptr;
+#if defined(__APPLE__)
+        // A tile GPU pays for every stamp, and nothing here has needed the time.
         if (!gpuTimingEnabled_)
             return;
+#endif
         const auto limits = device_.getPhysicalDevice().getProperties().limits;
         // A device that cannot timestamp (period 0) just skips GPU timing; the
         // CPU-side FrameProfiler still reports.
@@ -254,17 +256,20 @@ namespace york::render {
             gpuTimingEnabled_ = false;
             return;
         }
+        gpuStamps_ = true;
         timestampPeriodNs_ = limits.timestampPeriod;
         vk::QueryPoolCreateInfo info;
         info.queryType = vk::QueryType::eTimestamp;
         info.queryCount = kGpuStages * maxFramesInFlight;
         timestampPool_ = vk::raii::QueryPool{device_.getDevice(), info};
-        gpu_markers::create(device_.getDevice(), timestampPeriodNs_, maxFramesInFlight);
+        if (gpuTimingEnabled_)
+            gpu_markers::create(device_.getDevice(), timestampPeriodNs_, maxFramesInFlight);
     }
 
     void Renderer::writeGpuStage(vk::raii::CommandBuffer &commandBuffer, const uint32_t frameIndex,
                                  const GpuStage stage) {
-        if (!gpuTimingEnabled_)
+        // Only the whole frame is timed unless someone asked for its parts.
+        if (!gpuStamps_ || (!gpuTimingEnabled_ && stage != Begin && stage != End))
             return;
         // Begin marks the top of the frame; every later boundary marks the
         // point where all prior passes have drained, so consecutive deltas are
@@ -275,9 +280,20 @@ namespace york::render {
     }
 
     void Renderer::readGpuTimestamps(const uint32_t frameIndex) {
-        if (!gpuTimingEnabled_ || !gpuStageWritten_[frameIndex])
+        gpuFrameMs_ = 0.0;
+        if (!gpuStamps_ || !gpuStageWritten_[frameIndex])
             return;
         const uint32_t base = frameIndex * kGpuStages;
+        const auto stamp = [&](const GpuStage stage) {
+            const auto [result, value] = timestampPool_.getResult<std::uint64_t>(
+                base + stage, 1, sizeof(std::uint64_t), vk::QueryResultFlagBits::e64);
+            return result == vk::Result::eSuccess ? value : std::uint64_t{0};
+        };
+        const std::uint64_t began = stamp(Begin), ended = stamp(End);
+        if (began != 0 && ended > began)
+            gpuFrameMs_ = static_cast<double>(ended - began) * timestampPeriodNs_ * 1.0e-6;
+        if (!gpuTimingEnabled_)
+            return;
         const auto [result, stamps] = timestampPool_.getResults<std::uint64_t>(
             base, kGpuStages, kGpuStages * sizeof(std::uint64_t), sizeof(std::uint64_t), vk::QueryResultFlagBits::e64);
         if (result != vk::Result::eSuccess)
@@ -890,15 +906,20 @@ namespace york::render {
         // Timestamp queries must be reset on the device before they are
         // written; this slot's range is reset here, read back next time this
         // slot comes round (after its fence).
-        if (gpuTimingEnabled_) {
+        if (gpuStamps_) {
             commandBuffer.resetQueryPool(*timestampPool_, frameIndex * kGpuStages, kGpuStages);
             gpuStageWritten_[frameIndex] = true;
+        }
+        if (gpuTimingEnabled_) {
             gpu_markers::beginSlot(commandBuffer, frameIndex);
         }
         writeGpuStage(commandBuffer, frameIndex, Begin);
         ++gTriangles.frames;
 
-        // Stains first: every pass below may sample the atlases.
+        // Bodies first: the stains are laid on them as they stand now.
+        recordSkinning(commandBuffer, frameIndex, frame);
+        gpu_markers::mark(commandBuffer, "skinning");
+        // Then the stains: every pass below may sample the atlases.
         recordStains(commandBuffer, frameIndex, assets, frame);
         gpu_markers::mark(commandBuffer, "stains");
         // The GPU liquid's step, then the liquids' particles and the
@@ -910,7 +931,7 @@ namespace york::render {
                 liquidFrames_[frameIndex] = liquid_->record(*commandBuffer);
             } catch (const std::exception &error) {
                 LOG_ERROR("the GPU liquid could not step and is switched off: {}", error.what());
-                liquid_.reset();
+                failedLiquid_ = std::move(liquid_);
                 liquidFailed_ = true;
             }
         }
@@ -924,10 +945,11 @@ namespace york::render {
         // by the scene pass, wherever that one draws.
         findMovers(assets, frame);
         recordShadowPass(commandBuffer, frameIndex, assets, frame);
+        gpu_markers::mark(commandBuffer, "sunShadow");
         recordLampShadows(commandBuffer, frameIndex, assets, frame);
         recordLightProbes(commandBuffer, frame);
         writeGpuStage(commandBuffer, frameIndex, AfterShadow);
-        gpu_markers::mark(commandBuffer, "shadow");
+        gpu_markers::mark(commandBuffer, "lampShadow");
 
         if (viewportExtent_) {
             // Offscreen mode: scene into this slot's target, then the window
@@ -1137,6 +1159,26 @@ namespace york::render {
         if (frame.sky.enabled)
             atmosphere_->recordSky(commandBuffer, frameIndex, frameSet, extent);
         commandBuffer.endRendering();
+        // Intel's Windows driver keeps this pass's number of colour targets, and
+        // crashes in the next pass without depth that has another number (the
+        // screen passes: one). An empty pass with one and the depth resets it.
+        static const bool intel = device_.getPhysicalDevice().getProperties().vendorID == 0x8086u;
+        if (intel) {
+            constexpr auto depthTests = vk::PipelineStageFlagBits::eEarlyFragmentTests |
+                                        vk::PipelineStageFlagBits::eLateFragmentTests;
+            const vk::MemoryBarrier written{
+                .srcAccessMask = vk::AccessFlagBits::eDepthStencilAttachmentWrite,
+                .dstAccessMask = vk::AccessFlagBits::eDepthStencilAttachmentRead |
+                                 vk::AccessFlagBits::eDepthStencilAttachmentWrite};
+            commandBuffer.pipelineBarrier(depthTests, depthTests, {}, written, {}, {});
+            vk::RenderingAttachmentInfo kept;
+            kept.imageView = depthBuffer.view();
+            kept.imageLayout = vk::ImageLayout::eDepthStencilAttachmentOptimal;
+            kept.loadOp = vk::AttachmentLoadOp::eLoad;
+            kept.storeOp = vk::AttachmentStoreOp::eStore;
+            commandBuffer.beginRendering(RenderPipeline::depthOnlyRendering(vk::Rect2D{{0, 0}, {1, 1}}, kept));
+            commandBuffer.endRendering();
+        }
         writeGpuStage(commandBuffer, frameIndex, AfterOpaque);
         gpu_markers::mark(commandBuffer, "opaque: sky");
 
@@ -1852,33 +1894,142 @@ namespace york::render {
         auto &sparse = indexedDeformedOffsets_[frameIndex];
         sparse.clear();
         ring.cutAway.clear();
+        skinDispatches_.clear();
+        deformedCopies_.clear();
         if (!indexed)
             ring.offsets.assign(frame.items.size(), kNoDeformation);
         const auto count = nonSpatialCount(frame.items.size());
-        vk::DeviceSize needed = 0;
+        vk::DeviceSize needed = 0, copied = 0;
+        std::size_t matrices = 0;
         for (std::size_t i = 0; i < count; ++i) {
             const auto &item = frame.items[nonSpatialIndex(i)];
-            if (item.visible && !item.deformedVertices.empty())
-                needed += item.deformedVertices.size_bytes();
+            if (!item.visible || !item.deforms())
+                continue;
+            needed += item.ownVertices() * sizeof(types::Vertex);
+            if (item.skin != nullptr)
+                matrices += item.skinMatrices.size();
+            else
+                copied += item.deformedVertices.size_bytes();
         }
         if (needed == 0)
             return;
-        reserveRing(ring, needed);
-        vk::DeviceSize offset = 0;
-        auto *bytes = static_cast<std::byte *>(ring.mapped);
+        if (needed > ring.capacity) {
+            // This slot's fence has signalled, so its old buffer is idle.
+            const vk::DeviceSize capacity = std::max<vk::DeviceSize>(needed + needed / 2, 64 * 1024);
+            ring.buffer = nullptr;
+            ring.memory = nullptr;
+            auto allocation = util::vulkan::createBuffer(
+                device_, capacity, vk::BufferUsageFlagBits::eVertexBuffer | vk::BufferUsageFlagBits::eStorageBuffer |
+                    vk::BufferUsageFlagBits::eTransferDst, vk::MemoryPropertyFlagBits::eDeviceLocal);
+            ring.memory = std::move(allocation.memory);
+            ring.buffer = std::move(allocation.buffer);
+            ring.capacity = capacity;
+        }
+        const auto reserve = [this](compute::Buffer &buffer, const vk::DeviceSize bytes) {
+            if (bytes > buffer.size())
+                buffer = compute::Buffer{device_, bytes + bytes / 2, compute::Memory::Shared};
+        };
+        reserve(deformedStaging_[frameIndex], copied);
+        reserve(skinMatrices_[frameIndex], matrices * sizeof(glm::mat4));
+        auto *staging = static_cast<std::byte *>(deformedStaging_[frameIndex].mapped());
+        auto *joints = static_cast<glm::mat4 *>(skinMatrices_[frameIndex].mapped());
+        vk::DeviceSize offset = 0, stagingOffset = 0;
+        uint32_t firstMatrix = 0;
         for (std::size_t i = 0; i < count; ++i) {
             const auto index = nonSpatialIndex(i);
             const RenderItem &item = frame.items[index];
-            if (!item.visible || item.deformedVertices.empty())
+            if (!item.visible || !item.deforms())
                 continue;
-            std::memcpy(bytes + offset, item.deformedVertices.data(), item.deformedVertices.size_bytes());
-            // HideUnder marks the skin it cuts away with a negative alpha.
-            if (std::ranges::any_of(item.deformedVertices, [](const types::Vertex &v) { return v.color.a < 0.0f; }))
+            const vk::DeviceSize bytes = item.ownVertices() * sizeof(types::Vertex);
+            bool cut;
+            if (item.skin != nullptr) {
+                std::ranges::copy(item.skinMatrices, joints + firstMatrix);
+                skinDispatches_.push_back({item.skin->key, static_cast<uint32_t>(item.ownVertices()), firstMatrix,
+                                           static_cast<uint32_t>(item.skinMatrices.size()),
+                                           static_cast<uint32_t>(offset / sizeof(float))});
+                firstMatrix += static_cast<uint32_t>(item.skinMatrices.size());
+                cut = !item.skin->hidden.empty();
+            } else {
+                std::memcpy(staging + stagingOffset, item.deformedVertices.data(), bytes);
+                deformedCopies_.push_back({.srcOffset = stagingOffset, .dstOffset = offset, .size = bytes});
+                stagingOffset += bytes;
+                // HideUnder marks the skin it cuts away with a negative alpha.
+                cut = std::ranges::any_of(item.deformedVertices, [](const types::Vertex &v) { return v.color.a < 0.0f; });
+            }
+            if (cut)
                 ring.cutAway.push_back(offset);
             if (indexed) sparse.emplace(index, offset);
             else ring.offsets[index] = offset;
-            offset += item.deformedVertices.size_bytes();
+            offset += bytes;
         }
+    }
+
+    void Renderer::recordSkinning(vk::raii::CommandBuffer &commandBuffer, const uint32_t frameIndex,
+                                  const RenderFrame &frame) {
+        // A skin nobody has named for a while goes; no frame in flight reads it.
+        constexpr uint64_t kKeep = 240;
+        std::erase_if(restingSkins_, [&](const auto &entry) { return entry.second.used + kKeep < frameNumber_; });
+        for (auto &[key, resting] : restingSkins_)
+            if (resting.vertexStaging.valid() && resting.uploaded + maxFramesInFlight < frameNumber_)
+                resting.vertexStaging = {}, resting.influenceStaging = {};
+        if (skinDispatches_.empty() && deformedCopies_.empty())
+            return;
+        const vk::CommandBuffer commands = *commandBuffer;
+        const DeformedVertexRing &ring = deformedRings_[ringNow_];
+        bool uploaded = false;
+        for (const RenderItem &item : frame.items) {
+            if (item.skin == nullptr)
+                continue;
+            RestingSkin &resting = restingSkins_[item.skin->key];
+            resting.used = frameNumber_;
+            if (resting.vertices.valid() || !item.visible)
+                continue;
+            const SkinBind &bind = *item.skin;
+            resting.vertexStaging = compute::Buffer{device_, bind.vertices.size_bytes(), compute::Memory::Shared};
+            resting.influenceStaging = compute::Buffer{device_, bind.influences.size_bytes(), compute::Memory::Shared};
+            resting.vertices = compute::Buffer{device_, bind.vertices.size_bytes(), compute::Memory::Device};
+            resting.influences = compute::Buffer{device_, bind.influences.size_bytes(), compute::Memory::Device};
+            const auto vertices = resting.vertexStaging.view<types::Vertex>();
+            for (std::size_t v = 0; v < bind.vertices.size(); ++v) {
+                types::Vertex vertex = bind.vertices[v];
+                // A negative alpha is skin cut away under a garment (standard.frag).
+                vertex.color = glm::vec4{1.0f, 1.0f, 1.0f, !bind.hidden.empty() && bind.hidden[v] != 0 ? -1.0f : 1.0f};
+                vertices[v] = vertex;
+            }
+            std::memcpy(resting.influenceStaging.mapped(), bind.influences.data(), bind.influences.size_bytes());
+            commandBuffer.copyBuffer(resting.vertexStaging.handle(), resting.vertices.handle(),
+                                vk::BufferCopy{.size = bind.vertices.size_bytes()});
+            commandBuffer.copyBuffer(resting.influenceStaging.handle(), resting.influences.handle(),
+                                vk::BufferCopy{.size = bind.influences.size_bytes()});
+            resting.uploaded = frameNumber_;
+            uploaded = true;
+        }
+        if (!deformedCopies_.empty())
+            commandBuffer.copyBuffer(deformedStaging_[frameIndex].handle(), *ring.buffer, deformedCopies_);
+        if (!skinDispatches_.empty()) {
+            if (skinCompute_ == nullptr)
+                skinCompute_ = std::make_unique<compute::Context>(device_, pipeline_.shaderProvider(), pipeline_.shaderDirectory());
+            skinCompute_->beginFrame(frameIndex);
+            if (uploaded)
+                skinCompute_->barrier(commands, vk::PipelineStageFlagBits::eTransfer, vk::AccessFlagBits::eTransferWrite,
+                                      vk::PipelineStageFlagBits::eComputeShader, vk::AccessFlagBits::eShaderRead);
+            struct Push {
+                uint32_t count, firstMatrix, joints, firstFloat;
+            };
+            const compute::Kernel &skin = skinCompute_->kernel("compute/skin.comp", 4, sizeof(Push));
+            for (const SkinDispatch &one : skinDispatches_) {
+                const RestingSkin &resting = restingSkins_.at(one.key);
+                skinCompute_->dispatch(commands, skin,
+                                       {resting.vertices, resting.influences, skinMatrices_[frameIndex],
+                                        compute::BufferRange{*ring.buffer}},
+                                       Push{one.count, one.firstMatrix, one.joints, one.firstFloat},
+                                       compute::Context::groupsFor(one.count));
+            }
+        }
+        const vk::MemoryBarrier written{.srcAccessMask = vk::AccessFlagBits::eShaderWrite | vk::AccessFlagBits::eTransferWrite,
+                                        .dstAccessMask = vk::AccessFlagBits::eVertexAttributeRead};
+        commandBuffer.pipelineBarrier(vk::PipelineStageFlagBits::eComputeShader | vk::PipelineStageFlagBits::eTransfer,
+                                 vk::PipelineStageFlagBits::eVertexInput, {}, written, {}, {});
     }
 
     void Renderer::recordStains(vk::raii::CommandBuffer &commandBuffer, const uint32_t frameIndex,
@@ -1962,7 +2113,7 @@ namespace york::render {
         if (!revision || prefix < 128) return;
         for (std::size_t i = 0; i < prefix; ++i) {
             const RenderItem &item = frame.items[i];
-            if (!item.stableSpatialBounds || !item.deformedVertices.empty() || item.stainSurface != 0) {
+            if (!item.stableSpatialBounds || item.deforms() || item.stainSurface != 0) {
                 uncached.push_back(i);
                 continue;
             }
@@ -2057,7 +2208,7 @@ namespace york::render {
         // Scenery whose lamp shadow can be kept from frame to frame. Without
         // a spatial revision nothing says when it moves, so nothing is kept.
         bool castsFixedShadow(const RenderFrame &frame, const RenderItem &item) {
-            return frame.spatialRevision != 0 && item.stableSpatialBounds && item.deformedVertices.empty();
+            return frame.spatialRevision != 0 && item.stableSpatialBounds && !item.deforms();
         }
 
         // What moves, as a world sphere. A skinned item's vertices are this
@@ -2065,6 +2216,12 @@ namespace york::render {
         glm::vec4 movingSphere(const VisualAssets &assets, const RenderItem &item) {
             glm::vec3 lo{0.0f}, hi{0.0f};
             float slack = 0.0f;
+            if (item.skin != nullptr) {
+                const glm::mat4 &at = item.worldTransform;
+                return {glm::vec3{at * glm::vec4{glm::vec3{item.skinBounds}, 1.0f}},
+                        item.skinBounds.w * std::max({glm::length(glm::vec3{at[0]}), glm::length(glm::vec3{at[1]}),
+                                                      glm::length(glm::vec3{at[2]})})};
+            }
             if (const auto &vertices = item.deformedVertices; !vertices.empty()) {
                 lo = hi = vertices.front().position;
                 const std::size_t step = std::clamp<std::size_t>(vertices.size() / 256, 1, 32);
@@ -2180,7 +2337,7 @@ namespace york::render {
                 // wall is as near as its near end.
                 const glm::mat4 &world = item.worldTransform;
                 const glm::vec3 local{glm::inverse(world) * glm::vec4{cameraPosition, 1.0f}};
-                const glm::vec3 nearest = item.deformedVertices.empty()
+                const glm::vec3 nearest = !item.deforms()
                     ? glm::vec3{world * glm::vec4{glm::clamp(local, mesh.boundsMin(), mesh.boundsMax()), 1.0f}}
                     : glm::vec3{movingSphere(assets, item)};
                 const float step = std::min(glm::distance(nearest, cameraPosition) * 0.5f, 60000.0f);
@@ -2192,6 +2349,21 @@ namespace york::render {
                 nearFirstItems_.push_back(index);
             visible = &nearFirstItems_;
         }
+        // Even so most pixels were shaded twice and more (2.4 times on the
+        // measured scene): draw the depth of it all first, which costs next to
+        // nothing, then shade only what is in sight.
+        static const bool depthFirstAllowed = [] {
+            const char *forced = std::getenv("YORK_DEPTH_FIRST");
+            return forced == nullptr || forced[0] != '0';
+        }();
+        const bool depthFirst = depthFirstAllowed && nearFirst && !shadowPass && !transparentPass && bindMaterials &&
+                                surfaces == Surfaces::Solid && pipeline.getDepthFirstPipeline();
+        if (depthFirst) {
+            laterDraws_.clear();
+            laterObjects_.clear();
+            boundPipeline = pipeline.getDepthFirstPipeline();
+            commandBuffer.bindPipeline(vk::PipelineBindPoint::eGraphics, boundPipeline);
+        }
         const auto candidateCount = visible ? visible->size() : frame.items.size();
         for (std::size_t index = 0; index < candidateCount; ++index) {
             const auto itemIndex = visible ? (*visible)[index] : index;
@@ -2199,7 +2371,7 @@ namespace york::render {
             if (!item.visible)
                 continue;
             if (casters != Casters::All) {
-                const bool fixed = castsFixedShadow(frame, item) || (transparentPass && !item.deformedVertices.empty());
+                const bool fixed = castsFixedShadow(frame, item) || (transparentPass && item.deforms());
                 if ((casters == Casters::Fixed) != fixed)
                     continue;
             }
@@ -2221,13 +2393,13 @@ namespace york::render {
             const float boundScale = std::max({glm::length(glm::vec3(worldMatrix[0])),
                                                glm::length(glm::vec3(worldMatrix[1])),
                                                glm::length(glm::vec3(worldMatrix[2]))});
-            const glm::vec4 bound = !item.deformedVertices.empty()
+            const glm::vec4 bound = item.deforms()
                 ? movingSphere(assets, item)
                 : glm::vec4{glm::vec3(worldMatrix * glm::vec4((mesh.boundsMin() + mesh.boundsMax()) * 0.5f, 1.0f)),
                             0.5f * glm::length(boundsSize) * boundScale};
             const glm::vec3 boundCenter{bound};
             const float boundRadius = bound.w;
-            const bool bounded = hasBounds || !item.deformedVertices.empty();
+            const bool bounded = hasBounds || item.deforms();
             if (bounded && !sphereInClip(cullViewProj, bound))
                 continue;
 
@@ -2246,11 +2418,7 @@ namespace york::render {
                     sizeof(clip),
                     &clip);
             } else {
-                struct ObjectConstants {
-                    glm::mat4 model;
-                    glm::vec4 color;
-                    glm::vec4 params;
-                } constants{item.worldTransform, item.color,
+                const ObjectConstants constants{item.worldTransform, item.color,
                             {item.roughnessOverride, item.stainAbsorbency,
                              // Bit 0 open water, then the lights it need not ask.
                              static_cast<float>((item.waterSurface ? 1u : 0u) |
@@ -2263,6 +2431,8 @@ namespace york::render {
                     0,
                     sizeof(constants),
                     &constants);
+                if (depthFirst)
+                    laterObjects_.push_back({vertexBuffer, geometry.getIndexBuffer(), vertexOffset, constants});
             }
 
             // A deformed (skinned) item always draws its full-detail indices.
@@ -2317,6 +2487,7 @@ namespace york::render {
                         variant.marked = woundSet != woundAtlases_->defaultSampleSet() ||
                                          stainSet != stainAtlases_->defaultSampleSet();
                         variant.lite = lite_;
+                        variant.colourOnly = frame.post.ambientOcclusion <= 0.0f && frame.post.reflections <= 0.0f;
                         variant.cut = !solid && !isTransparent;
                         variant.blended = isTransparent;
                         return pipeline.getMaterialPipeline(variant);
@@ -2324,6 +2495,14 @@ namespace york::render {
                     const vk::Pipeline wantedPipeline = shadowPass
                         ? solid ? *pipeline.getSolidShadowPipeline() : *pipeline.getShadowPipeline()
                         : materialPipeline();
+                    if (depthFirst) {
+                        commandBuffer.drawIndexed(range->indexCount, 1, range->firstIndex, 0, 0);
+                        laterDraws_.push_back({wantedPipeline, materialSet, woundSet, stainSet,
+                                               static_cast<uint32_t>(laterObjects_.size() - 1),
+                                               range->indexCount, range->firstIndex});
+                        gTriangles.scene += range->indexCount / 3;
+                        continue;
+                    }
                     if (wantedPipeline != boundPipeline) {
                         commandBuffer.bindPipeline(vk::PipelineBindPoint::eGraphics, wantedPipeline);
                         boundPipeline = wantedPipeline;
@@ -2365,6 +2544,34 @@ namespace york::render {
                     range->indexCount / 3;
             }
         }
+        if (!depthFirst)
+            return;
+        uint32_t boundObject = ~0u;
+        const auto bindSet = [&](const uint32_t slot, vk::DescriptorSet &bound, const vk::DescriptorSet wanted) {
+            if (bound == wanted)
+                return;
+            commandBuffer.bindDescriptorSets(vk::PipelineBindPoint::eGraphics, pipelineLayout, slot, std::array{wanted}, {});
+            bound = wanted;
+        };
+        for (const LaterDraw &draw : laterDraws_) {
+            if (draw.object != boundObject) {
+                const LaterObject &object = laterObjects_[draw.object];
+                commandBuffer.bindVertexBuffers(0, object.vertices, object.vertexOffset);
+                commandBuffer.bindIndexBuffer(object.indices, 0, vk::IndexType::eUint32);
+                commandBuffer.pushConstants<ObjectConstants>(
+                    pipelineLayout, vk::ShaderStageFlagBits::eVertex | vk::ShaderStageFlagBits::eFragment, 0,
+                    object.constants);
+                boundObject = draw.object;
+            }
+            if (draw.pipeline != boundPipeline) {
+                commandBuffer.bindPipeline(vk::PipelineBindPoint::eGraphics, draw.pipeline);
+                boundPipeline = draw.pipeline;
+            }
+            bindSet(1, boundMaterial, draw.material);
+            bindSet(2, boundStain, draw.stain);
+            bindSet(3, boundWound, draw.wound);
+            commandBuffer.drawIndexed(draw.indexCount, 1, draw.firstIndex, 0, 0);
+        }
     }
 
     void Renderer::recordVelocity(vk::raii::CommandBuffer &commandBuffer, const uint32_t frameIndex,
@@ -2373,6 +2580,11 @@ namespace york::render {
         postProcess_->setPartsMoved(false);
         if (frame.post.motionBlur <= 0.0f && frame.post.antiAliasing != AntiAliasing::TAA) {
             previousPartsViewProj_.reset();
+            // FXAA's shader names it without reading it.
+            transitionImageLayout(commandBuffer, postProcess_->velocityImage(frameIndex), vk::ImageAspectFlagBits::eColor,
+                                  vk::ImageLayout::eUndefined, vk::ImageLayout::eShaderReadOnlyOptimal,
+                                  vk::PipelineStageFlagBits::eFragmentShader, vk::AccessFlagBits::eNone,
+                                  vk::PipelineStageFlagBits::eFragmentShader, vk::AccessFlagBits::eShaderRead);
             return;
         }
         transitionImageLayout(commandBuffer, postProcess_->velocityImage(frameIndex), vk::ImageAspectFlagBits::eColor,
@@ -2411,7 +2623,7 @@ namespace york::render {
             if (!item.visible || item.motionKey == 0)
                 continue;
             const PartMotion now{item.worldTransform, item.mesh, deformedOffset(frameIndex, index),
-                                 item.deformedVertices.size()};
+                                 item.ownVertices()};
             parts_[item.motionKey] = now;
             const auto found = previousParts_.find(item.motionKey);
             if (!previousPartsViewProj_ || found == previousParts_.end())
@@ -2589,7 +2801,7 @@ namespace york::render {
             depth.loadOp = casters == Casters::Fixed ? vk::AttachmentLoadOp::eClear : vk::AttachmentLoadOp::eLoad;
             depth.storeOp = vk::AttachmentStoreOp::eStore;
             depth.clearValue = {.depthStencil = {.depth = 1.0f, .stencil = 0}};
-            commandBuffer.beginRendering(vk::RenderingInfo{.renderArea = rect, .layerCount = 1, .pDepthAttachment = &depth});
+            commandBuffer.beginRendering(RenderPipeline::depthOnlyRendering(rect, depth));
             commandBuffer.bindPipeline(vk::PipelineBindPoint::eGraphics, pipeline_.getShadowPipeline());
             commandBuffer.bindDescriptorSets(vk::PipelineBindPoint::eGraphics, *pipeline_.getShadowPipelineLayout(), 0,
                                              *descriptorSets_[frameIndex], {});
@@ -2714,11 +2926,8 @@ namespace york::render {
             depthAttachment.imageLayout = drawLayout;
             depthAttachment.loadOp = vk::AttachmentLoadOp::eLoad;
             depthAttachment.storeOp = vk::AttachmentStoreOp::eStore;
-            vk::RenderingInfo renderingInfo;
-            renderingInfo.renderArea = vk::Rect2D{{0, 0}, atlas.extent()};
-            renderingInfo.layerCount = 1;
-            renderingInfo.pDepthAttachment = &depthAttachment;
-            commandBuffer.beginRendering(renderingInfo);
+            commandBuffer.beginRendering(
+                RenderPipeline::depthOnlyRendering(vk::Rect2D{{0, 0}, atlas.extent()}, depthAttachment));
             commandBuffer.bindPipeline(vk::PipelineBindPoint::eGraphics, pipeline_.getShadowPipeline());
             const std::array sets{*descriptorSets_[frameIndex]};
             commandBuffer.bindDescriptorSets(vk::PipelineBindPoint::eGraphics, *pipeline_.getShadowPipelineLayout(),
@@ -2842,15 +3051,7 @@ namespace york::render {
         depthAttachment.clearValue = {.depthStencil = {.depth = 1.0f, .stencil = 0}};
 
         const vk::Extent2D shadowExtent = shadowMap_->extent();
-        vk::RenderingInfo renderingInfo;
-        renderingInfo.renderArea = vk::Rect2D{{0, 0}, shadowExtent};
-        renderingInfo.layerCount = 1;
-        // A depth-only pass: no color attachments at all.
-        renderingInfo.colorAttachmentCount = 0;
-        renderingInfo.pColorAttachments = nullptr;
-        renderingInfo.pDepthAttachment = &depthAttachment;
-
-        commandBuffer.beginRendering(renderingInfo);
+        commandBuffer.beginRendering(RenderPipeline::depthOnlyRendering(vk::Rect2D{{0, 0}, shadowExtent}, depthAttachment));
 
         commandBuffer.bindPipeline(vk::PipelineBindPoint::eGraphics, pipeline_.getShadowPipeline());
 
@@ -3152,7 +3353,7 @@ namespace york::render {
             world->step(frame);
         } catch (const std::exception &error) {
             LOG_ERROR("the GPU liquid could not step and is switched off: {}", error.what());
-            liquid_.reset();
+            failedLiquid_ = std::move(liquid_);
             liquidFailed_ = true;
             return;
         }

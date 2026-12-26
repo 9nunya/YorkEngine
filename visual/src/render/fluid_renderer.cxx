@@ -116,6 +116,36 @@ namespace york::render {
                 maximum_ = glm::max(maximum_, glm::max(hi / nearW, hi / farW));
             }
 
+            // A box, far tighter than the sphere round it when it is flat: blood
+            // on a floor. The part of its edges before the eye bounds what shows
+            // of it, for the eye outside; from inside it is on the whole screen.
+            void addBox(const glm::vec3 lo, const glm::vec3 hi) {
+                constexpr float kNearest = 1.0e-3f;
+                std::array<glm::vec4, 8> corners;
+                for (int i = 0; i < 8; ++i)
+                    corners[static_cast<std::size_t>(i)] =
+                        vp_ * glm::vec4{(i & 1) != 0 ? hi.x : lo.x, (i & 2) != 0 ? hi.y : lo.y, (i & 4) != 0 ? hi.z : lo.z, 1.0f};
+                const auto show = [this](const glm::vec4 &p) {
+                    minimum_ = glm::min(minimum_, glm::vec2{p} / p.w);
+                    maximum_ = glm::max(maximum_, glm::vec2{p} / p.w);
+                };
+                // Cut by the eye's plane the box can reach the sides of the
+                // screen between its edges: those are then found by the cut.
+                for (int i = 0; i < 8; ++i) {
+                    const glm::vec4 &a = corners[static_cast<std::size_t>(i)];
+                    if (a.w >= kNearest)
+                        show(a);
+                    for (const int axis : {1, 2, 4}) {
+                        const int j = i | axis;
+                        if (j == i)
+                            continue;
+                        const glm::vec4 &b = corners[static_cast<std::size_t>(j)];
+                        if ((a.w >= kNearest) != (b.w >= kNearest))
+                            show(a + (b - a) * ((kNearest - a.w) / (b.w - a.w)));
+                    }
+                }
+            }
+
             std::optional<vk::Rect2D> rect(vk::Extent2D extent) const {
                 // Kept on screen before it becomes pixels: a footprint many
                 // screens wide would overflow the integer rectangle.
@@ -133,7 +163,7 @@ namespace york::render {
         private:
             glm::mat4 vp_;
             glm::vec4 scale_;
-            glm::vec2 minimum_{1.0f}, maximum_{-1.0f};
+            glm::vec2 minimum_{std::numeric_limits<float>::max()}, maximum_{std::numeric_limits<float>::lowest()};
         };
 
         // `rect` grown by `x`, `y` pixels each side, kept on screen.
@@ -423,15 +453,16 @@ namespace york::render {
             .depthTestEnable = depthTest, .depthWriteEnable = depthTest, .depthCompareOp = vk::CompareOp::eLess,
         };
         const vk::PipelineColorBlendAttachmentState blend = blendState(additive);
-        const vk::PipelineColorBlendStateCreateInfo colorBlend{.attachmentCount = shadow ? 0u : 1u,
+        const vk::PipelineColorBlendStateCreateInfo colorBlend{.attachmentCount = 1u,
                                                                .pAttachments = &blend};
         constexpr vk::DynamicState dynamicStates[]{vk::DynamicState::eViewport, vk::DynamicState::eScissor};
         const vk::PipelineDynamicStateCreateInfo dynamic{
             .dynamicStateCount = static_cast<uint32_t>(std::size(dynamicStates)), .pDynamicStates = dynamicStates,
         };
         vk::PipelineRenderingCreateInfo rendering;
-        rendering.colorAttachmentCount = shadow ? 0 : 1;
-        rendering.pColorAttachmentFormats = shadow ? nullptr : &color;
+        // Shadow casters: undefined (RenderPipeline::depthOnlyRendering).
+        rendering.colorAttachmentCount = 1;
+        rendering.pColorAttachmentFormats = &color;
         rendering.depthAttachmentFormat = depth;
 
         vk::GraphicsPipelineCreateInfo createInfo;
@@ -917,9 +948,13 @@ namespace york::render {
                 coverage.add(glm::vec3{stain.positionRadius}, reach);
             }
             if (pool) {
-                const glm::vec3 lo = report->boundsMin - glm::vec3{0.3f, 0.05f, 0.3f};
-                const glm::vec3 hi = report->boundsMax + glm::vec3{0.3f, 0.05f, 0.3f};
-                coverage.add(0.5f * (lo + hi), 0.5f * glm::length(hi - lo));
+                // Up and down as far from a cell's bed as fluid_pool.frag still
+                // takes a surface for it: on a slope that is most of a cell.
+                const float slope = 0.02f + 0.75f * layer->placements()[fluid::SurfaceLayer::kLevels - 1].cellSize;
+                const glm::vec3 around{0.3f, std::max(slope, 0.05f), 0.3f};
+                const glm::vec3 lo = report->boundsMin - around;
+                const glm::vec3 hi = report->boundsMax + around;
+                coverage.addBox(lo, hi);
             }
             const std::optional<vk::Rect2D> onScreen = coverage.rect(extent);
             if (!onScreen)
@@ -1065,9 +1100,8 @@ namespace york::render {
                 // bounds, grown by its motion since), each drop at most its
                 // longest stretch beyond it.
                 radius = std::max(fluid.radius, 1.0e-4f);
-                const glm::vec3 centre = 0.5f * (slot.gpuBounds.first + slot.gpuBounds.second);
-                const float half = 0.5f * glm::length(slot.gpuBounds.second - slot.gpuBounds.first);
-                coverage.add(centre, half + longest * radius * 1.5f);
+                const glm::vec3 reach{longest * radius * 1.5f};
+                coverage.addBox(slot.gpuBounds.first - reach, slot.gpuBounds.second + reach);
             } else {
                 for (const FluidParticle &particle : fluid.particles) {
                     const float r = particle.positionRadius.w;

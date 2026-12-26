@@ -30,6 +30,7 @@ namespace york::render::gpu_markers {
             std::vector<Slot> slots;
             uint32_t current{0};
             bool recording{false};
+            bool checkpoints{false};
             std::vector<Total> totals;
             uint64_t frames{0};
             std::vector<double> frameMs;
@@ -70,6 +71,21 @@ namespace york::render::gpu_markers {
         return state().recording;
     }
 
+    void useCheckpoints(const bool on) {
+        state().checkpoints = on;
+    }
+
+    std::string lastPasses(const vk::raii::Queue &queue) {
+        std::string text;
+        if (!state().checkpoints)
+            return text;
+        for (const vk::CheckpointDataNV &point : queue.getCheckpointDataNV())
+            if (point.pCheckpointMarker != nullptr)
+                text += std::string{text.empty() ? "" : ", "} + (point.stage == vk::PipelineStageFlagBits::eTopOfPipe
+                    ? "began what follows '" : "finished '") + static_cast<const char *>(point.pCheckpointMarker) + "'";
+        return text;
+    }
+
     void create(const vk::raii::Device &device, const float timestampPeriodNs, const uint32_t slots) {
         State &s = state();
         vk::QueryPoolCreateInfo info;
@@ -101,6 +117,8 @@ namespace york::render::gpu_markers {
 
     void mark(const vk::raii::CommandBuffer &commandBuffer, const char *label) {
         State &s = state();
+        if (s.checkpoints && label != nullptr)
+            commandBuffer.setCheckpointNV(label);
         if (!s.recording)
             return;
         Slot &slot = s.slots[s.current];

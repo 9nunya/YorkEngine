@@ -41,6 +41,10 @@ layout(location = 7) flat out float vRoughnessOverride;
 // maps that repeat by the metre stay put on a moving part and never stretch.
 layout(location = 8) out vec2 vMetricUv;
 
+// Drawn twice, for the depth alone and then for the picture, and both must
+// land on the very same depth (RenderPipeline::getDepthFirstPipeline).
+invariant gl_Position;
+
 void main() {
     mat3 model3 = mat3(objectTransform.model);
     vec4 worldPosition = objectTransform.model * vec4(inPosition, 1.0);

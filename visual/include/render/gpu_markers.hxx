@@ -2,6 +2,7 @@
 #define YORK_RENDER_GPU_MARKERS_HXX
 
 #include <cstdint>
+#include <string>
 
 #include <vulkan/vulkan_raii.hpp>
 
@@ -23,6 +24,11 @@ namespace york::render::gpu_markers {
 
     // `label` must have static storage duration: it is kept by pointer.
     void mark(const vk::raii::CommandBuffer &commandBuffer, const char *label);
+
+    // On NVIDIA cards every mark also leaves a checkpoint, timing or not: when the
+    // driver resets the GPU they say how far it had got. `lastPasses` reads them.
+    void useCheckpoints(bool on);
+    [[nodiscard]] std::string lastPasses(const vk::raii::Queue &queue);
 
     // Renderer side.
     void create(const vk::raii::Device &device, float timestampPeriodNs, uint32_t slots);

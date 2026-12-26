@@ -850,24 +850,48 @@ namespace york::engine::physics {
             }
             // No anchor positions are needed for collision filters.
             if (kind == ConstraintKind::Spring && joint.stiffness == 0 && joint.damping == 0) return;
-            // Resolve through the Instance tree to include nested positional parents.
-            // An owner serves several attachments and an attachment several
-            // constraints: each frame is read once per tick, with the same
-            // arithmetic as reading it every time.
-            const auto local = [this](Attachment &attachment, Entry &owner) {
+            // Where each attachment sits on its body: once per tick however many joints
+            // share it, all together in placeAttachments.
+            const auto place = [this](Attachment &attachment, Entry &owner) {
                 AttachmentEntry &cached = attachments.at(&attachment); // in the world, so tracked
                 if (cached.bodyTick != snapshotTick) {
-                    if (owner.inverseTick != snapshotTick) {
-                        owner.inverseFrame = owner.instance->worldPFrame().inverse();
-                        owner.inverseTick = snapshotTick;
-                    }
-                    cached.bodyFrame = compose(owner.inverseFrame, attachment.worldPFrame());
                     cached.bodyTick = snapshotTick;
+                    tickPlaces.push_back({&attachment, &cached, &owner});
+                    if (owner.inverseTick != snapshotTick) {
+                        owner.inverseTick = snapshotTick;
+                        tickOwners.push_back(&owner);
+                    }
                 }
-                return cached.bodyFrame;
+                return &cached;
             };
-            joint.localA = local(*source.attachmentA(), ownerA);
-            joint.localB = local(*source.attachmentB(), ownerB);
+            const AttachmentEntry *first = place(*source.attachmentA(), ownerA);
+            tickJointPlaces.push_back({tickSnapshots.size() - 1, first, place(*source.attachmentB(), ownerB)});
+        }
+
+        // Resolves through the Instance tree to include nested positional parents. Only
+        // reads it: the bodies side by side, then their attachments.
+        void placeAttachments() {
+            const auto owners = [this](const std::size_t begin, const std::size_t end) {
+                for (std::size_t at = begin; at < end; ++at)
+                    tickOwners[at]->inverseFrame = tickOwners[at]->instance->worldPFrame().inverse();
+            };
+            const auto places = [this](const std::size_t begin, const std::size_t end) {
+                for (std::size_t at = begin; at < end; ++at) {
+                    const AttachmentPlace &place = tickPlaces[at];
+                    place.entry->bodyFrame = compose(place.owner->inverseFrame, place.attachment->worldPFrame());
+                }
+            };
+            if (tickPlaces.size() >= 128) {
+                workers->parallelFor(tickOwners.size(), owners);
+                workers->parallelFor(tickPlaces.size(), places);
+            } else {
+                owners(0, tickOwners.size());
+                places(0, tickPlaces.size());
+            }
+            for (const JointPlace &joint : tickJointPlaces) {
+                tickSnapshots[joint.snapshot].second.localA = joint.a->bodyFrame;
+                tickSnapshots[joint.snapshot].second.localB = joint.b->bodyFrame;
+            }
         }
 
         void refresh(std::uint64_t id) {
@@ -1036,6 +1060,8 @@ namespace york::engine::physics {
             tickContacts.clear();
             const auto musclesStart = now();
             costs.before += ms(scriptsStart, musclesStart);
+            // A crowd's tick is dozens of short jobs one after another.
+            std::optional<detail::AwakeWorkers> awake{std::in_place, *workers, constraintEntries.size() >= 64};
             driveMuscles();
             const auto tickStart = now();
             costs.muscles += ms(musclesStart, tickStart);
@@ -1110,8 +1136,12 @@ namespace york::engine::physics {
             snapshots.clear();
             snapshots.reserve(constraintEntries.size());
             ++snapshotTick;
+            tickOwners.clear();
+            tickPlaces.clear();
+            tickJointPlaces.clear();
             for (auto &[id, entry] : constraintEntries)
                 snapshotConstraint(id, entry);
+            placeAttachments();
             diagnostics.activeConstraints = snapshots.size();
             std::vector<detail::SolverConstraint *> &constraints = tickConstraints;
             constraints.clear();
@@ -1151,7 +1181,7 @@ namespace york::engine::physics {
                 float minRigidScalar = 1.0f;
                 for (auto &[id, joint] : snapshots) {
                     (void)id;
-                    if (joint.kind == ConstraintKind::Motor && !joint.broken) {
+                    if (settings.measureJoints && joint.kind == ConstraintKind::Motor && !joint.broken) {
                         diagnostics.motorLinearSolves += joint.drivesSolved & 1;
                         diagnostics.motorAngularSolves += (joint.drivesSolved >> 1) & 1;
                     }
@@ -1167,6 +1197,7 @@ namespace york::engine::physics {
                             if (!joint.collideConnected) substepCache.filtersDirty = true;
                         }
                     }
+                    if (!settings.measureJoints) continue;
                     // Collision-only springs have no anchor or angular error.
                     if (joint.kind == ConstraintKind::Spring && joint.stiffness == 0.0f && joint.damping == 0.0f) continue;
                     const PFrame a = compose(joint.a->worldPose, joint.localA);
@@ -1240,6 +1271,7 @@ namespace york::engine::physics {
             // its parent's final world pose, regardless of body creation order.
             // Keep ID order intact for the next tick and for contact events.
             // Sort compact keys so comparisons need no body table lookups.
+            awake.reset();
             writeback.clear();
             writeback.reserve(order.size());
             for (std::uint64_t id : order)
@@ -1343,6 +1375,18 @@ namespace york::engine::physics {
         detail::SubstepCache substepCache;
         std::vector<detail::SolverBody> tickSolverBodies;
         std::vector<std::pair<std::uint64_t, detail::SolverConstraint>> tickSnapshots;
+        struct AttachmentPlace {
+            Attachment *attachment;
+            AttachmentEntry *entry;
+            Entry *owner;
+        };
+        struct JointPlace {
+            std::size_t snapshot;
+            const AttachmentEntry *a, *b;
+        };
+        std::vector<Entry *> tickOwners;
+        std::vector<AttachmentPlace> tickPlaces;
+        std::vector<JointPlace> tickJointPlaces;
         std::vector<detail::SolverConstraint *> tickConstraints;
         detail::WakeFrontier wakeFrontier;
         bool ticking{};

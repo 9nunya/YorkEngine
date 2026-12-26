@@ -93,6 +93,14 @@ namespace york::engine {
         Event<Instance *> Destroying;
         Event<ClassAttribute, bool> ClassAttributeChanged;
 
+    protected:
+        // The children in place, for paths too hot to copy the list. `visit` must not
+        // add or remove any.
+        template <typename Visit>
+        static void eachChild(const Instance &of, Visit &&visit) {
+            for (const auto &child : of.children_) visit(*child);
+        }
+
     private:
         [[nodiscard]] bool isAncestorOf(const Instance &candidate) const noexcept;
         [[nodiscard]] std::unique_ptr<Instance> removeChildImpl(Instance &child);

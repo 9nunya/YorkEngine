@@ -13,6 +13,7 @@
 
 #include "render/resource_id.hxx"
 #include "fluid/liquid_world.hxx"
+#include "types/animation_data.hxx"
 #include "types/light.hxx"
 #include "types/texture_data.hxx"
 #include "types/ui_draw.hxx"
@@ -87,6 +88,18 @@ namespace york::render {
         std::vector<Surface> surfaces;
     };
 
+    // A skinned mesh at rest, for the GPU to deform. The renderer uploads it
+    // once and keeps it while items name it, so it never changes once
+    // published: a change is a new one with a new key.
+    struct SkinBind {
+        uint64_t key{}; // unique, nonzero
+        std::shared_ptr<const void> owner; // of what the spans point at
+        std::span<const types::Vertex> vertices;
+        std::span<const types::SkinVertex> influences; // one per vertex
+        // Vertices hidden under a garment, one byte each; empty: none.
+        std::vector<uint8_t> hidden;
+    };
+
     // Borrowed, CPU-only description of one image to render. Its spans must
     // remain valid until VisualEngine::renderFrame returns.
     struct RenderItem {
@@ -102,6 +115,16 @@ namespace york::render {
         // this frame (same count and order; the mesh's indices and
         // primitives still apply). Empty for a static mesh.
         std::span<const types::Vertex> deformedVertices;
+        // Or the same worked out on the GPU: the mesh at rest, this frame's
+        // matrix per joint, and a sphere round the result (model space).
+        std::shared_ptr<const SkinBind> skin;
+        std::span<const glm::mat4> skinMatrices;
+        glm::vec4 skinBounds{0.0f};
+        // How many vertices it brings of its own this frame; 0: the mesh's.
+        [[nodiscard]] std::size_t ownVertices() const noexcept {
+            return skin != nullptr ? skin->vertices.size() : deformedVertices.size();
+        }
+        [[nodiscard]] bool deforms() const noexcept { return ownVertices() != 0; }
         // Its stain atlas (StainAtlases), keyed by a surface id unique to the
         // part; 0 = none. Sampled at uv0. The atlas is resolution^2 texels
         // (0 disables it); absorbency (0..1) is how much wetness wicks and
@@ -327,7 +350,7 @@ namespace york::render {
         float exposureCompensation{0.0f};
         // Auto exposure limits, as exposure multipliers.
         float minExposure{1.0f / 16.0f};
-        float maxExposure{16.0f};
+        float maxExposure{64.0f};
         // How fast auto exposure follows, per second (1 - e^(-rate * dt)).
         float adaptationRate{1.5f};
         // How much of the image is bloom (0..1, mixed in before exposure).

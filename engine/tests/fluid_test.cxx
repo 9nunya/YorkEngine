@@ -250,6 +250,31 @@ namespace {
         std::cout << "in-flight emits keep their solids: ok\n";
     }
 
+    // More bodies in the liquid than the solver takes colliders: the floor is still sent
+    // (without it the liquid falls out of the world), and so are as many bodies as fit.
+    void testCrowdLeavesTheFloor() {
+        World world;
+        Simulation simulation{world, kTicks};
+        FluidSystem fluids{world, simulation};
+        fluids.setRenderer([](const gpu::LiquidFrame &) { return std::vector<gpu::LiquidResult>{}; });
+        for (int k = 0; k < 300; ++k) addBox(world, {0.0f, 0.05f, 0.0f}, {0.5f, 0.5f, 0.5f}, BodyMode::Dynamic);
+        addBox(world, {0.0f, -0.5f, 0.0f}, {20.0f, 1.0f, 20.0f}, BodyMode::Static);
+        addBox(world, {0.0f, -7.0f, 0.0f}, {1.0f, 2.0f, 1.0f}, BodyMode::Static);  // the lowest thing under it
+        addBox(world, {90.0f, -50.0f, 0.0f}, {1.0f, 1.0f, 1.0f}, BodyMode::Static); // lower, but nowhere near
+        FluidInstance *fluid = addFluid(world, "Blood");
+        fluid->emit({0.0f, 0.05f, 0.0f}, {0.0f, -4.0f, 0.0f}, 20.0f * FluidInstance::kParticleVolume, 0.0f);
+        const auto frame = fluids.takeFrame();
+        check(frame.has_value(), "a frame with the emit");
+        check(frame->colliders.size() == 127, "the crowd fills the colliders, not " + std::to_string(frame->colliders.size()));
+        check(std::ranges::any_of(frame->colliders, [](const gpu::Collider &c) { return std::abs(c.position.y + 0.5f) < 1e-3f; }),
+              "the floor is among them");
+        check(std::ranges::none_of(frame->colliders, [](const gpu::Collider &c) { return c.position.y < -1.0f; }),
+              "nothing out of reach is");
+        check(std::abs(frame->killBelow + 9.0f) < 0.01f, "liquid is given up a metre under the lowest solid, not at " +
+              std::to_string(frame->killBelow));
+        std::cout << "a crowd leaves the floor its place: ok\n";
+    }
+
     // ---- On the GPU ------------------------------------------------------------
 
     void testDelayedLiquidReaction() {
@@ -1283,6 +1308,7 @@ int main(int argc, char **argv) {
         testPresets();
         testEmits();
         testSolidsRoundInFlightEmits();
+        testCrowdLeavesTheFloor();
         walls::testJoinAndSpread();
         walls::testSlantedSplat();
         walls::testRunsDownAndDrains();

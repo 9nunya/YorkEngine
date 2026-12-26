@@ -277,6 +277,7 @@ namespace york::engine {
         // Four substeps per 300 Hz tick. Simulation::setSettings still
         // honours YORK_PHYSICS_SUBSTEPS for higher-precision runs.
         settings.substeps = 4;
+        settings.measureJoints = false;
         simulation.setSettings(settings);
     }
 
@@ -492,6 +493,8 @@ namespace york::engine {
         // Global foliage LOD scale (pulls tree LODs/billboards in). Read before
         // the first build; YORK_FOLIAGE_SCALE can override it.
         bindScripting();
+        const char *gpuSkin = std::getenv("YORK_GPU_SKIN");
+        MeshPartInstance::setGpuSkinning(visualEngine_ != nullptr && !(gpuSkin != nullptr && gpuSkin[0] == '0'));
 
         // Give the simulation a sensible worker count out of the box; hosts
         // (york-player) and tests may still override it after construction.
@@ -1998,6 +2001,12 @@ namespace york::engine {
                     std::cerr << "[graphics] the game cannot keep up: preset " << graphics_->settings().preset << '\n';
                 droppedBefore = dropped;
             }
+            if (graphics_ != nullptr && window_ && visualEngine_) {
+                const auto [width, height] = window_->framebufferSize();
+                if (graphics_->noteGpu(deltaSeconds, visualEngine_->takeGpuFrameMs(), 1.0e-6 * width * height))
+                    std::cerr << "[graphics] the GPU cannot keep up: Low draws " << graphics_->settings().pixelBudget
+                              << " million pixels" << '\n';
+            }
 
             // The world is now the post-frame-k state; snapshot it for the next
             // iteration's submit (the other slot stays readable for this one).
@@ -2572,20 +2581,29 @@ namespace york::engine {
         const auto index = [&](std::size_t i) {
             return !cached ? i : i < live.size() ? live[i] : prefix + (i - live.size());
         };
-        std::size_t deformedTotal = 0, impactTotal = 0;
+        std::size_t deformedTotal = 0, impactTotal = 0, jointTotal = 0;
         for (std::size_t i = 0; i < count; ++i) {
             const auto &item = snapshot.items[index(i)];
             deformedTotal += item.deformedVertices.size();
+            jointTotal += item.skinMatrices.size();
             impactTotal += item.stainImpacts.size();
         }
         // Never shrunk: a resize would clear what is about to be overwritten.
         if (snapshot.deformedStore.size() < deformedTotal)
             snapshot.deformedStore.resize(deformedTotal);
-        std::size_t deformedUsed = 0;
+        if (snapshot.jointStore.size() < jointTotal)
+            snapshot.jointStore.resize(jointTotal);
+        std::size_t deformedUsed = 0, jointsUsed = 0;
         deformedCopies_.clear();
         snapshot.stainImpactStore.reserve(impactTotal);
         for (std::size_t i = 0; i < count; ++i) {
             auto &item = snapshot.items[index(i)];
+            if (!item.skinMatrices.empty()) {
+                glm::mat4 *const to = snapshot.jointStore.data() + jointsUsed;
+                std::ranges::copy(item.skinMatrices, to);
+                item.skinMatrices = std::span<const glm::mat4>{to, item.skinMatrices.size()};
+                jointsUsed += item.skinMatrices.size();
+            }
             if (!item.deformedVertices.empty()) {
                 types::Vertex *const to = snapshot.deformedStore.data() + deformedUsed;
                 deformedUsed += item.deformedVertices.size();

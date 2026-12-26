@@ -44,9 +44,37 @@ layout(push_constant) uniform Push {
 
 const uint kClearPass = 2u;
 
+// The colliders that reach into each of the workgroup's four blocks, a bit
+// each: found together (a lane tests two), so a node looks at one or two
+// surfaces instead of the frame's 128.
+shared uint sNear[16];
+
+void findNear(uint listed, uint blocks) {
+    uint lane = gl_LocalInvocationID.x;
+    if (lane < 16u)
+        sNear[lane] = 0u;
+    barrier();
+    if (listed < blocks) {
+        float h = P.h.origin.w;
+        vec3 centre = P.h.origin.xyz + (vec3(blockOfKey(hashKeys[blockSlots[listed]]) * 4) + 1.5) * h;
+        float reach = 2.6 * h; // half a block's diagonal, node to node
+        for (uint c = lane & 63u; c < P.h.counts.x; c += 64u) {
+            if (!colliderInRange(P.colliders[c].position, centre, reach))
+                continue;
+            vec3 n;
+            if (colliderSurface(P.colliders[c], centre, n) <= reach)
+                atomicOr(sNear[(lane >> 6) * 4u + (c >> 5)], 1u << (c & 31u));
+        }
+    }
+    barrier();
+}
+
 void main() {
     uint listed = gl_GlobalInvocationID.x >> 6;
-    if (listed >= report[kBlockCount])
+    uint blocks = report[kBlockCount];
+    if (p.last != kClearPass)
+        findNear(listed, blocks);
+    if (listed >= blocks)
         return;
     uint slot = blockSlots[listed];
     uint local = gl_GlobalInvocationID.x & 63u;
@@ -83,7 +111,10 @@ void main() {
         if (wallDistance(P.h, wall, x, n) <= 0.0)
             v = boundaryVelocity(v, vec3(0.0), n, P.h.boxMin.w, P.h.boxMax.w);
     }
-    for (uint c = 0u; c < P.h.counts.x; ++c) {
+    uint nearFirst = (gl_LocalInvocationID.x >> 6) * 4u;
+    for (uint word = 0u; word < 4u; ++word)
+    for (uint left = sNear[nearFirst + word]; left != 0u; left &= left - 1u) {
+        uint c = word * 32u + uint(findLSB(left));
         if (!colliderInRange(P.colliders[c].position, x, 0.0))
             continue;
         Collider collider = P.colliders[c];

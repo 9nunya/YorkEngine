@@ -37,6 +37,11 @@ namespace york::engine {
         constexpr float kFullStainVolume = 2.0e-6f;
         // Room left for the terrain's plane under the solids.
         constexpr std::size_t kMaxBodyColliders = 127;
+        // Of those, kept for what stands still, however many bodies are about:
+        // liquid that loses the floor under it falls out of the world.
+        constexpr std::size_t kFixedColliders = 64;
+        // How far under everything solid liquid is given up (m).
+        constexpr float kUnderWorld = 1.0f;
         // Smears are merged on a finer grid than impacts: a trail is a string
         // of them.
         constexpr float kSmearCell = 0.01f;
@@ -411,7 +416,9 @@ namespace york::engine {
 
     void FluidSystem::gatherColliders(::york::fluid::LiquidFrame &frame, Sent &sent, const glm::vec3 low, const glm::vec3 high) {
         const glm::vec3 centre = (low + high) * 0.5f;
-        const physics::ColliderProbe probe = simulation_.probeRegion(low, high);
+        // All the way down: what has nothing left under it is not coming back.
+        const physics::ColliderProbe probe = simulation_.probeRegion({low.x, std::min(low.y, frame.killBelow), low.z}, high);
+        float bottom = std::numeric_limits<float>::max();
         struct Candidate {
             float distance;
             ::york::fluid::Collider collider;
@@ -422,6 +429,8 @@ namespace york::engine {
             // A rig's bone shapes stand aside for its skinned MeshParts' hulls.
             if (const PhysicalInstance *owner = simulation_.instance(entry.body); owner != nullptr && !owner->fluidCollide())
                 continue;
+            if (!entry.dynamic) bottom = std::min(bottom, entry.minimum.y);
+            if (entry.maximum.y < low.y) continue;
             const PFrame pose = compose(entry.pose, entry.collider.localPose);
             ::york::fluid::Collider collider;
             collider.position = pose.position;
@@ -528,7 +537,19 @@ namespace york::engine {
         }
         // The nearest first, as many as the solver takes.
         std::ranges::stable_sort(candidates, {}, &Candidate::distance);
-        if (candidates.size() > kMaxBodyColliders) candidates.resize(kMaxBodyColliders);
+        if (candidates.size() > kMaxBodyColliders) {
+            const auto fixed = static_cast<std::size_t>(
+                std::ranges::count_if(candidates, [](const Candidate &c) { return !c.owner.moving; }));
+            std::size_t still = std::max(std::min(fixed, kFixedColliders),
+                                         kMaxBodyColliders - std::min(kMaxBodyColliders, candidates.size() - fixed));
+            std::size_t moving = kMaxBodyColliders - still;
+            std::erase_if(candidates, [&](const Candidate &c) {
+                std::size_t &left = c.owner.moving ? moving : still;
+                if (left == 0) return true;
+                --left;
+                return false;
+            });
+        }
         for (const Candidate &candidate : candidates) {
             frame.colliders.push_back(candidate.collider);
             sent.owners.push_back(candidate.owner);
@@ -538,6 +559,12 @@ namespace york::engine {
         for (TerrainInstance *terrain : terrains_) {
             if (terrain->isDestroyed()) continue;
             const float half = terrain->size() * 0.5f;
+            for (int x = 0; x <= 4; ++x)
+                for (int z = 0; z <= 4; ++z) {
+                    const glm::vec2 at = glm::mix(glm::vec2{low.x, low.z}, glm::vec2{high.x, high.z}, glm::vec2{x, z} * 0.25f);
+                    // (A hollow between the samples may be lower.)
+                    if (std::abs(at.x) <= half && std::abs(at.y) <= half) bottom = std::min(bottom, terrain->heightAt(at.x, at.y) - 4.0f);
+                }
             if (std::abs(centre.x) > half || std::abs(centre.z) > half) continue;
             const float ground = terrain->heightAt(centre.x, centre.z);
             if (low.y > ground + 2.0f) continue;
@@ -553,6 +580,7 @@ namespace york::engine {
             sent.owners.push_back(Owner{physics::BodyHandle{}, terrain, false, true});
             break;
         }
+        if (bottom < std::numeric_limits<float>::max()) frame.killBelow = std::max(frame.killBelow, bottom - kUnderWorld);
     }
 
     void FluidSystem::gatherGround(::york::fluid::LiquidFrame &frame, const glm::vec3 low, const glm::vec3 high) {

@@ -1,7 +1,8 @@
 #version 450
 
 // Anti-aliasing resolve over the tonemapped (linear, [0,1]) image.
-//   mode 1: FXAA 3.11 (single frame, edge-directed blur)
+//   mode 1: FXAA 3.11 (single frame, edge-directed blur), stretched over
+//           the output image in the same pass
 //   mode 2: TAA (jittered samples accumulated into a reprojected history,
 //           neighbourhood variance clipping against ghosting)
 // primary = this frame, secondary = last frame's resolve, depth = scene depth.
@@ -12,30 +13,32 @@ layout(location = 0) out vec4 outColor;
 #include "finite.glsl"
 layout(set = 0, binding = 3) uniform sampler2D velocityMap;
 
-// amounts: x mode, y history valid (0/1), z feedback (0..1), w unused
+// amounts: x mode; TAA: y history valid (0/1), z feedback (0..1)
+//          FXAA: y film grain, z 1 when primary is sRGB encoded as the
+//          output wants it (else the formats see to that), w frame counter
+// primary's alpha: how bright each pixel looks (tonemap.frag)
 // extra:   zw = 1 / history size (at least the scene's, at most the output's)
-
-float perceptualLuma(vec3 c) { return dot(sqrt(max(c, vec3(0.0))), vec3(0.299, 0.587, 0.114)); }
 
 // ---------------------------------------------------------------- FXAA
 vec3 fxaa(vec2 uv) {
     vec2 px = 1.0 / vec2(textureSize(primary, 0));
-    vec3 cM = textureLod(primary, uv, 0.0).rgb;
-    float lM = perceptualLuma(cM);
-    float lN = perceptualLuma(textureLod(primary, uv + vec2(0.0, -px.y), 0.0).rgb);
-    float lS = perceptualLuma(textureLod(primary, uv + vec2(0.0, px.y), 0.0).rgb);
-    float lW = perceptualLuma(textureLod(primary, uv + vec2(-px.x, 0.0), 0.0).rgb);
-    float lE = perceptualLuma(textureLod(primary, uv + vec2(px.x, 0.0), 0.0).rgb);
+    vec4 middle = textureLod(primary, uv, 0.0);
+    vec3 cM = middle.rgb;
+    float lM = middle.a;
+    float lN = textureLod(primary, uv + vec2(0.0, -px.y), 0.0).a;
+    float lS = textureLod(primary, uv + vec2(0.0, px.y), 0.0).a;
+    float lW = textureLod(primary, uv + vec2(-px.x, 0.0), 0.0).a;
+    float lE = textureLod(primary, uv + vec2(px.x, 0.0), 0.0).a;
     float lMin = min(lM, min(min(lN, lS), min(lW, lE)));
     float lMax = max(lM, max(max(lN, lS), max(lW, lE)));
     float range = lMax - lMin;
     if (range < max(0.0312, lMax * 0.125))
         return cM;
 
-    float lNW = perceptualLuma(textureLod(primary, uv + vec2(-px.x, -px.y), 0.0).rgb);
-    float lNE = perceptualLuma(textureLod(primary, uv + vec2(px.x, -px.y), 0.0).rgb);
-    float lSW = perceptualLuma(textureLod(primary, uv + vec2(-px.x, px.y), 0.0).rgb);
-    float lSE = perceptualLuma(textureLod(primary, uv + vec2(px.x, px.y), 0.0).rgb);
+    float lNW = textureLod(primary, uv + vec2(-px.x, -px.y), 0.0).a;
+    float lNE = textureLod(primary, uv + vec2(px.x, -px.y), 0.0).a;
+    float lSW = textureLod(primary, uv + vec2(-px.x, px.y), 0.0).a;
+    float lSE = textureLod(primary, uv + vec2(px.x, px.y), 0.0).a;
 
     float lNS = lN + lS, lWE = lW + lE;
     float subpix;
@@ -64,14 +67,14 @@ vec3 fxaa(vec2 uv) {
     if (horizontal) cuv.y += stepLength * 0.5; else cuv.x += stepLength * 0.5;
     vec2 off = horizontal ? vec2(px.x, 0.0) : vec2(0.0, px.y);
     vec2 uv1 = cuv - off, uv2 = cuv + off;
-    float e1 = perceptualLuma(textureLod(primary, uv1, 0.0).rgb) - lAvg;
-    float e2 = perceptualLuma(textureLod(primary, uv2, 0.0).rgb) - lAvg;
+    float e1 = textureLod(primary, uv1, 0.0).a - lAvg;
+    float e2 = textureLod(primary, uv2, 0.0).a - lAvg;
     bool r1 = abs(e1) >= gradientScaled, r2 = abs(e2) >= gradientScaled;
     if (!r1) uv1 -= off;
     if (!r2) uv2 += off;
     for (int i = 2; i < 12 && !(r1 && r2); ++i) {
-        if (!r1) { e1 = perceptualLuma(textureLod(primary, uv1, 0.0).rgb) - lAvg; r1 = abs(e1) >= gradientScaled; if (!r1) uv1 -= off * (i > 6 ? 1.5 : 1.0); }
-        if (!r2) { e2 = perceptualLuma(textureLod(primary, uv2, 0.0).rgb) - lAvg; r2 = abs(e2) >= gradientScaled; if (!r2) uv2 += off * (i > 6 ? 1.5 : 1.0); }
+        if (!r1) { e1 = textureLod(primary, uv1, 0.0).a - lAvg; r1 = abs(e1) >= gradientScaled; if (!r1) uv1 -= off * (i > 6 ? 1.5 : 1.0); }
+        if (!r2) { e2 = textureLod(primary, uv2, 0.0).a - lAvg; r2 = abs(e2) >= gradientScaled; if (!r2) uv2 += off * (i > 6 ? 1.5 : 1.0); }
     }
     float d1 = horizontal ? (uv - uv1).x : (uv - uv1).y;
     float d2 = horizontal ? (uv2 - uv).x : (uv2 - uv).y;
@@ -183,9 +186,19 @@ vec3 taa(vec2 uv) {
     return mix(current, fromYcc(clipped), clamp(feedback, 0.0, 0.97));
 }
 
+#include "film_grain.glsl"
+
 void main() {
     int mode = int(cinematic.amounts.x + 0.5);
-    vec3 result = mode == 1 ? fxaa(vUv) : mode == 2 ? taa(vUv) : textureLod(primary, vUv, 0.0).rgb;
+    if (mode == 1) {
+        // The grain goes on in display values, which an encoded picture is in.
+        vec3 c = fxaa(vUv);
+        bool encoded = cinematic.amounts.z > 0.5;
+        c = filmGrainShown(encoded ? c : sqrt(c), gl_FragCoord.xy, cinematic.amounts.y, cinematic.amounts.w);
+        outColor = vec4(encoded ? c : c * c, 1.0);
+        return;
+    }
+    vec3 result = mode == 2 ? taa(vUv) : textureLod(primary, vUv, 0.0).rgb;
     // This picture is the next frame's history: nothing broken may enter it.
     outColor = vec4(finiteRadiance(result), 1.0);
 }

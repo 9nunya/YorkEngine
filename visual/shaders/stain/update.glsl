@@ -43,6 +43,19 @@ void main() {
     vec4 color = texelFetch(srcColor, p, 0);
     vec4 own = texelFetch(srcWet, p, 0);
     float wet = own.r;
+    // Nearly all of a body is dry and stays so: nothing here or around it to
+    // spread, and nothing left to dry. Four gathers see all nine texels.
+    if (wet <= 0.0 && inChart(p)) {
+        vec2 texel = 1.0 / vec2(textureSize(srcWet, 0));
+        vec2 at = vec2(p) * texel;
+        vec4 around = max(max(textureGather(srcWet, at, 0), textureGather(srcWet, at + vec2(texel.x, 0.0), 0)),
+                          max(textureGather(srcWet, at + vec2(0.0, texel.y), 0), textureGather(srcWet, at + texel, 0)));
+        if (max(max(around.x, around.y), max(around.z, around.w)) <= 0.0) {
+            imageStore(dstColor, p, color);
+            imageStore(dstWet, p, own);
+            return;
+        }
+    }
     vec4 sumColor = vec4(0.0);
     float sumWet = 0.0;
     float count = 0.0;

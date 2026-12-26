@@ -1,5 +1,6 @@
 #include "compute/context.hxx"
 
+#include <cstdlib>
 #include <iostream>
 #include <stdexcept>
 #include <utility>
@@ -193,6 +194,9 @@ namespace york::compute {
             },
             .layout = *kernel->layout,
         };
+        static const bool trace = std::getenv("YORK_TRACE_PIPELINES") != nullptr;
+        if (trace)
+            std::cerr << "[pipeline] kernel " << kernel->name << std::endl;
         kernel->pipeline = device_.getDevice().createComputePipeline(nullptr, create);
         return kernel;
     }
@@ -224,6 +228,10 @@ namespace york::compute {
         vk::raii::DescriptorPool &pool = pools_[slot % kSlots];
         pool.reset();
         active_ = *pool;
+        slot_ = slot % kSlots;
+        for (vk::raii::DescriptorPool &more : morePools_[slot_])
+            more.reset();
+        moreUsed_ = 0;
     }
 
     void Context::dispatch(const vk::CommandBuffer commands, const Kernel &kernel,
@@ -256,8 +264,17 @@ namespace york::compute {
         const vk::Device device = *device_.getDevice();
         const auto &d = dispatcher();
         vk::DescriptorSet set{};
-        const vk::DescriptorSetAllocateInfo allocate{.descriptorPool = active_, .descriptorSetCount = 1, .pSetLayouts = &setLayout};
-        if (device.allocateDescriptorSets(&allocate, &set, d) != vk::Result::eSuccess)
+        vk::DescriptorSetAllocateInfo allocate{.descriptorPool = active_, .descriptorSetCount = 1, .pSetLayouts = &setLayout};
+        vk::Result allocated = device.allocateDescriptorSets(&allocate, &set, d);
+        if (allocated == vk::Result::eErrorOutOfPoolMemory || allocated == vk::Result::eErrorFragmentedPool) {
+            auto &more = morePools_[slot_];
+            if (moreUsed_ == more.size())
+                more.push_back(makePool());
+            active_ = *more[moreUsed_++];
+            allocate.descriptorPool = active_;
+            allocated = device.allocateDescriptorSets(&allocate, &set, d);
+        }
+        if (allocated != vk::Result::eSuccess)
             throw std::runtime_error("YorkCompute ran out of descriptor sets this frame");
 
         std::array<vk::DescriptorBufferInfo, 16> infos{};

@@ -34,6 +34,7 @@ layout(std430, set = 0, binding = 12) writeonly buffer BlockSlots { uint blockSl
 // The spray tier's current drops (spray.glsl), appended to by breakUp().
 layout(std430, set = 0, binding = 13) writeonly buffer SprayPositions { uvec4 sprayPositions[]; };
 layout(std430, set = 0, binding = 14) writeonly buffer SprayVelocities { uvec4 sprayVelocities[]; };
+layout(std430, set = 0, binding = 15) readonly buffer Nearby { uvec4 nearby[]; }; // a bit a collider in reach this frame (p2g.comp)
 
 layout(push_constant) uniform Push {
     float dt;
@@ -47,6 +48,7 @@ layout(push_constant) uniform Push {
 #include "mpm/impulse.glsl"
 #include "mpm/p2g.glsl"
 
+#define MPM_NEARBY
 #include "mpm/contact.glsl"
 #include "mpm/water.glsl"
 
@@ -71,7 +73,7 @@ void absorb(uint i, vec3 position, vec3 v, uvec4 attrib, Material mat, float col
             float stencilColour[27]) {
     if (((floatBitsToUint(P.h.removeMax.w) >> attrib.x) & 1u) == 0u || mat.b.w > 0.0 || colour >= kThinFilm)
         return;
-    Contact contact = nearestSurface(position, P.h.tuning.z);
+    Contact contact = nearestSurface(position, P.h.tuning.z, nearby[i]);
     if (contact.distance >= P.h.tuning.z || dot(contact.velocity, contact.velocity) > 1.0e-6 ||
         length(v - contact.velocity) >= kAbsorbSpeed ||
         (contact.id != kEmpty && (P.colliders[contact.id].meta.y & 1u) == 0u))
@@ -436,7 +438,8 @@ void gather(uint i, out vec4 xmOut, out vec4 vjOut, out mat3 COut, out uint mate
     // Contact: impacts on arrival, then the particle pushed out of whatever
     // it is in (twice, for corners between a collider and a wall).
     float band = P.h.tuning.z;
-    Contact contact = nearestSurface(position, 2.0 * band);
+    uvec4 near = nearby[i];
+    Contact contact = nearestSurface(position, 2.0 * band, near);
     uint flags = attrib.y;
     if (contact.distance < band) {
         if ((flags & kFlagContact) == 0u) {
@@ -482,7 +485,7 @@ void gather(uint i, out vec4 xmOut, out vec4 vjOut, out mat3 COut, out uint mate
     }
     for (uint pass = 0u; pass < 2u; ++pass) {
         if (pass > 0u)
-            contact = nearestSurface(position, 0.0);
+            contact = nearestSurface(position, 0.0, near);
         if (contact.distance >= 0.0)
             break;
         vec3 before = v;

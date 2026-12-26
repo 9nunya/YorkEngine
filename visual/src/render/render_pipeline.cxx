@@ -189,7 +189,8 @@ namespace york::render {
             return general;
         const uint32_t key = variant.kind | (variant.maps & 31u) << 3 | uint32_t{variant.relief} << 8 |
                              uint32_t{variant.marked} << 9 | uint32_t{variant.lite} << 10 |
-                             uint32_t{variant.cut} << 11 | uint32_t{variant.blended} << 12;
+                             uint32_t{variant.cut} << 11 | uint32_t{variant.blended} << 12 |
+                             uint32_t{variant.colourOnly} << 13;
         if (const VkPipeline built = variants_[key].load(std::memory_order_acquire))
             return built;
         if (!variantWanted_[key].exchange(true)) {
@@ -215,7 +216,8 @@ namespace york::render {
             }
             const SolidVariant variant{.kind = key & 7u, .maps = key >> 3 & 31u, .relief = (key >> 8 & 1u) != 0,
                                        .marked = (key >> 9 & 1u) != 0, .lite = (key >> 10 & 1u) != 0,
-                                       .cut = (key >> 11 & 1u) != 0, .blended = (key >> 12 & 1u) != 0};
+                                       .cut = (key >> 11 & 1u) != 0, .blended = (key >> 12 & 1u) != 0,
+                                       .colourOnly = (key >> 13 & 1u) != 0};
             try {
                 builtVariants_.push_back(buildGraphicsPipeline(programSpec_, *pipelineLayout_, variant.blended, &variant));
                 variants_[key].store(static_cast<VkPipeline>(*builtVariants_.back()), std::memory_order_release);
@@ -266,6 +268,15 @@ namespace york::render {
         createGraphicsPipeline(true);
         constexpr SolidVariant general{.kind = 99};
         solidPipeline_ = buildGraphicsPipeline(programSpec_, *pipelineLayout_, false, &general);
+        // Only with the engine's own surfaces: another fragment shader may write depth.
+        if (programSpec_.shaders.front().name == "standard.vert" && programSpec_.shaders.size() == 2 &&
+            programSpec_.shaders.back().name == "standard.frag") {
+            ShaderProgramSpec depthFirst = programSpec_;
+            depthFirst.name = "depth first";
+            depthFirst.shaders.erase(depthFirst.shaders.begin() + 1, depthFirst.shaders.end());
+            depthFirst.depthFirst = true;
+            depthFirstPipeline_ = buildGraphicsPipeline(depthFirst, *pipelineLayout_, false);
+        }
         variantThread_ = std::thread{[this] { buildVariants(); }};
     }
 
@@ -666,11 +677,11 @@ namespace york::render {
         const vk::PipelineLayout &layout,
         const bool alphaBlend, const SolidVariant *solid) const {
         // standard.frag's constants; programs without them ignore them.
-        const std::array<uint32_t, 6> constants = solid == nullptr
-            ? std::array<uint32_t, 6>{}
-            : std::array<uint32_t, 6>{!solid->cut && !solid->blended, solid->kind, solid->marked, solid->maps, solid->relief && !solid->lite,
-                                      solid->lite};
-        std::array<vk::SpecializationMapEntry, 6> entries;
+        const std::array<uint32_t, 7> constants = solid == nullptr
+            ? std::array<uint32_t, 7>{}
+            : std::array<uint32_t, 7>{!solid->cut && !solid->blended, solid->kind, solid->marked, solid->maps, solid->relief && !solid->lite,
+                                      solid->lite, solid->colourOnly};
+        std::array<vk::SpecializationMapEntry, 7> entries;
         for (uint32_t id = 0; id < entries.size(); ++id)
             entries[id] = vk::SpecializationMapEntry{.constantID = id, .offset = id * static_cast<uint32_t>(sizeof(uint32_t)),
                            .size = sizeof(uint32_t)};
@@ -718,11 +729,13 @@ namespace york::render {
         // Scene programs write linear HDR; PostProcess exposes and tonemaps
         // it. Opaque ones also write their ambient light to a second target
         // (the opaque scene pass has both) for ambient occlusion.
-        const uint32_t colorCount = spec.depthOnly ? 0u : alphaBlend ? 1u : kOpaqueTargets;
+        // Depth-only ones have one that is not there: depthOnlyRendering().
+        const uint32_t colorCount = spec.depthOnly || alphaBlend ? 1u : kOpaqueTargets;
+        static constexpr vk::Format noFormat = vk::Format::eUndefined;
         static constexpr std::array<vk::Format, kOpaqueTargets> sceneFormats{kSceneColorFormat, kAmbientFormat,
                                                                              kSurfaceFormat};
         renderingInfo.colorAttachmentCount = colorCount;
-        renderingInfo.pColorAttachmentFormats = colorCount == 0 ? nullptr : sceneFormats.data();
+        renderingInfo.pColorAttachmentFormats = spec.depthOnly ? &noFormat : sceneFormats.data();
         renderingInfo.depthAttachmentFormat = depthFormat_;
 
         constexpr vk::PipelineInputAssemblyStateCreateInfo inputAssemblyState{
@@ -771,12 +784,14 @@ namespace york::render {
         };
         const vk::PipelineColorBlendAttachmentState plainAttachment{
             .blendEnable = false,
-            .colorWriteMask = vk::ColorComponentFlagBits::eR | vk::ColorComponentFlagBits::eG |
+            .colorWriteMask = solid != nullptr && solid->colourOnly ? vk::ColorComponentFlags{} : vk::ColorComponentFlagBits::eR | vk::ColorComponentFlagBits::eG |
                               vk::ColorComponentFlagBits::eB | vk::ColorComponentFlagBits::eA,
         };
-        const std::array<vk::PipelineColorBlendAttachmentState, kOpaqueTargets> colorBlendAttachments{
+        std::array<vk::PipelineColorBlendAttachmentState, kOpaqueTargets> colorBlendAttachments{
             colorBlendAttachment, plainAttachment, plainAttachment,
         };
+        if (spec.depthFirst)
+            colorBlendAttachments.fill({.blendEnable = false, .colorWriteMask = {}});
         const vk::PipelineColorBlendStateCreateInfo colorBlendState{
             .attachmentCount = colorCount,
             .pAttachments = colorCount == 0 ? nullptr : colorBlendAttachments.data(),
@@ -863,6 +878,12 @@ namespace york::render {
             .pVertexInputState = &vertexInput, .pInputAssemblyState = &assembly, .pViewportState = &viewport,
             .pRasterizationState = &raster, .pMultisampleState = &multisample, .pDepthStencilState = &depth,
             .pColorBlendState = &blend, .pDynamicState = &dynamic, .layout = *velocityPipelineLayout_});
+    }
+
+    vk::RenderingInfo RenderPipeline::depthOnlyRendering(const vk::Rect2D area, const vk::RenderingAttachmentInfo &depth) {
+        static const vk::RenderingAttachmentInfo none{};
+        return vk::RenderingInfo{.renderArea = area, .layerCount = 1, .colorAttachmentCount = 1,
+                                 .pColorAttachments = &none, .pDepthAttachment = &depth};
     }
 
     void RenderPipeline::createShadowPipeline() {
