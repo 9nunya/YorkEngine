@@ -118,7 +118,7 @@ namespace york::engine::fluid {
             Thread thread;
             float weight = 0.0f;
             std::vector<float> weights(static_cast<std::size_t>(count));
-            for (int k = 0; k < count; ++k) weight += weights[static_cast<std::size_t>(k)] = (k == 0 ? 1.7f : k + 1 == count ? 0.35f : 1.0f) * (0.3f + random());
+            for (int k = 0; k < count; ++k) weight += weights[static_cast<std::size_t>(k)] = (k == 0 ? 1.4f : k + 1 == count ? 0.3f : 1.0f) * (0.75f + 0.5f * random());
             for (int k = 0; k < count; ++k) {
                 const float back = static_cast<float>(k) / static_cast<float>(count - 1);
                 const float part = own * weights[static_cast<std::size_t>(k)] / weight;
@@ -195,7 +195,8 @@ namespace york::engine::fluid {
                     if (after) length += 0.5f * glm::distance(points[i].position, points[i + 1].position);
                     has = std::min(ball, std::sqrt(points[i].volume / (kPi * std::max(length, 1.0e-5f))) * 1.12f);
                     // An end bulges: the liquid there is drawn back into it.
-                    if (before != after) has = glm::mix(has, ball, 0.25f);
+                    // Only the leading one; the tail runs out thin.
+                    if (before != after) has = after ? glm::mix(has, ball, 0.22f) : has * 0.6f;
                 }
                 points[i].shown += (has - points[i].shown) * follow;
             }

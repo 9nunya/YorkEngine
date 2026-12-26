@@ -182,7 +182,7 @@ namespace york::engine::fluid {
             } else if (run.stuck > 0.4f && run.volume > kFlows) {
                 // It lies in a hollow, or on top: it widens there instead.
                 for (std::size_t k = run.places.size() > 3 ? run.places.size() - 3 : 0; k < run.places.size(); ++k)
-                    run.places[k].width = std::min(run.places[k].width + seconds * 0.0006f, 0.008f);
+                    run.places[k].width = std::min(run.places[k].width + seconds * 0.0003f, 0.0042f);
                 run.volume = std::max(run.volume - seconds * 1.5e-8f, 0.0f);
             }
         }

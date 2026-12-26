@@ -166,6 +166,10 @@ void main() {
     float F0 = mix(c.params.z, 0.02, dryness);
     float fresnel = (F0 + (1.0 - F0) * pow(1.0 - NoV, 5.0)) * gloss;
     vec3 R = reflect(-V, N);
+    // What is reflected must be above the surface the film lies on: at the
+    // edge of a run on a body it is the body itself, not the open sky. And a
+    // film running out to nothing has no steep face left to mirror with.
+    fresnel *= smoothstep(-0.05, 0.35, dot(R, ng)) * smoothstep(0.0, 0.00025, t);
     vec3 sky = hasSky ? textureLod(skyMap, skyMapUv(R), roughness * max(maxMip - 1.0, 0.0)).rgb * c.sunColor.w
                       : c.ambient.rgb;
     if (c.params.w > 0.0) {
