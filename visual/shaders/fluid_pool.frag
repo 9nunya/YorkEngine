@@ -11,15 +11,18 @@
 // layer, which is a height field of liquid on a bed. The liquid is rebuilt
 // at the finest level's spacing wherever it is held: a coarse cell's volume
 // lies on the sub-cells its footprint marks (surface/detail.glsl), so a pool
-// looks the same whichever level holds it. Each wet sub-cell is a round
-// spot as wide as its liquid standing at the pool depth would cover (at most
-// the sub-cell), smooth (Gaussian) at the edge; the spots of neighbouring
-// wet cells add up and run together, and the outline is where their sum
-// passes one half: a smooth curve through the cells, not their squares, and
-// a lone drop a round spot. A cell counts only if its bed is the surface the
-// pixel shows (not the floor under a table's edge, nor a pedestal's side)
-// and the surface faces up. The edge is roughened a little so it does not
-// read as a contour line.
+// looks the same whichever level holds it. Nothing is drawn per cell: how wet
+// the ground is and how deep the liquid stands are both smooth fields, the
+// cells round the pixel weighed by a cubic B-spline (4 x 4 of them), which
+// has no trace of the grid in it: alternate wet and dry cells run together
+// into one film instead of a chequer of spots. The outline is a level of the
+// wetness, looked up a little off the pixel, by a wandering offset (noise a
+// few centimetres and one centimetre across), so an edge follows neither the
+// axes nor the cells. A cell holding next to nothing (a droplet's worth)
+// fades out: droplets are drawn where they landed, by the marks of
+// fluid_stain.frag. A cell counts only if its bed is the surface the pixel
+// shows (not the floor under a table's edge, nor a pedestal's side) and the
+// surface faces up.
 layout(location = 0) in vec2 vUv;
 layout(location = 0) out vec4 outFilm;
 
@@ -39,17 +42,16 @@ layout(push_constant) uniform Pool {
 
 const uint kValid = 1u << 8;
 const float kUnit = 1.0e-12;
-const float kLn2 = 0.6931472;
+// Where the outline runs in the wetness (a cell on its own peaks at 4/9).
+const float kEdge = 0.2;
 
 struct Sample {
-    float liquid;  // spot-weighted depth (m)
-    float residue; // spot-weighted residue (m)
-    float damp;    // 0..1, weighted
-    float weight;  // of the cells on this surface
-    float wet;     // the liquid's spots summed (the outline at one half)
-    float dry;     // the residue's
-    float wetSum;  // weights of the liquid's spots (to average its depth)
-    float drySum;
+    float weight;   // of the cells on this surface
+    float wet;      // how wet, 0..1 (each cell's share, weighed)
+    float liquid;   // depth (m), weighed
+    float dry;      // the same of the residue
+    float residue;
+    float damp;     // 0..1, weighed
 };
 
 // The level whose square holds `xz` most finely; -1 outside every level.
@@ -62,14 +64,9 @@ int levelAt(vec2 xz) {
     return -1;
 }
 
-// A spot's weight at distance d from its centre (one half at its radius).
-float spot(float d, float radius) {
-    return radius > 0.0 ? exp(-kLn2 * d * d / (radius * radius)) : 0.0;
-}
-
 // The finest-spaced sub-cell centred at `centre`: its liquid and residue
-// (m^3) from whichever level holds it, added as spots round the pixel.
-void addSub(vec2 centre, vec3 world, inout Sample s) {
+// (m^3) from whichever level holds it, added with weight `w`.
+void addSub(vec2 centre, vec3 world, float w, inout Sample s) {
     int l = levelAt(centre);
     if (l < 0)
         return;
@@ -117,29 +114,31 @@ void addSub(vec2 centre, vec3 world, inout Sample s) {
         residue = pops[1] == 0u ? residue * share : (has[1] ? residue * subShare / float(pops[1]) : 0.0);
         marked = (pops[0] == 0u && pops[1] == 0u) || has[0] || has[1];
     }
-    float d = distance(world.xz, centre);
     float area = fine * fine;
-    float poolDepth = max(pool.shape.x, 1.0e-4);
-    // A full cell's spot (radius half the spacing) fills the cell; less
-    // liquid than a pool depth over it stands as a smaller spot.
-    float whole = spot(d, 0.5 * fine);
-    s.weight += whole;
-    if (liquid > 0.0) {
-        float radius = 0.5 * fine * sqrt(clamp(liquid / (poolDepth * area), 0.12, 1.0));
-        float w = spot(d, radius);
-        s.wet += w;
-        s.wetSum += w;
-        s.liquid += w * liquid / area;
-    }
-    if (residue > 0.0) {
-        float radius = 0.5 * fine * sqrt(clamp(residue / (0.1 * poolDepth * area), 0.12, 1.0));
-        float w = spot(d, radius);
-        s.dry += w;
-        s.drySum += w;
-        s.residue += w * residue / area;
-    }
+    float film = max(pool.params.z, 1.0e-5);
+    float depth = liquid / area;
+    float crust = residue / area;
+    s.weight += w;
+    s.wet += w * smoothstep(0.35 * film, 1.2 * film, depth);
+    s.liquid += w * depth;
+    s.dry += w * smoothstep(0.03 * film, 0.15 * film, crust);
+    s.residue += w * crust;
     if (marked && (material == id || residueMaterial == id || (material == 0u && pool.params.w > 0.5)))
-        s.damp += whole * float((cell.w >> 16) & 255u) / 255.0;
+        s.damp += w * float((cell.w >> 16) & 255u) / 255.0;
+}
+
+// How far off the pixel the cells are looked up (m): the outline's wander.
+vec2 wander(vec2 at) {
+    vec2 broad = vec2(stainNoise(at * 21.0), stainNoise(at * 21.0 + 31.7)) - 0.5;
+    vec2 mid = vec2(stainNoise(at * 58.0 + 5.3), stainNoise(at * 58.0 + 77.1)) - 0.5;
+    vec2 fine = vec2(stainNoise(at * 170.0 + 9.1), stainNoise(at * 170.0 + 43.9)) - 0.5;
+    return broad * 0.024 + mid * 0.010 + fine * 0.0022;
+}
+
+// The four cubic B-spline weights of a point `f` (0..1) past the second cell.
+vec4 bspline(float f) {
+    float g = 1.0 - f;
+    return vec4(g * g * g, 4.0 - 3.0 * f * f * (2.0 - f), 4.0 - 3.0 * g * g * (2.0 - g), f * f * f) / 6.0;
 }
 
 void main() {
@@ -152,38 +151,38 @@ void main() {
     // Nothing returns before the derivatives below: they need the whole quad.
     bool inside = up && levelAt(world.xz) >= 0;
     float fine = pool.level[0].z;
-    // The 3 x 3 finest-spaced cells nearest the pixel (a spot reaches about
-    // one and a half cells).
-    vec2 grid = (world.xz - pool.level[0].xy) / fine - 0.5;
-    vec2 nearest = round(grid);
-    Sample s = Sample(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+    vec2 grid = (world.xz + wander(world.xz) - pool.level[0].xy) / fine - 0.5;
+    vec2 corner = floor(grid);
+    vec4 wx = bspline(grid.x - corner.x);
+    vec4 wy = bspline(grid.y - corner.y);
+    Sample s = Sample(0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
     if (inside)
-        for (int k = 0; k < 9; ++k) {
-            vec2 g = nearest + vec2(float(k % 3 - 1), float(k / 3 - 1));
-            addSub(pool.level[0].xy + (g + 0.5) * fine, world, s);
+        for (int k = 0; k < 16; ++k) {
+            ivec2 o = ivec2(k & 3, k >> 2);
+            addSub(pool.level[0].xy + (corner + vec2(o) - 0.5) * fine, world, wx[o.x] * wy[o.y], s);
         }
-    float norm = max(s.weight, 1.0e-6);
+    // Cells off this surface (a wall's foot, a table's edge) do not thin it.
+    float norm = max(s.weight, 0.25);
+    s.wet /= norm;
+    s.liquid /= norm;
+    s.dry /= norm;
+    s.residue /= norm;
     s.damp /= norm;
 
-    // The outline: where the wet cells' spots sum to one half, moved in and
-    // out a little by noise.
     float film = max(pool.params.z, 1.0e-5);
-    float rough = 0.16 * (stainNoise(world.xz * 55.0) - 0.5);
-    float liquidEdge = s.wet - 0.5 + rough;
-    float residueEdge = s.dry - 0.5 + rough;
     float pixelL = max(fwidth(s.wet), 1.0e-4);
     float pixelR = max(fwidth(s.dry), 1.0e-4);
-    float coverLiquid = clamp(liquidEdge / pixelL + 0.5, 0.0, 1.0);
-    float coverResidue = clamp(residueEdge / pixelR + 0.5, 0.0, 1.0);
+    float coverLiquid = clamp((s.wet - kEdge) / pixelL + 0.5, 0.0, 1.0);
+    float coverResidue = clamp((s.dry - kEdge) / pixelR + 0.5, 0.0, 1.0);
     float damp = clamp(s.damp, 0.0, 1.0);
 
-    // The depth of the wet cells round the pixel (not faded by the dry ones
-    // at the edge), with a meniscus: it rises over the outer half cell inside
-    // the outline, so the composite's normal catches the light there.
-    float deep = s.liquid / max(s.wetSum, 1.0e-6);
-    float rim = mix(0.35, 1.0, smoothstep(0.5, 1.0, s.wet));
-    float wet = coverLiquid * max(deep * rim, film * 0.5);
-    float dried = coverResidue * s.residue / max(s.drySum, 1.0e-6);
+    // The depth of the wet ground round the pixel (not thinned by the dry
+    // cells past the edge), rounding up from the outline: the meniscus the
+    // composite's normal catches the light on.
+    float deep = s.liquid / max(s.wet, kEdge);
+    float rim = smoothstep(0.0, 1.0, (s.wet - kEdge) / 0.42);
+    float wet = coverLiquid * max(deep * mix(0.3, 1.0, rim), film * 0.5);
+    float dried = coverResidue * s.residue / max(s.dry, kEdge);
     float thickness = max(wet, dried);
     // Dry where only residue lies (or a surface still drying, darkened).
     float dryness = wet > 0.0 ? 1.0 - smoothstep(0.0, film, wet) * (dried > 0.0 ? 1.0 : 0.0) : 1.0;

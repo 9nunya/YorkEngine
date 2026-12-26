@@ -37,6 +37,7 @@
 #include "engine/core/world/world.hxx"
 #include "engine/filesystem/file_system_service.hxx"
 #include "engine/fluid/fluid_system.hxx"
+#include "engine/particles/particle_system.hxx"
 #include "engine/fluid/water_system.hxx"
 #include "engine/input/input_service.hxx"
 #include "engine/input/window_input_device.hxx"
@@ -462,6 +463,8 @@ namespace york::engine {
             std::vector<render::RenderItem> items;
             // Backing store for every item's deformedVertices span, concatenated.
             std::vector<types::Vertex> deformedStore;
+            // And for their skinMatrices.
+            std::vector<glm::mat4> jointStore;
             // Backing store for every item's stainImpacts span, concatenated.
             std::vector<render::StainImpact> stainImpactStore;
             std::vector<render::InstanceBatch> batches;
@@ -470,6 +473,10 @@ namespace york::engine {
             std::vector<render::FluidDraw> fluids;
             // Backing store for every liquid's stains span, concatenated.
             std::vector<render::FluidStain> stainStore;
+            std::vector<render::FluidSegment> segmentStore;
+            std::vector<render::ParticleSprite> particles;
+            std::vector<render::ParticleRibbonVertex> ribbons;
+            std::vector<render::FluidSheetVertex> sheetStore;
             // The GPU liquid's commands for this frame (FluidSystem::takeFrame).
             std::optional<::york::fluid::LiquidFrame> liquid;
             std::vector<types::Light> lights;
@@ -545,6 +552,7 @@ namespace york::engine {
         Landscape landscape_;
         // Steps on the simulation's ticks: declared after it, destroyed before it.
         FluidSystem fluids_;
+        ParticleSystem particles_;
         WaterSystem waters_;
         std::unique_ptr<input::WindowInputDevice> inputDevice_;
         std::unique_ptr<input::InputDevice> offscreenInput_;

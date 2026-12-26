@@ -15,7 +15,13 @@ struct Contact {
     uint id;
 };
 
+// With MPM_NEARBY only the colliders in `near` (a bit each) are looked at:
+// p2g.comp finds, once a frame, those each particle can reach in it.
+#ifdef MPM_NEARBY
+Contact nearestSurface(vec3 x, float range, uvec4 near) {
+#else
 Contact nearestSurface(vec3 x, float range) {
+#endif
     Contact best = Contact(1.0e30, vec3(0.0, 1.0, 0.0), vec3(0.0), 0.0, 0.0, kEmpty);
     for (uint wall = 0u; wall < 6u; ++wall) {
         if ((P.h.counts.y & (1u << wall)) == 0u)
@@ -25,7 +31,13 @@ Contact nearestSurface(vec3 x, float range) {
         if (d < best.distance)
             best = Contact(d, n, vec3(0.0), P.h.boxMin.w, P.h.boxMax.w, kEmpty);
     }
+#ifdef MPM_NEARBY
+    for (uint word = 0u; word < 4u; ++word)
+    for (uint left = near[word]; left != 0u; left &= left - 1u) {
+        uint c = word * 32u + uint(findLSB(left));
+#else
     for (uint c = 0u; c < P.h.counts.x; ++c) {
+#endif
         if (!colliderInRange(P.colliders[c].position, x, min(range, best.distance)))
             continue;
         Collider collider = P.colliders[c];

@@ -35,11 +35,20 @@ namespace {
         check(mac.preset == "High" && drawn(mac, 1280, 720) > 0.92, "an M1 Pro runs High at a full 720p");
         const auto big = pick(0.44, true, true, 3840, 2160, 60);
         check(big.preset == "High" && drawn(big, 3840, 2160) < 8.0, "an M1 Pro scales 4K up");
-        // Whatever the machine, a 720p screen gets every pixel of its own.
-        for (const double passMs : {0.0, 0.05, 0.44, 1.2, 1.5, 6.0, 50.0})
+        // A 720p screen gets every pixel of its own, but for the slowest chips.
+        for (const double passMs : {0.0, 0.05, 0.44, 1.2, 1.5})
             for (const int refresh : {0, 60, 120, 240})
                 check(drawn(pick(passMs, false, true, 1280, 720, refresh), 1280, 720) > 0.92, "720p was scaled up");
-        check(pick(1.2, false, true, 1920, 1080, 60).preset == "Low", "an Iris Xe runs Low");
+        const auto xe = pick(1.2, false, true, 1920, 1080, 60);
+        check(xe.preset == "Low" && drawn(xe, 1920, 1080) > 0.92, "an Iris Xe runs Low at a full 720p");
+        const auto uhd = pick(4.6, false, true, 1920, 1080, 60);
+        check(uhd.preset == "Low" && uhd.pixelBudget >= 0.5f && uhd.pixelBudget < 0.7f, "a UHD 630 draws fewer pixels");
+        {
+            GraphicsService graphics;
+            graphics.setDetectedPreset(uhd);
+            check(graphics.applyPreset("Low") && graphics.settings().pixelBudget == uhd.pixelBudget &&
+                  graphics.settings().preset == "Low", "Low chosen by hand ignored what the GPU can do");
+        }
         check(pick(0.1, false, false, 1920, 1080, 60).preset == "Ultra", "a fast card runs Ultra");
     }
 }
@@ -69,12 +78,37 @@ namespace {
         check(graphics.applyPreset("High") && play(graphics, 60.0, 0.9) == 0 && graphics.settings().preset == "High",
               "a preset someone chose was changed");
     }
+
+    // Low draws fewer pixels while the GPU stays slow, however it was chosen, and nothing else does.
+    void testLowGivesPixels() {
+        using york::engine::GraphicsService;
+        const auto play = [](GraphicsService &graphics, const double gpuMs, const double window = 2.07) {
+            int changes = 0;
+            for (double at = 0.0; at < 60.0; at += 0.03) changes += graphics.noteGpu(0.03, gpuMs, window);
+            return changes;
+        };
+        GraphicsService graphics;
+        graphics.setDetectedPreset({"Low", 0.95f});
+        check(graphics.applyPreset("Low"), "Low was refused");
+        check(play(graphics, 15.0) == 0 && play(graphics, 0.0) == 0, "a GPU that keeps up lost pixels");
+        check(play(graphics, 30.0) == 2 && graphics.settings().pixelBudget == 0.5f && graphics.settings().preset == "Low",
+              "Low should give way twice, to half a million pixels");
+        check(graphics.applyPreset("High") && play(graphics, 60.0) == 0, "High gave up pixels");
+        check(graphics.applyPreset("Low") && graphics.settings().pixelBudget == 0.5f, "Low forgot what it learned");
+        GraphicsService switched;
+        check(switched.applyPreset("High"), "High was refused");
+        for (int i = 0; i < 11; ++i) check(!switched.noteGpu(0.5, 30.0, 2.07), "High gave up pixels");
+        check(switched.applyPreset("Low") && play(switched, 15.0) == 0, "Low paid for what High took");
+        GraphicsService small;
+        check(small.applyPreset("Low") && play(small, 30.0, 0.5) == 0, "a small window was scaled up");
+    }
 }
 
 int main() {
     try {
         testPresetPicking();
         testPresetPace();
+        testLowGivesPixels();
         using namespace york::engine;
         Engine engine{EngineConfig{.windowVisible = false, .headless = true, .headlessTickRate = 240.0}};
         engine.initialize();

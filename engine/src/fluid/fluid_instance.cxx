@@ -105,6 +105,12 @@ namespace york::engine {
         if (!std::isfinite(volume) || volume < 0.0f)
             throw std::invalid_argument("Emit needs a volume of 0 or more");
         const float cone = std::isfinite(spread) ? std::clamp(spread, 0.0f, std::numbers::pi_v<float>) : 0.0f;
+        const FluidMaterialInstance *made = effectiveMaterial();
+        if (threadsOn_ && volume > 0.0f && volume <= kMostThreaded && (made == nullptr || made->elasticity() <= 0.0f)) {
+            if (volume <= 1.3e-7f) threads_.drop(origin, velocity, volume, 0.004f);
+            else threads_.splash(origin, velocity, volume, std::max(cone, 0.1f));
+            return std::max(1, static_cast<int>(volume / kParticleVolume));
+        }
         const float wanted = carry_ + volume / kParticleVolume;
         int count = static_cast<int>(std::floor(std::min(wanted, static_cast<float>(kMaxParticlesLimit))));
         carry_ = std::clamp(wanted - static_cast<float>(count), 0.0f, 1.0f);
@@ -143,6 +149,12 @@ namespace york::engine {
             throw std::invalid_argument("EmitStream needs a radius, flow rate and duration of 0 or more");
         if (duration <= 0.0f || flowRate <= 0.0f)
             return;
+        const FluidMaterialInstance *made = effectiveMaterial();
+        if (threadsOn_ && radius <= kThinStream && (made == nullptr || made->elasticity() <= 0.0f)) {
+            const float most = std::numbers::pi_v<float> * radius * radius * speed;
+            thinStreams_.push_back({++streamId_, origin, velocity, std::min(flowRate, most), duration, std::nullopt});
+            return;
+        }
         const glm::vec3 axis = velocity / speed;
         glm::vec3 u, w;
         across(axis, u, w);
@@ -174,6 +186,39 @@ namespace york::engine {
         for (const glm::vec2 p : disk)
             stream.layer.push_back(u * p.x + w * p.y);
         streams_.push_back(std::move(stream));
+    }
+
+    void FluidInstance::pourThreads(const float seconds, const glm::vec3 gravity) {
+        for (ThinStream &stream : thinStreams_) {
+            const float span = std::min(seconds, stream.remaining);
+            stream.remaining -= seconds;
+            if (span > 0.0f && stream.far)
+                threads_.sheet(stream.id, stream.origin, *stream.far, stream.velocity, stream.flowRate * span, span, gravity);
+            else if (span > 0.0f) threads_.pour(stream.id, stream.origin, stream.velocity, stream.flowRate * span, span, gravity);
+        }
+        std::erase_if(thinStreams_, [](const ThinStream &stream) { return stream.remaining <= 0.0f; });
+    }
+
+    void FluidInstance::pour(const glm::vec3 a, const glm::vec3 b, const glm::vec3 velocity, const float flowRate, const float seconds) {
+        if (!finite(a) || !finite(b) || !finite(velocity)) throw std::invalid_argument("Pour needs a finite line and velocity");
+        if (!std::isfinite(flowRate) || flowRate < 0.0f || !std::isfinite(seconds) || seconds < 0.0f)
+            throw std::invalid_argument("Pour needs a flow rate and a duration of 0 or more");
+        if (flowRate > 0.0f && seconds > 0.0f) thinStreams_.push_back({++streamId_, a, velocity, flowRate, seconds, b});
+    }
+
+    void FluidInstance::splash(const glm::vec3 origin, const glm::vec3 velocity, const float volume, const float spread) {
+        if (!finite(origin) || !finite(velocity)) throw std::invalid_argument("Splash needs a finite origin and velocity");
+        if (!std::isfinite(volume) || volume < 0.0f) throw std::invalid_argument("Splash needs a volume of 0 or more");
+        threads_.splash(origin, velocity, volume,
+                        std::isfinite(spread) ? std::clamp(spread, 0.0f, std::numbers::pi_v<float>) : 0.0f);
+    }
+
+    bool FluidInstance::bleed(MeshPartInstance &mesh, const std::uint32_t vertex, const float volume) {
+        if (!std::isfinite(volume) || volume < 0.0f) throw std::invalid_argument("Bleed needs a volume of 0 or more");
+        const auto at = mesh.skinPointAtVertex(vertex);
+        if (!at) return false;
+        skinRuns_.feed(mesh, *at, volume);
+        return true;
     }
 
     int FluidInstance::emitBox(const PFrame &frame, const glm::vec3 size, const glm::vec3 velocity) {
@@ -265,6 +310,10 @@ namespace york::engine {
         reported_ = 0;
         sinceReport_ = 0;
         wallRuns_.clear();
+        threads_.clear();
+        thinStreams_.clear();
+        skinRuns_.clear();
+        marks_.clear();
     }
 
     std::vector<FluidInstance::Pending> FluidInstance::takeEmitted() {

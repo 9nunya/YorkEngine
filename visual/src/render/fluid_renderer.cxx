@@ -116,6 +116,36 @@ namespace york::render {
                 maximum_ = glm::max(maximum_, glm::max(hi / nearW, hi / farW));
             }
 
+            // A box, far tighter than the sphere round it when it is flat: blood
+            // on a floor. The part of its edges before the eye bounds what shows
+            // of it, for the eye outside; from inside it is on the whole screen.
+            void addBox(const glm::vec3 lo, const glm::vec3 hi) {
+                constexpr float kNearest = 1.0e-3f;
+                std::array<glm::vec4, 8> corners;
+                for (int i = 0; i < 8; ++i)
+                    corners[static_cast<std::size_t>(i)] =
+                        vp_ * glm::vec4{(i & 1) != 0 ? hi.x : lo.x, (i & 2) != 0 ? hi.y : lo.y, (i & 4) != 0 ? hi.z : lo.z, 1.0f};
+                const auto show = [this](const glm::vec4 &p) {
+                    minimum_ = glm::min(minimum_, glm::vec2{p} / p.w);
+                    maximum_ = glm::max(maximum_, glm::vec2{p} / p.w);
+                };
+                // Cut by the eye's plane the box can reach the sides of the
+                // screen between its edges: those are then found by the cut.
+                for (int i = 0; i < 8; ++i) {
+                    const glm::vec4 &a = corners[static_cast<std::size_t>(i)];
+                    if (a.w >= kNearest)
+                        show(a);
+                    for (const int axis : {1, 2, 4}) {
+                        const int j = i | axis;
+                        if (j == i)
+                            continue;
+                        const glm::vec4 &b = corners[static_cast<std::size_t>(j)];
+                        if ((a.w >= kNearest) != (b.w >= kNearest))
+                            show(a + (b - a) * ((kNearest - a.w) / (b.w - a.w)));
+                    }
+                }
+            }
+
             std::optional<vk::Rect2D> rect(vk::Extent2D extent) const {
                 // Kept on screen before it becomes pixels: a footprint many
                 // screens wide would overflow the integer rectangle.
@@ -133,7 +163,7 @@ namespace york::render {
         private:
             glm::mat4 vp_;
             glm::vec4 scale_;
-            glm::vec2 minimum_{1.0f}, maximum_{-1.0f};
+            glm::vec2 minimum_{std::numeric_limits<float>::max()}, maximum_{std::numeric_limits<float>::lowest()};
         };
 
         // `rect` grown by `x`, `y` pixels each side, kept on screen.
@@ -315,14 +345,81 @@ namespace york::render {
                              sizeof(PoolConstants));
     }
 
-    vk::raii::Pipeline FluidRenderer::buildStain() const {
+    namespace {
+        constexpr vk::VertexInputBindingDescription kSegmentBinding{
+            .binding = 0, .stride = sizeof(FluidSegment), .inputRate = vk::VertexInputRate::eInstance,
+        };
+        constexpr std::array kSegmentAttributes{
+            vk::VertexInputAttributeDescription{.location = 0, .binding = 0, .format = vk::Format::eR32G32B32A32Sfloat,
+                                                .offset = offsetof(FluidSegment, a)},
+            vk::VertexInputAttributeDescription{.location = 1, .binding = 0, .format = vk::Format::eR32G32B32A32Sfloat,
+                                                .offset = offsetof(FluidSegment, b)},
+            vk::VertexInputAttributeDescription{.location = 2, .binding = 0, .format = vk::Format::eR32G32B32A32Sfloat,
+                                                .offset = offsetof(FluidSegment, params)},
+        };
+        constexpr vk::PipelineVertexInputStateCreateInfo kSegmentInput{
+            .vertexBindingDescriptionCount = 1, .pVertexBindingDescriptions = &kSegmentBinding,
+            .vertexAttributeDescriptionCount = static_cast<uint32_t>(kSegmentAttributes.size()),
+            .pVertexAttributeDescriptions = kSegmentAttributes.data(),
+        };
+        constexpr vk::VertexInputBindingDescription kSheetBinding{
+            .binding = 0, .stride = sizeof(FluidSheetVertex), .inputRate = vk::VertexInputRate::eVertex,
+        };
+        constexpr std::array kSheetAttributes{
+            vk::VertexInputAttributeDescription{.location = 0, .binding = 0, .format = vk::Format::eR32G32B32A32Sfloat,
+                                                .offset = offsetof(FluidSheetVertex, position)},
+            vk::VertexInputAttributeDescription{.location = 1, .binding = 0, .format = vk::Format::eR32G32B32A32Sfloat,
+                                                .offset = offsetof(FluidSheetVertex, normal)},
+        };
+        constexpr vk::PipelineVertexInputStateCreateInfo kSheetInput{
+            .vertexBindingDescriptionCount = 1, .pVertexBindingDescriptions = &kSheetBinding,
+            .vertexAttributeDescriptionCount = static_cast<uint32_t>(kSheetAttributes.size()),
+            .pVertexAttributeDescriptions = kSheetAttributes.data(),
+        };
+    }
+
+    void FluidRenderer::uploadSegments(Slot &slot, const RenderFrame &frame) const {
+        if (slot.segmentsUploaded)
+            return;
+        slot.segmentsUploaded = true;
+        std::size_t corners = 0;
+        for (const FluidDraw &fluid : frame.fluids)
+            corners += fluid.sheets.size();
+        if (corners > 0) {
+            reserve(slot.sheets, corners * sizeof(FluidSheetVertex), vk::BufferUsageFlagBits::eVertexBuffer);
+            auto *to = static_cast<std::byte *>(slot.sheets.mapped);
+            for (const FluidDraw &fluid : frame.fluids) {
+                if (!fluid.sheets.empty())
+                    std::memcpy(to, fluid.sheets.data(), fluid.sheets.size_bytes());
+                to += fluid.sheets.size_bytes();
+            }
+        }
+        std::size_t total = 0;
+        for (const FluidDraw &fluid : frame.fluids)
+            total += fluid.threads.size() + fluid.trails.size();
+        if (total == 0)
+            return;
+        reserve(slot.segments, total * sizeof(FluidSegment), vk::BufferUsageFlagBits::eVertexBuffer);
+        auto *out = static_cast<std::byte *>(slot.segments.mapped);
+        const auto put = [&out](const std::span<const FluidSegment> segments) {
+            if (!segments.empty())
+                std::memcpy(out, segments.data(), segments.size_bytes());
+            out += segments.size_bytes();
+        };
+        for (const FluidDraw &fluid : frame.fluids)
+            put(fluid.threads);
+        for (const FluidDraw &fluid : frame.fluids)
+            put(fluid.trails);
+    }
+
+    vk::raii::Pipeline FluidRenderer::buildStain(const bool segments) const {
         const std::array stages{
             vk::PipelineShaderStageCreateInfo{
-                .stage = vk::ShaderStageFlagBits::eVertex, .module = pipeline_.shaderModule("fluid_stain.vert"),
+                .stage = vk::ShaderStageFlagBits::eVertex, .module = pipeline_.shaderModule(segments ? "fluid_trail.vert" : "fluid_stain.vert"),
                 .pName = "main",
             },
             vk::PipelineShaderStageCreateInfo{
-                .stage = vk::ShaderStageFlagBits::eFragment, .module = pipeline_.shaderModule("fluid_stain.frag"),
+                .stage = vk::ShaderStageFlagBits::eFragment, .module = pipeline_.shaderModule(segments ? "fluid_trail.frag" : "fluid_stain.frag"),
                 .pName = "main",
             },
         };
@@ -379,7 +476,7 @@ namespace york::render {
         createInfo.pNext = &rendering;
         createInfo.stageCount = static_cast<uint32_t>(stages.size());
         createInfo.pStages = stages.data();
-        createInfo.pVertexInputState = &vertexInput;
+        createInfo.pVertexInputState = segments ? &kSegmentInput : &vertexInput;
         createInfo.pInputAssemblyState = &inputAssembly;
         createInfo.pViewportState = &viewportState;
         createInfo.pRasterizationState = &rasterization;
@@ -393,7 +490,8 @@ namespace york::render {
 
     vk::raii::Pipeline FluidRenderer::buildParticles(const char *vertex, const char *fragment, const vk::Format color,
                                                      const vk::Format depth, const bool additive,
-                                                     const vk::raii::PipelineLayout &layout) const {
+                                                     const vk::raii::PipelineLayout &layout,
+                                                     const bool segments, const bool sheets) const {
         const std::array stages{
             vk::PipelineShaderStageCreateInfo{
                 .stage = vk::ShaderStageFlagBits::eVertex, .module = pipeline_.shaderModule(vertex), .pName = "main",
@@ -422,23 +520,34 @@ namespace york::render {
         const vk::PipelineDepthStencilStateCreateInfo depthStencil{
             .depthTestEnable = depthTest, .depthWriteEnable = depthTest, .depthCompareOp = vk::CompareOp::eLess,
         };
-        const vk::PipelineColorBlendAttachmentState blend = blendState(additive);
-        const vk::PipelineColorBlendStateCreateInfo colorBlend{.attachmentCount = shadow ? 0u : 1u,
+        vk::PipelineColorBlendAttachmentState blend = blendState(additive);
+        if (segments || sheets) {
+            // Threads: their outline is antialiased into what is behind.
+            blend.blendEnable = true;
+            blend.srcColorBlendFactor = vk::BlendFactor::eSrcAlpha;
+            blend.dstColorBlendFactor = vk::BlendFactor::eOneMinusSrcAlpha;
+            blend.colorBlendOp = vk::BlendOp::eAdd;
+            blend.srcAlphaBlendFactor = vk::BlendFactor::eZero;
+            blend.dstAlphaBlendFactor = vk::BlendFactor::eOne;
+            blend.alphaBlendOp = vk::BlendOp::eAdd;
+        }
+        const vk::PipelineColorBlendStateCreateInfo colorBlend{.attachmentCount = 1u,
                                                                .pAttachments = &blend};
         constexpr vk::DynamicState dynamicStates[]{vk::DynamicState::eViewport, vk::DynamicState::eScissor};
         const vk::PipelineDynamicStateCreateInfo dynamic{
             .dynamicStateCount = static_cast<uint32_t>(std::size(dynamicStates)), .pDynamicStates = dynamicStates,
         };
         vk::PipelineRenderingCreateInfo rendering;
-        rendering.colorAttachmentCount = shadow ? 0 : 1;
-        rendering.pColorAttachmentFormats = shadow ? nullptr : &color;
+        // Shadow casters: undefined (RenderPipeline::depthOnlyRendering).
+        rendering.colorAttachmentCount = 1;
+        rendering.pColorAttachmentFormats = &color;
         rendering.depthAttachmentFormat = depth;
 
         vk::GraphicsPipelineCreateInfo createInfo;
         createInfo.pNext = &rendering;
         createInfo.stageCount = static_cast<uint32_t>(stages.size());
         createInfo.pStages = stages.data();
-        createInfo.pVertexInputState = &vertexInput;
+        createInfo.pVertexInputState = sheets ? &kSheetInput : segments ? &kSegmentInput : &vertexInput;
         createInfo.pInputAssemblyState = &inputAssembly;
         createInfo.pViewportState = &viewportState;
         createInfo.pRasterizationState = &rasterization;
@@ -523,11 +632,16 @@ namespace york::render {
         compositePipeline_ = buildFullscreen("fluid_composite.frag", kSceneFormat, spriteLayout_, sceneDepth);
         spritePipeline_ = buildParticles("fluid_particle.vert", "fluid_sprite.frag", kSceneFormat, sceneDepth, false,
                                          spriteLayout_);
+        sheetPipeline_ = buildParticles("fluid_sheet.vert", "fluid_sheet.frag", kSceneFormat, sceneDepth, false,
+                                        spriteLayout_, false, true);
+        threadPipeline_ = buildParticles("fluid_thread.vert", "fluid_thread.frag", kSceneFormat, sceneDepth, false,
+                                         spriteLayout_, true);
         sprayPipeline_ = buildParticles("fluid_spray.vert", "fluid_spray.frag", kSceneFormat, sceneDepth, false,
                                         spriteLayout_);
         shadowPipeline_ = buildParticles("fluid_shadow.vert", "fluid_shadow.frag", vk::Format::eUndefined,
                                          sceneDepth, false, shadowLayout_);
         stainPipeline_ = buildStain();
+        trailPipeline_ = buildStain(true);
         stainCompositePipeline_ = buildFullscreen("fluid_stain_composite.frag", kSceneFormat, stainCompositeLayout_);
         poolPipeline_ = buildFullscreen("fluid_pool.frag", kFilmFormat, poolLayout_, vk::Format::eUndefined, true);
     }
@@ -839,6 +953,7 @@ namespace york::render {
                                       const vk::Sampler skySampler, const fluid::LiquidWorld *gpu) {
         // A new frame for this slot: its sets are written afresh once.
         slots_[slotIndex % kSlots].prepared = false;
+        slots_[slotIndex % kSlots].segmentsUploaded = false;
         if (extent.width == 0 || extent.height == 0)
             return;
         // The surface layer as last stepped: which liquids it holds, where.
@@ -852,14 +967,19 @@ namespace york::render {
             return report->volume[m] > 0.0 || report->residue[m] > 0.0 || report->dampCells > 0;
         };
         std::size_t total = 0;
+        std::size_t trails = 0;
+        std::size_t trailAt = 0; // the first trail in the segments buffer, past every thread
         bool anyPool = false;
         for (const FluidDraw &fluid : frame.fluids) {
             total += fluid.stains.size();
+            trails += fluid.trails.size();
+            trailAt += fluid.threads.size();
             anyPool = anyPool || pooled(fluid);
         }
-        if (total == 0 && !anyPool)
+        if (total == 0 && trails == 0 && !anyPool)
             return;
         Slot &slot = prepare(slotIndex, extent, depthView, skyMap, skySampler);
+        uploadSegments(slot, frame);
         if (total > 0) {
             reserve(slot.stains, total * sizeof(FluidStain), vk::BufferUsageFlagBits::eVertexBuffer);
             auto *bytes = static_cast<std::byte *>(slot.stains.mapped);
@@ -900,8 +1020,11 @@ namespace york::render {
             const auto count = static_cast<uint32_t>(fluid.stains.size());
             const vk::DeviceSize thisOffset = stainOffset;
             stainOffset += fluid.stains.size_bytes();
+            const auto trailCount = static_cast<uint32_t>(fluid.trails.size());
+            const auto trailFirst = static_cast<uint32_t>(trailAt);
+            trailAt += fluid.trails.size();
             const bool pool = pooled(fluid);
-            if (count == 0 && !pool)
+            if (count == 0 && trailCount == 0 && !pool)
                 continue;
             // The screen it can reach: its runs' boxes, sized as the vertex
             // shader sizes them (fluid_stain.vert), and the layer's wet
@@ -916,10 +1039,17 @@ namespace york::render {
                 const float reach = std::sqrt(ahead * ahead + side * side) + stain.params.z + 0.03f + radius * 0.15f;
                 coverage.add(glm::vec3{stain.positionRadius}, reach);
             }
+            for (const FluidSegment &trail : fluid.trails)
+                coverage.add(0.5f * glm::vec3{trail.a + trail.b},
+                             0.5f * glm::distance(glm::vec3{trail.a}, glm::vec3{trail.b}) + 2.0f * std::max(trail.a.w, trail.b.w) + 0.002f);
             if (pool) {
-                const glm::vec3 lo = report->boundsMin - glm::vec3{0.3f, 0.05f, 0.3f};
-                const glm::vec3 hi = report->boundsMax + glm::vec3{0.3f, 0.05f, 0.3f};
-                coverage.add(0.5f * (lo + hi), 0.5f * glm::length(hi - lo));
+                // Up and down as far from a cell's bed as fluid_pool.frag still
+                // takes a surface for it: on a slope that is most of a cell.
+                const float slope = 0.02f + 0.75f * layer->placements()[fluid::SurfaceLayer::kLevels - 1].cellSize;
+                const glm::vec3 around{0.3f, std::max(slope, 0.05f), 0.3f};
+                const glm::vec3 lo = report->boundsMin - around;
+                const glm::vec3 hi = report->boundsMax + around;
+                coverage.addBox(lo, hi);
             }
             const std::optional<vk::Rect2D> onScreen = coverage.rect(extent);
             if (!onScreen)
@@ -970,6 +1100,15 @@ namespace york::render {
                     commandBuffer.bindVertexBuffers(0, *slot.stains.buffer, offsets);
                     commandBuffer.draw(36, count, 0, 0);
                 }
+                if (trailCount > 0) {
+                    commandBuffer.bindPipeline(vk::PipelineBindPoint::eGraphics, *trailPipeline_);
+                    const std::array sets{frameSet, *slot.sceneDepthSet};
+                    commandBuffer.bindDescriptorSets(vk::PipelineBindPoint::eGraphics, *stainLayout_, 0, sets, {});
+                    commandBuffer.pushConstants<StainConstants>(*stainLayout_, vk::ShaderStageFlagBits::eFragment, 0,
+                                                                stainConstants);
+                    commandBuffer.bindVertexBuffers(0, *slot.segments.buffer, vk::DeviceSize{0});
+                    commandBuffer.draw(36, trailCount, 0, trailFirst);
+                }
                 commandBuffer.endRendering();
             }
             barrier(commandBuffer, *slot.film.image, vk::ImageLayout::eColorAttachmentOptimal,
@@ -1008,9 +1147,11 @@ namespace york::render {
             Slot &slot;
             ~Done() { slot.prepared = false; }
         } done{slots_[slotIndex % kSlots]};
-        if (!done.slot.uploaded || extent.width == 0 || extent.height == 0)
+        const bool threads = std::ranges::any_of(frame.fluids, [](const FluidDraw &fluid) { return !fluid.threads.empty() || !fluid.sheets.empty(); });
+        if ((!done.slot.uploaded && !threads) || extent.width == 0 || extent.height == 0)
             return;
         Slot &slot = prepare(slotIndex, extent, depthView, skyMap, skySampler);
+        uploadSegments(slot, frame);
 
         const glm::mat4 &view = frame.camera.view;
         const glm::mat4 &projection = frame.camera.projection;
@@ -1045,12 +1186,30 @@ namespace york::render {
         toRead(slot.opaque);
 
         constexpr auto both = vk::ShaderStageFlagBits::eVertex | vk::ShaderStageFlagBits::eFragment;
+        // What a liquid is and the part of the scene copied for it.
+        const auto constantsOf = [&](const FluidDraw &fluid, const float radius, const vk::Rect2D &copyArea) {
+            LiquidConstants constants;
+            constants.absorption = glm::vec4{glm::max(fluid.absorption, glm::vec3{0.0f}),
+                                             std::clamp(fluid.opacity, 0.0f, 1.0f)};
+            constants.albedo = glm::vec4{fluid.albedo, std::clamp(fluid.roughness, 0.0f, 1.0f)};
+            constants.surface = {std::clamp(fluid.ior, 1.0f, 3.0f), std::clamp(fluid.reflectance, 0.0f, 1.0f),
+                                 std::max(fluid.scattering, 0.0f), radius};
+            constants.screen = {texel.x, texel.y, pixelsPerMetre, kSmallDropPixels};
+            constants.motion = {0.0f, 0.0f, 0.0f, radius * std::max(fluid.smoothing, 0.5f) * kFilterSigmaPerSmoothing};
+            constants.narrow = {0.0f, 0.0f, radius * kFilterRangeRadii, radius * kFilterPullRadii};
+            constants.copied = glm::vec4{
+                (static_cast<float>(copyArea.offset.x) + 0.5f) * texel.x,
+                (static_cast<float>(copyArea.offset.y) + 0.5f) * texel.y,
+                (static_cast<float>(copyArea.offset.x + static_cast<int32_t>(copyArea.extent.width)) - 0.5f) * texel.x,
+                (static_cast<float>(copyArea.offset.y + static_cast<int32_t>(copyArea.extent.height)) - 0.5f) * texel.y};
+            return constants;
+        };
         uint32_t first = 0;
         for (const FluidDraw &fluid : frame.fluids) {
             const uint32_t thisFirst = first;
             if (fluid.run < 0)
                 first += static_cast<uint32_t>(fluid.particles.size());
-            if (!drawn(slot, fluid))
+            if (!slot.uploaded || !drawn(slot, fluid))
                 continue;
             // How far a drop's ellipsoid can reach from it (fluid_anisotropy.comp):
             // the longest axis anisotropy gives (k_r^(2/3) radii, volume kept)
@@ -1065,9 +1224,8 @@ namespace york::render {
                 // bounds, grown by its motion since), each drop at most its
                 // longest stretch beyond it.
                 radius = std::max(fluid.radius, 1.0e-4f);
-                const glm::vec3 centre = 0.5f * (slot.gpuBounds.first + slot.gpuBounds.second);
-                const float half = 0.5f * glm::length(slot.gpuBounds.second - slot.gpuBounds.first);
-                coverage.add(centre, half + longest * radius * 1.5f);
+                const glm::vec3 reach{longest * radius * 1.5f};
+                coverage.addBox(slot.gpuBounds.first - reach, slot.gpuBounds.second + reach);
             } else {
                 for (const FluidParticle &particle : fluid.particles) {
                     const float r = particle.positionRadius.w;
@@ -1089,20 +1247,7 @@ namespace york::render {
             const vk::Rect2D filterArea = grown(onScreen, kFilterMargin, kFilterMargin, extent);
             const vk::Rect2D copyArea = grown(onScreen, kRefractionMargin, kRefractionMargin, extent);
 
-            LiquidConstants constants;
-            constants.absorption = glm::vec4{glm::max(fluid.absorption, glm::vec3{0.0f}),
-                                             std::clamp(fluid.opacity, 0.0f, 1.0f)};
-            constants.albedo = glm::vec4{fluid.albedo, std::clamp(fluid.roughness, 0.0f, 1.0f)};
-            constants.surface = {std::clamp(fluid.ior, 1.0f, 3.0f), std::clamp(fluid.reflectance, 0.0f, 1.0f),
-                                 std::max(fluid.scattering, 0.0f), radius};
-            constants.screen = {texel.x, texel.y, pixelsPerMetre, kSmallDropPixels};
-            constants.motion = {0.0f, 0.0f, 0.0f, radius * std::max(fluid.smoothing, 0.5f) * kFilterSigmaPerSmoothing};
-            constants.narrow = {0.0f, 0.0f, radius * kFilterRangeRadii, radius * kFilterPullRadii};
-            constants.copied = glm::vec4{
-                (static_cast<float>(copyArea.offset.x) + 0.5f) * texel.x,
-                (static_cast<float>(copyArea.offset.y) + 0.5f) * texel.y,
-                (static_cast<float>(copyArea.offset.x + static_cast<int32_t>(copyArea.extent.width)) - 0.5f) * texel.x,
-                (static_cast<float>(copyArea.offset.y + static_cast<int32_t>(copyArea.extent.height)) - 0.5f) * texel.y};
+            LiquidConstants constants = constantsOf(fluid, radius, copyArea);
             const std::array particleSets{frameSet, *slot.particleSet, *slot.opaqueSet};
 
             // 1 + 2. Depth (nearest front) of the drops big enough for the
@@ -1256,6 +1401,66 @@ namespace york::render {
                 }
                 commandBuffer.endRendering();
             }
+            depthBarrier(commandBuffer, depthImage, false);
+        }
+        // 7. Threads, over whatever liquid they fly from or fall into.
+        uint32_t threadFirst = 0;
+        uint32_t sheetFirst = 0;
+        for (const FluidDraw &fluid : frame.fluids) {
+            const uint32_t thisFirst = threadFirst;
+            const auto count = static_cast<uint32_t>(fluid.threads.size());
+            threadFirst += count;
+            const uint32_t thisSheet = sheetFirst;
+            const auto corners = static_cast<uint32_t>(fluid.sheets.size());
+            sheetFirst += corners;
+            if (count == 0 && corners == 0)
+                continue;
+            ScreenCoverage coverage{viewProjection};
+            for (const FluidSegment &thread : fluid.threads)
+                coverage.add(0.5f * glm::vec3{thread.a + thread.b},
+                             0.5f * glm::distance(glm::vec3{thread.a}, glm::vec3{thread.b}) + 1.2f * std::max(thread.a.w, thread.b.w));
+            for (const FluidSheetVertex &corner : fluid.sheets)
+                coverage.add(glm::vec3{corner.position}, 0.004f);
+            const auto found = coverage.rect(extent);
+            if (!found)
+                continue;
+            const vk::Rect2D onScreen = grown(*found, 3, 3, extent);
+            const vk::Rect2D copyArea = grown(onScreen, kRefractionMargin, kRefractionMargin, extent);
+            copyScene(commandBuffer, sceneImage, *slot.copy.image, copyArea);
+            depthBarrier(commandBuffer, depthImage, true);
+            vk::RenderingAttachmentInfo color;
+            color.imageView = sceneView;
+            color.imageLayout = vk::ImageLayout::eColorAttachmentOptimal;
+            color.loadOp = vk::AttachmentLoadOp::eLoad;
+            color.storeOp = vk::AttachmentStoreOp::eStore;
+            vk::RenderingAttachmentInfo depth;
+            depth.imageView = depthView;
+            depth.imageLayout = vk::ImageLayout::eDepthStencilAttachmentOptimal;
+            depth.loadOp = vk::AttachmentLoadOp::eLoad;
+            depth.storeOp = vk::AttachmentStoreOp::eStore;
+            vk::RenderingInfo info;
+            info.renderArea = onScreen;
+            info.layerCount = 1;
+            info.colorAttachmentCount = 1;
+            info.pColorAttachments = &color;
+            info.pDepthAttachment = &depth;
+            commandBuffer.beginRendering(info);
+            sceneViewport(commandBuffer, extent, onScreen);
+            // (Set 1, the drops, is not read by a thread.)
+            commandBuffer.bindPipeline(vk::PipelineBindPoint::eGraphics, corners > 0 ? *sheetPipeline_ : *threadPipeline_);
+            commandBuffer.bindDescriptorSets(vk::PipelineBindPoint::eGraphics, *spriteLayout_, 0, frameSet, {});
+            commandBuffer.bindDescriptorSets(vk::PipelineBindPoint::eGraphics, *spriteLayout_, 2, *slot.compositeSet, {});
+            commandBuffer.pushConstants<LiquidConstants>(*spriteLayout_, both, 0, constantsOf(fluid, 0.0015f, copyArea));
+            if (corners > 0) {
+                commandBuffer.bindVertexBuffers(0, *slot.sheets.buffer, vk::DeviceSize{0});
+                commandBuffer.draw(corners, 1, thisSheet, 0);
+                commandBuffer.bindPipeline(vk::PipelineBindPoint::eGraphics, *threadPipeline_);
+            }
+            if (count > 0) {
+                commandBuffer.bindVertexBuffers(0, *slot.segments.buffer, vk::DeviceSize{0});
+                commandBuffer.draw(6, count, 0, thisFirst);
+            }
+            commandBuffer.endRendering();
             depthBarrier(commandBuffer, depthImage, false);
         }
     }

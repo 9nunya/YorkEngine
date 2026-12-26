@@ -152,6 +152,8 @@ namespace york::render {
             compute::Buffer ellipsoids; // FluidEllipsoid per drop (the pre-pass writes it)
             std::unique_ptr<FluidAnisotropy> anisotropy;
             Buffer stains;
+            Buffer sheets;
+            Buffer segments; // every liquid's threads in turn, then every liquid's trails
             vk::raii::DescriptorSet particleSet{nullptr};
             vk::raii::DescriptorSet sceneDepthSet{nullptr};
             vk::raii::DescriptorSet opaqueSet{nullptr};
@@ -167,6 +169,7 @@ namespace york::render {
             bool prepared{false};
             // The particle buffer holds this frame's particles.
             bool uploaded{false};
+            bool segmentsUploaded{false};
             // They are a GPU liquid's: drawn from `draws` (its draw command
             // per material), inside `gpuBounds`.
             bool gpu{false};
@@ -225,12 +228,16 @@ namespace york::render {
         void createPipelines();
         [[nodiscard]] vk::raii::Pipeline buildParticles(const char *vertex, const char *fragment, vk::Format color,
                                                         vk::Format depth, bool additive,
-                                                        const vk::raii::PipelineLayout &layout) const;
+                                                        const vk::raii::PipelineLayout &layout, bool segments = false,
+                                                        bool sheets = false) const;
         [[nodiscard]] vk::raii::Pipeline buildFullscreen(const char *fragment, vk::Format format,
                                                          const vk::raii::PipelineLayout &layout,
                                                          vk::Format depth = vk::Format::eUndefined,
                                                          bool keepDeepest = false) const;
-        [[nodiscard]] vk::raii::Pipeline buildStain() const;
+        // What lies on surfaces, into the film image: `segments` the trails, else the stains.
+        [[nodiscard]] vk::raii::Pipeline buildStain(bool segments = false) const;
+        // Every liquid's threads and trails into the slot's buffer, once a frame.
+        void uploadSegments(Slot &slot, const RenderFrame &frame) const;
         [[nodiscard]] Image createImage(vk::Extent2D extent, vk::Format format, vk::ImageUsageFlags usage,
                                         vk::ImageAspectFlags aspect) const;
         void rebuild(Slot &slot, vk::Extent2D extent);
@@ -264,6 +271,9 @@ namespace york::render {
         vk::raii::PipelineLayout spriteLayout_{nullptr};
         vk::raii::PipelineLayout shadowLayout_{nullptr};
         vk::raii::Pipeline stainPipeline_{nullptr};
+        vk::raii::Pipeline trailPipeline_{nullptr};
+        vk::raii::Pipeline threadPipeline_{nullptr};
+        vk::raii::Pipeline sheetPipeline_{nullptr};
         vk::raii::Pipeline stainCompositePipeline_{nullptr};
         vk::raii::Pipeline poolPipeline_{nullptr};
         vk::raii::Pipeline opaquePipeline_{nullptr};

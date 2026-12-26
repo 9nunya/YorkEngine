@@ -170,7 +170,7 @@ namespace york::render {
             glm::vec4 film2{0.0f};  // x frame counter
         };
         [[nodiscard]] TonemapConstants tonemapConstants(const PostProcessSettings &settings, float bloomMix,
-                                                        bool finalPicture) const;
+                                                        bool finalPicture, bool encoded = false) const;
 
         // Push constants of ssr.frag and ssr_apply.frag.
         struct ReflectionConstants {
@@ -186,14 +186,14 @@ namespace york::render {
         void createPipelines();
         // Builds the anti-aliasing images for `outputExtent` (idling the GPU
         // when they change size: both slots share the history).
-        void prepareAntiAliasing(vk::Extent2D sceneExtent, vk::Extent2D outputExtent);
+        void prepareAntiAliasing(vk::Extent2D sceneExtent, vk::Extent2D outputExtent, bool temporal);
         void writeAaSets(Slot &slot);
         void recordAntiAliasing(vk::raii::CommandBuffer &commandBuffer, Slot &slot, vk::Image output,
                                 vk::ImageView outputView, vk::Extent2D extent, const RenderFrame &frame,
                                 float bloomMix);
         [[nodiscard]] vk::raii::Pipeline buildPipeline(const char *fragment, vk::Format format,
                                                        const vk::raii::PipelineLayout &layout, bool additive,
-                                                       bool subtract = false) const;
+                                                       bool subtract = false, bool mixed = false) const;
         void readFocus(Slot &slot);
         [[nodiscard]] Image createImage(vk::Extent2D extent, vk::Format format, vk::ImageUsageFlags usage,
                                         uint32_t mips = 1) const;
@@ -227,6 +227,11 @@ namespace york::render {
         // (FXAA or TAA) into the history, present (sharpen + encode) to the output.
         vk::raii::Pipeline tonemapLdrPipeline_{nullptr};
         vk::raii::Pipeline aaPipeline_{nullptr};
+        // FXAA has no history: 8-bit tonemapped picture, then edges, stretch
+        // and encoding in one pass onto the output.
+        vk::raii::Pipeline tonemapFxaaPipeline_{nullptr};
+        vk::raii::Pipeline fxaaPipeline_{nullptr};
+        bool aaTemporal_{true};   // what the images below were made for
         vk::raii::Pipeline presentPipeline_{nullptr};
         std::array<Image, 2> history_;
         std::array<vk::raii::DescriptorSet, 2> presentSet_{vk::raii::DescriptorSet{nullptr}, vk::raii::DescriptorSet{nullptr}};

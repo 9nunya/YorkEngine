@@ -776,6 +776,35 @@ end
 declare extern type FluidImpactedSignal with
     function Connect(self, callback: (position: Vector3, normal: Vector3, speed: number, volume: number, hit: YorkInstance?) -> ()): Connection
 end
+
+-- Gives off particles: dust, sparks, smoke, mist, chips, auras. An effect is
+-- a list of layers (up to 16), each a table of any of:
+--   Kind = "Soft" | "Smoke" | "Dust" | "Spark" | "Droplet" | "Mist" | "Chip" |
+--          "Leaf" | "Flame" | "Ring" | "Flash" | "Star"
+--   Count (at each Burst), Rate (a second while Enabled), Delay, Life, LifeSpread
+--   Radius, Ring, Height (where they start, m), Speed, SpeedSpread, Spread
+--   (radians round the frame's forward), Outward, Rise, Inherit
+--   Gravity (times the World's), Drag, Turbulence, TurbulenceScale, Orbit, Pull
+--   Size, SizeEnd, SizeSpread, Stretch (s of its travel), Spin
+--   Color, ColorEnd (Vector3, linear), Alpha, AlphaEnd, FadeIn
+--   Glow (0: lit by the scene), Additive 0..1, Lit, Softness
+--   Bounce 0..1, Dies (where it hits), Attached (moves with the emitter)
+--   Trail (s of ribbon), TrailWidth, TrailKind (0 soft, 1 blade, 2 wisp)
+declare extern type ParticleEmitter extends YorkInstance with
+    Enabled: boolean
+    Scale: number
+    Speed: number
+    Tint: Color3
+    function SetLayers(self, layers: { { [string]: number | string | boolean | Vector3 } }): ()
+    -- Every layer's Count, times `amount` (1), thrown out at `frame`.
+    function Burst(self, frame: PFrame, velocity: Vector3?, amount: number?): ()
+    -- Where it gives them off while Enabled; call it as what it follows moves.
+    function SetFrame(self, frame: PFrame): ()
+    -- A blade's edge this frame, joined to the last one as a ribbon.
+    function Sweep(self, root: Vector3, tip: Vector3, color: Vector3, life: number, glow: number, last: boolean?): ()
+    function Clear(self): ()
+    function GetParticleCount(self): number
+end
 declare extern type Fluid extends YorkInstance with
     -- The FluidMaterial it is made of (nil: its first FluidMaterial child, else water).
     Material: FluidMaterial?
@@ -788,6 +817,10 @@ declare extern type Fluid extends YorkInstance with
     -- Fast drops that fly off on their own break up into spray droplets of
     -- the same volume (a breaking jet, a splash crown). On by default.
     SprayBreakup: boolean
+    -- Little liquid (an Emit up to 6 ml, an EmitStream under 4.5 mm in radius)
+    -- flies as threads that stay joined, stretch and part, instead of the
+    -- solver's 7.5 mm particles. On by default.
+    Threads: boolean
     -- Whether its drops cast shadows.
     CastShadows: boolean
     -- What it strikes is stained: MeshParts with StainResolution in its
@@ -812,6 +845,18 @@ declare extern type Fluid extends YorkInstance with
     function EmitSpray(self, origin: Vector3, velocity: Vector3, volume: number, spread: number?, minDiameter: number?, maxDiameter: number?): number
     -- Spray droplets in flight (one to two frames late).
     function GetSprayCount(self): number
+    -- `volume` m^3 thrown out at once within `spread` radians (0.4) of
+    -- `velocity`: ligaments that stretch, part and gather into drops, as
+    -- liquid struck out of something does.
+    function Splash(self, origin: Vector3, velocity: Vector3, volume: number, spread: number?): ()
+    -- A wide thin flow, `flowRate` m^3/s for `seconds`, let out all along the
+    -- line from `a` to `b`: a sheet that slides over curved surfaces, leaves
+    -- them where they turn under, and falls as a curtain that narrows and tears.
+    function Pour(self, a: Vector3, b: Vector3, velocity: Vector3, flowRate: number, seconds: number): ()
+    -- `volume` m^3 let out on a skinned MeshPart at a skin vertex: it runs
+    -- down the skin, follows the pose, leaves a trail and drips where it can
+    -- go no lower. Call it every frame a wound bleeds. False: no such vertex.
+    function Bleed(self, mesh: MeshPart, vertex: number, volume: number): boolean
     -- A block filling `size` at `frame`, at rest density. Returns particles added.
     function EmitBox(self, frame: PFrame, size: Vector3, velocity: Vector3?): number
     function Clear(self): ()
@@ -1630,6 +1675,7 @@ type InstanceClasses = {
     Forest: Forest,
     Grass: Grass,
     Fluid: Fluid,
+    ParticleEmitter: ParticleEmitter,
     FluidMaterial: FluidMaterial,
     WaterBody: WaterBody,
     BloomEffect: BloomEffect,

@@ -16,6 +16,14 @@ namespace york::render {
     namespace {
         constexpr vk::Format kBloomFormat = RenderPipeline::kSceneColorFormat;
         constexpr vk::Format kLuminanceFormat = vk::Format::eR16Sfloat;
+        // The luminance the eye's adaptation is exposed to.
+        constexpr float kAdaptedGrey = 0.28f;
+        // The exposure from which on the eye no longer makes up for all of it.
+        constexpr float kDimFrom = 3.4f;
+        // How far above what the eye is adapted to one point still counts.
+        constexpr float kMeterMost = 32.0f;
+        // Each bloom level's share against all the wider ones.
+        constexpr float kBloomSpread = 0.6f;
 
         void barrier(vk::raii::CommandBuffer &commandBuffer, const vk::Image image,
                      const vk::ImageLayout oldLayout, const vk::ImageLayout newLayout,
@@ -62,6 +70,12 @@ namespace york::render {
 
         [[nodiscard]] bool isSrgb(const vk::Format format) {
             return format == vk::Format::eB8G8R8A8Srgb || format == vk::Format::eR8G8B8A8Srgb;
+        }
+
+        // FXAA's tonemapped picture: encoded the way the output is, by the format
+        // or by the tonemap shader, its luma in alpha.
+        vk::Format fxaaFormat(const vk::Format output) {
+            return isSrgb(output) ? vk::Format::eR8G8B8A8Srgb : vk::Format::eR8G8B8A8Unorm;
         }
     }
 
@@ -174,7 +188,7 @@ namespace york::render {
 
     vk::raii::Pipeline PostProcess::buildPipeline(const char *fragment, const vk::Format format,
                                                   const vk::raii::PipelineLayout &layout, const bool additive,
-                                                  const bool subtract) const {
+                                                  const bool subtract, const bool mixed) const {
         const std::array stages{
             vk::PipelineShaderStageCreateInfo{
                 .stage = vk::ShaderStageFlagBits::eVertex, .module = pipeline_.shaderModule("fullscreen.vert"),
@@ -196,9 +210,9 @@ namespace york::render {
         constexpr vk::PipelineMultisampleStateCreateInfo multisample{.rasterizationSamples = vk::SampleCountFlagBits::e1};
         const vk::PipelineDepthStencilStateCreateInfo depthStencil{};
         const vk::PipelineColorBlendAttachmentState blend{
-            .blendEnable = additive || subtract,
-            .srcColorBlendFactor = vk::BlendFactor::eOne,
-            .dstColorBlendFactor = vk::BlendFactor::eOne,
+            .blendEnable = additive || subtract || mixed,
+            .srcColorBlendFactor = mixed ? vk::BlendFactor::eSrcAlpha : vk::BlendFactor::eOne,
+            .dstColorBlendFactor = mixed ? vk::BlendFactor::eOneMinusSrcAlpha : vk::BlendFactor::eOne,
             // Subtract: what is already there minus the output.
             .colorBlendOp = subtract ? vk::BlendOp::eReverseSubtract : vk::BlendOp::eAdd,
             .srcAlphaBlendFactor = vk::BlendFactor::eZero,
@@ -248,11 +262,12 @@ namespace york::render {
             .setLayoutCount = 1, .pSetLayouts = &tonemap, .pushConstantRangeCount = 1, .pPushConstantRanges = &tonemapPush,
         });
         downPipeline_ = buildPipeline("bloom_down.frag", kBloomFormat, singlePipelineLayout_, false);
-        upPipeline_ = buildPipeline("bloom_up.frag", kBloomFormat, singlePipelineLayout_, true);
+        upPipeline_ = buildPipeline("bloom_up.frag", kBloomFormat, singlePipelineLayout_, false, false, true);
         luminancePipeline_ = buildPipeline("luminance.frag", kLuminanceFormat, singlePipelineLayout_, false);
         tonemapPipeline_ = buildPipeline("tonemap.frag", outputFormat_, tonemapPipelineLayout_, false);
         tonemapLdrPipeline_ = buildPipeline("tonemap.frag", RenderPipeline::kSceneColorFormat, tonemapPipelineLayout_, false);
         presentPipeline_ = buildPipeline("aa_present.frag", outputFormat_, singlePipelineLayout_, false);
+        tonemapFxaaPipeline_ = buildPipeline("tonemap.frag", fxaaFormat(outputFormat_), tonemapPipelineLayout_, false);
 
         const vk::PushConstantRange cinematicPush{
             .stageFlags = vk::ShaderStageFlagBits::eFragment, .offset = 0, .size = sizeof(CinematicConstants),
@@ -274,6 +289,7 @@ namespace york::render {
         gtaoPipeline_ = buildPipeline("gtao.frag", kLuminanceFormat, cinematicPipelineLayout_, false);
         aoApplyPipeline_ = buildPipeline("ao_apply.frag", hdr, cinematicPipelineLayout_, false, true);
         aaPipeline_ = buildPipeline("aa.frag", hdr, cinematicPipelineLayout_, false);
+        fxaaPipeline_ = buildPipeline("aa.frag", outputFormat_, cinematicPipelineLayout_, false);
 
         const vk::PushConstantRange reflectionPush{
             .stageFlags = vk::ShaderStageFlagBits::eFragment, .offset = 0, .size = sizeof(ReflectionConstants),
@@ -482,8 +498,10 @@ namespace york::render {
         if (slot.readbackPending) {
             uint16_t half{};
             std::memcpy(&half, slot.readbackMapped, sizeof(half));
-            const float measured = glm::unpackHalf1x16(half);
-            if (std::isfinite(measured)) {
+            // The meter averages luminance to the power 0.75 (luminance.frag).
+            const float power = glm::unpackHalf1x16(half);
+            if (std::isfinite(power)) {
+                const float measured = std::log2(std::max(power, 1.0e-3f)) / 0.75f;
                 if (!adaptedLog2Luminance_)
                     adaptedLog2Luminance_ = measured;
                 // Real eyes protect against a sudden brightness fast (the
@@ -501,11 +519,17 @@ namespace york::render {
                 *adaptedLog2Luminance_ += (measured - *adaptedLog2Luminance_) * blend;
             }
         }
-        // Expose the adapted geometric mean to middle grey.
-        const float adapted = adaptedLog2Luminance_ ? std::exp2(*adaptedLog2Luminance_) : 0.18f;
+        // Expose what the eye is adapted to to a little over middle grey: that
+        // mean leans to the bright parts of the picture.
+        const float adapted = adaptedLog2Luminance_ ? std::exp2(*adaptedLog2Luminance_) : kAdaptedGrey;
         const float lower = std::max(settings.minExposure, 1.0e-6f);
         const float upper = std::max(settings.maxExposure, lower);
-        exposure_ = std::clamp(0.18f / std::max(adapted, 1.0e-6f), lower, upper) * compensation;
+        const float wanted = kAdaptedGrey / std::max(adapted, 1.0e-6f);
+        // In dim light an eye makes up for only part of the darkness, less the
+        // darker it is: a night stays a night. It never stops answering to more
+        // or less light, as a mere upper limit would have it do.
+        const float dim = wanted / kDimFrom;
+        exposure_ = std::clamp(wanted * std::pow(1.0f + dim * dim, -0.2f), lower, upper) * compensation;
     }
 
     void PostProcess::prepare(const uint32_t slotIndex, const vk::Extent2D extent,
@@ -519,7 +543,7 @@ namespace york::render {
         if (!*slot.tonemapSet || slot.extent != extent)
             rebuildSlot(slot, extent);
         if (settings.antiAliasing != AntiAliasing::None)
-            prepareAntiAliasing(extent, outputExtent);
+            prepareAntiAliasing(extent, outputExtent, settings.antiAliasing == AntiAliasing::TAA);
         // The depth buffer is remade on resize: point the sets at this one.
         if (slot.depthView != depthView) {
             slot.depthView = depthView;
@@ -751,12 +775,14 @@ namespace york::render {
         }
     }
 
-    void PostProcess::prepareAntiAliasing(const vk::Extent2D sceneExtent, const vk::Extent2D outputExtent) {
+    void PostProcess::prepareAntiAliasing(const vk::Extent2D sceneExtent, const vk::Extent2D outputExtent,
+                                          const bool temporal) {
         if (outputExtent.width == 0 || outputExtent.height == 0)
             return;
         const vk::Extent2D ldr = ldrExtent(sceneExtent, outputExtent);
-        const vk::Extent2D resolve = resolveExtent(sceneExtent, outputExtent);
-        if (historyExtent_ == resolve && *history_[0].image && *slots_[0].ldr.image && slots_[0].ldr.extent == ldr)
+        // Without a history the images of one are only there to fill the set.
+        const vk::Extent2D resolve = temporal ? resolveExtent(sceneExtent, outputExtent) : vk::Extent2D{1, 1};
+        if (aaTemporal_ == temporal && historyExtent_ == resolve && *history_[0].image && *slots_[0].ldr.image && slots_[0].ldr.extent == ldr)
             return;
         // Both slots' sets reference these images, and the other slot may
         // still be rendering: idle, then rebuild everything that shares them.
@@ -767,12 +793,13 @@ namespace york::render {
         for (Slot &slot : slots_)
             slot.aaSet = {vk::raii::DescriptorSet{nullptr}, vk::raii::DescriptorSet{nullptr}};
         for (Slot &slot : slots_)
-            slot.ldr = createImage(ldr, format, usage);
+            slot.ldr = createImage(ldr, temporal ? format : fxaaFormat(outputFormat_), usage);
         for (Image &image : history_)
             image = createImage(resolve, format, usage);
         for (uint32_t parity = 0; parity < 2; ++parity)
             presentSet_[parity] = singleImageSet(*history_[parity].view);
         historyExtent_ = resolve;
+        aaTemporal_ = temporal;
         historyPrimed_ = {false, false};
         historyValid_ = false;
         aaPreviousViewProjection_.reset();
@@ -951,8 +978,7 @@ namespace york::render {
         const bool autoFocus = settings.autoFocus && dofOn && canReadDepth_ && slot.depthImage && slot.depthView;
         if (autoFocus) {
             // A 5x5 block of depth at the centre, read next time this slot
-            // comes round. The depth is not used again this frame; the next
-            // frame's clear waits for this copy.
+            // comes round. The next frame's clear waits for this copy.
             barrier(commandBuffer, slot.depthImage, vk::ImageLayout::eDepthStencilReadOnlyOptimal,
                     vk::ImageLayout::eTransferSrcOptimal,
                     vk::PipelineStageFlagBits::eFragmentShader | vk::PipelineStageFlagBits::eLateFragmentTests,
@@ -966,6 +992,12 @@ namespace york::render {
                 .imageExtent = {5, 5, 1},
             };
             commandBuffer.copyImageToBuffer(slot.depthImage, vk::ImageLayout::eTransferSrcOptimal, *slot.focusBuffer, copy);
+            // The temporal resolve samples it after this.
+            barrier(commandBuffer, slot.depthImage, vk::ImageLayout::eTransferSrcOptimal,
+                    vk::ImageLayout::eDepthStencilReadOnlyOptimal,
+                    vk::PipelineStageFlagBits::eTransfer, vk::AccessFlagBits::eNone,
+                    vk::PipelineStageFlagBits::eFragmentShader, vk::AccessFlagBits::eShaderRead, 0, 1,
+                    vk::ImageAspectFlagBits::eDepth);
             const vk::BufferMemoryBarrier hostRead{
                 .srcAccessMask = vk::AccessFlagBits::eTransferWrite, .dstAccessMask = vk::AccessFlagBits::eHostRead,
                 .srcQueueFamilyIndex = vk::QueueFamilyIgnored, .dstQueueFamilyIndex = vk::QueueFamilyIgnored,
@@ -983,7 +1015,7 @@ namespace york::render {
                 vk::PipelineStageFlagBits::eColorAttachmentOutput, vk::AccessFlagBits::eColorAttachmentWrite,
                 vk::PipelineStageFlagBits::eFragmentShader, vk::AccessFlagBits::eShaderRead);
 
-        // ---- Bloom: down the chain, then tent-upsample back up additively.
+        // ---- Bloom: down the chain, then tent-upsample back up, mixing the levels.
         const bool bloom = settings.bloomIntensity > 0.0f;
         const auto toBloomTarget = [&](Image &target) {
             barrier(commandBuffer, *target.image, vk::ImageLayout::eUndefined, vk::ImageLayout::eColorAttachmentOptimal,
@@ -1013,7 +1045,7 @@ namespace york::render {
             beginColorPass(commandBuffer, *target.view, target.extent, vk::AttachmentLoadOp::eDontCare);
             const vk::Extent2D source = level == 0 ? slot.extent : slot.bloom[level - 1].extent;
             const glm::vec4 params{1.0f / static_cast<float>(source.width), 1.0f / static_cast<float>(source.height),
-                                   level == 0 ? 1.0f : 0.0f, 0.0f};
+                                   level == 0 ? 1.0f : 0.0f, level == 0 ? exposure_ : 0.0f};
             commandBuffer.bindPipeline(vk::PipelineBindPoint::eGraphics, *downPipeline_);
             commandBuffer.bindDescriptorSets(vk::PipelineBindPoint::eGraphics, *singlePipelineLayout_, 0,
                                              *slot.downSets[level], {});
@@ -1037,7 +1069,7 @@ namespace york::render {
                 commandBuffer.bindDescriptorSets(vk::PipelineBindPoint::eGraphics, *singlePipelineLayout_, 0,
                                                  *slot.upSets[level], {});
                 commandBuffer.pushConstants<glm::vec4>(*singlePipelineLayout_, vk::ShaderStageFlagBits::eFragment, 0,
-                                                       glm::vec4{radius / aspect, radius, 0.0f, 0.0f});
+                                                       glm::vec4{radius / aspect, radius, kBloomSpread, 0.0f});
                 commandBuffer.draw(3, 1, 0, 0);
                 commandBuffer.endRendering();
                 barrier(commandBuffer, *target.image, vk::ImageLayout::eColorAttachmentOptimal,
@@ -1048,7 +1080,7 @@ namespace york::render {
         }
 
         gpu_markers::mark(commandBuffer, "bloom");
-        // ---- Auto exposure: log-luminance, averaged to 1x1 by blits, copied
+        // ---- Auto exposure: luminance, averaged to 1x1 by blits, copied
         // to a host buffer that prepare() reads once this slot comes round.
         if (settings.autoExposure && canMeasureLuminance_) {
             const uint32_t mips = slot.luminanceMips;
@@ -1060,6 +1092,12 @@ namespace york::render {
             commandBuffer.bindPipeline(vk::PipelineBindPoint::eGraphics, *luminancePipeline_);
             commandBuffer.bindDescriptorSets(vk::PipelineBindPoint::eGraphics, *singlePipelineLayout_, 0,
                                              *slot.luminanceSet, {});
+            // One bulb in a dark room must not black out the room: a point
+            // counts for no more than this many times what the eye is set for.
+            const float most = adaptedLog2Luminance_ ? kMeterMost * std::exp2(*adaptedLog2Luminance_) : 65000.0f;
+            constexpr float texel = 1.0f / static_cast<float>(kLuminanceSize);
+            commandBuffer.pushConstants<glm::vec4>(*singlePipelineLayout_, vk::ShaderStageFlagBits::eFragment, 0,
+                                                   glm::vec4{texel, texel, most, 0.0f});
             commandBuffer.draw(3, 1, 0, 0);
             commandBuffer.endRendering();
             barrier(commandBuffer, *slot.luminance.image, vk::ImageLayout::eColorAttachmentOptimal,
@@ -1112,7 +1150,8 @@ namespace york::render {
         filmFrame_ = std::fmod(filmFrame_ + 1.0f, 4096.0f);
         const bool aaOn = settings.antiAliasing != AntiAliasing::None && *slot.ldr.image && *slot.aaSet[0] &&
                           *slot.aaSet[1] && slot.ldr.extent == ldrExtent(slot.extent, extent) &&
-                          historyExtent_ == resolveExtent(slot.extent, extent);
+                          aaTemporal_ == (settings.antiAliasing == AntiAliasing::TAA) &&
+                          (!aaTemporal_ || historyExtent_ == resolveExtent(slot.extent, extent));
         if (aaOn) {
             recordAntiAliasing(commandBuffer, slot, output, outputView, extent, frame, bloomMix);
             return;
@@ -1135,9 +1174,10 @@ namespace york::render {
     }
 
     PostProcess::TonemapConstants PostProcess::tonemapConstants(const PostProcessSettings &settings,
-                                                                const float bloomMix, const bool finalPicture) const {
+                                                                const float bloomMix, const bool finalPicture,
+                                                                const bool encoded) const {
         // Grain goes on last: before the resolve it would be averaged away.
-        return {.params = {exposure_, bloomMix, finalPicture && !isSrgb(outputFormat_) ? 1.0f : 0.0f,
+        return {.params = {exposure_, bloomMix, (finalPicture || encoded) && !isSrgb(outputFormat_) ? 1.0f : 0.0f,
                            finalPicture ? std::max(settings.filmGrain, 0.0f) : 0.0f},
                 .film = {std::clamp(settings.filmStrength, 0.0f, 1.0f), settings.filmContrast,
                          settings.filmSaturation, settings.filmWarmth},
@@ -1157,11 +1197,11 @@ namespace york::render {
                 vk::PipelineStageFlagBits::eFragmentShader, vk::AccessFlagBits::eNone,
                 vk::PipelineStageFlagBits::eColorAttachmentOutput, vk::AccessFlagBits::eColorAttachmentWrite);
         beginColorPass(commandBuffer, *slot.ldr.view, slot.ldr.extent, vk::AttachmentLoadOp::eDontCare);
-        commandBuffer.bindPipeline(vk::PipelineBindPoint::eGraphics, *tonemapLdrPipeline_);
+        commandBuffer.bindPipeline(vk::PipelineBindPoint::eGraphics, temporal ? *tonemapLdrPipeline_ : *tonemapFxaaPipeline_);
         commandBuffer.bindDescriptorSets(vk::PipelineBindPoint::eGraphics, *tonemapPipelineLayout_, 0,
                                          *slot.tonemapSet, {});
         commandBuffer.pushConstants<TonemapConstants>(*tonemapPipelineLayout_, vk::ShaderStageFlagBits::eFragment, 0,
-                                                      tonemapConstants(settings, bloomMix, false));
+                                                      tonemapConstants(settings, bloomMix, false, !temporal));
         commandBuffer.draw(3, 1, 0, 0);
         commandBuffer.endRendering();
         barrier(commandBuffer, *slot.ldr.image, vk::ImageLayout::eColorAttachmentOptimal,
@@ -1179,6 +1219,26 @@ namespace york::render {
                     vk::PipelineStageFlagBits::eFragmentShader, vk::AccessFlagBits::eShaderRead);
             historyPrimed_[previous] = true;
         }
+        if (!temporal) {
+            // FXAA, stretched over the output and encoded for it.
+            barrier(commandBuffer, output, vk::ImageLayout::eUndefined, vk::ImageLayout::eColorAttachmentOptimal,
+                    vk::PipelineStageFlagBits::eColorAttachmentOutput | vk::PipelineStageFlagBits::eFragmentShader,
+                    vk::AccessFlagBits::eNone,
+                    vk::PipelineStageFlagBits::eColorAttachmentOutput, vk::AccessFlagBits::eColorAttachmentWrite);
+            CinematicConstants constants;
+            constants.amounts = {1.0f, std::max(settings.filmGrain, 0.0f), isSrgb(outputFormat_) ? 0.0f : 1.0f, filmFrame_};
+            beginColorPass(commandBuffer, outputView, extent, vk::AttachmentLoadOp::eDontCare);
+            commandBuffer.bindPipeline(vk::PipelineBindPoint::eGraphics, *fxaaPipeline_);
+            commandBuffer.bindDescriptorSets(vk::PipelineBindPoint::eGraphics, *cinematicPipelineLayout_, 0,
+                                             *slot.aaSet[current], {});
+            commandBuffer.pushConstants<CinematicConstants>(*cinematicPipelineLayout_, vk::ShaderStageFlagBits::eFragment,
+                                                            0, constants);
+            commandBuffer.draw(3, 1, 0, 0);
+            commandBuffer.endRendering();
+            historyValid_ = false;
+            aaPreviousViewProjection_.reset();
+            return;
+        }
         barrier(commandBuffer, *history_[current].image, vk::ImageLayout::eUndefined,
                 vk::ImageLayout::eColorAttachmentOptimal,
                 vk::PipelineStageFlagBits::eFragmentShader, vk::AccessFlagBits::eNone,
@@ -1188,11 +1248,11 @@ namespace york::render {
         // scene was sampled, not where things are.
         const glm::mat4 viewProjection = frame.projectionUnjittered * frame.camera.view;
         CinematicConstants constants;
-        const bool usable = temporal && historyValid_ && aaPreviousViewProjection_.has_value();
+        const bool usable = historyValid_ && aaPreviousViewProjection_.has_value();
         if (usable)
             constants.reprojection = *aaPreviousViewProjection_ * glm::inverse(viewProjection);
         aaPreviousViewProjection_ = viewProjection;
-        constants.amounts = {temporal ? 2.0f : 1.0f, usable ? 1.0f : 0.0f,
+        constants.amounts = {2.0f, usable ? 1.0f : 0.0f,
                              std::clamp(settings.taaFeedback, 0.0f, 0.97f), 0.0f};
         constants.extra = {0.0f, 0.0f, 1.0f / static_cast<float>(historyExtent_.width),
                            1.0f / static_cast<float>(historyExtent_.height)};
@@ -1203,10 +1263,10 @@ namespace york::render {
                 vk::PipelineStageFlagBits::eColorAttachmentOutput, vk::AccessFlagBits::eColorAttachmentWrite,
                 vk::PipelineStageFlagBits::eFragmentShader, vk::AccessFlagBits::eShaderRead);
         historyPrimed_[current] = true;
-        historyValid_ = temporal;
+        historyValid_ = true;
         historyIndex_ ^= 1u;
 
-        // 3. Sharpen (TAA only) and encode onto the output.
+        // 3. Sharpen and encode onto the output.
         barrier(commandBuffer, output, vk::ImageLayout::eUndefined, vk::ImageLayout::eColorAttachmentOptimal,
                 vk::PipelineStageFlagBits::eColorAttachmentOutput | vk::PipelineStageFlagBits::eFragmentShader,
                 vk::AccessFlagBits::eNone,
@@ -1216,7 +1276,7 @@ namespace york::render {
         commandBuffer.bindDescriptorSets(vk::PipelineBindPoint::eGraphics, *singlePipelineLayout_, 0,
                                          *presentSet_[current], {});
         commandBuffer.pushConstants<glm::vec4>(*singlePipelineLayout_, vk::ShaderStageFlagBits::eFragment, 0,
-                                               glm::vec4{temporal ? std::clamp(settings.aaSharpness, 0.0f, 1.0f) : 0.0f,
+                                               glm::vec4{std::clamp(settings.aaSharpness, 0.0f, 1.0f),
                                                          std::max(settings.filmGrain, 0.0f),
                                                          isSrgb(outputFormat_) ? 0.0f : 1.0f, filmFrame_});
         commandBuffer.draw(3, 1, 0, 0);

@@ -277,6 +277,7 @@ namespace york::engine {
         // Four substeps per 300 Hz tick. Simulation::setSettings still
         // honours YORK_PHYSICS_SUBSTEPS for higher-precision runs.
         settings.substeps = 4;
+        settings.measureJoints = false;
         simulation.setSettings(settings);
     }
 
@@ -315,6 +316,7 @@ namespace york::engine {
           simulation_{world_},
           landscape_{world_, &simulation_},
           fluids_{world_, simulation_},
+          particles_{world_, simulation_},
           waters_{world_, simulation_},
           inputDevice_{window_ ? std::make_unique<input::WindowInputDevice>(window_->input(), window_->gamepad()) : nullptr},
           offscreenInput_{config.offscreen && !config.headless ? std::make_unique<OffscreenInput>() : nullptr},
@@ -492,6 +494,8 @@ namespace york::engine {
         // Global foliage LOD scale (pulls tree LODs/billboards in). Read before
         // the first build; YORK_FOLIAGE_SCALE can override it.
         bindScripting();
+        const char *gpuSkin = std::getenv("YORK_GPU_SKIN");
+        MeshPartInstance::setGpuSkinning(visualEngine_ != nullptr && !(gpuSkin != nullptr && gpuSkin[0] == '0'));
 
         // Give the simulation a sensible worker count out of the box; hosts
         // (york-player) and tests may still override it after construction.
@@ -1998,6 +2002,12 @@ namespace york::engine {
                     std::cerr << "[graphics] the game cannot keep up: preset " << graphics_->settings().preset << '\n';
                 droppedBefore = dropped;
             }
+            if (graphics_ != nullptr && window_ && visualEngine_) {
+                const auto [width, height] = window_->framebufferSize();
+                if (graphics_->noteGpu(deltaSeconds, visualEngine_->takeGpuFrameMs(), 1.0e-6 * width * height))
+                    std::cerr << "[graphics] the GPU cannot keep up: Low draws " << graphics_->settings().pixelBudget
+                              << " million pixels" << '\n';
+            }
 
             // The world is now the post-frame-k state; snapshot it for the next
             // iteration's submit (the other slot stays readable for this one).
@@ -2283,6 +2293,7 @@ namespace york::engine {
         if (options.simulate) {
             const CpuSection timed{CpuFrameProfiler::Fluids};
             fluids_.update(deltaSeconds * simulation_.timeScale());
+            particles_.update(deltaSeconds * simulation_.timeScale());
         }
         waters_.update();
         if (options.runScripts) {
@@ -2435,6 +2446,7 @@ namespace york::engine {
         // Liquids: their surfaces for the fluid renderer, their drops'
         // shadows as instanced batches after the vegetation's.
         fluids_.build(frameFluids_);
+        particles_.build(glm::vec3{glm::inverse(renderCamera.view)[3]});
         fluids_.deliver(visualEngine_->takeLiquidResults());
         frameLiquid_ = fluids_.takeFrame();
         render::RenderFrame frame{
@@ -2443,6 +2455,8 @@ namespace york::engine {
             .items = frameItems_,
             .instanced = frameBatches_,
             .fluids = frameFluids_,
+            .particles = particles_.sprites(),
+            .ribbons = particles_.ribbons(),
             .liquid = frameLiquid_ ? &*frameLiquid_ : nullptr,
             .lights = frameLights_,
             .vignettes = visualScene_.vignettes(),
@@ -2470,6 +2484,8 @@ namespace york::engine {
         snapshot.transformStore.clear();
         snapshot.lights.clear();
         snapshot.vignettes.clear();
+        snapshot.particles.clear();
+        snapshot.ribbons.clear();
 
         const CameraInstance *camera = observer_ != nullptr ? observer_->currentCamera() : nullptr;
         applyGraphicsChanges();
@@ -2542,6 +2558,7 @@ namespace york::engine {
         // Liquids: their surfaces for the fluid renderer, their drops'
         // shadows as instanced batches after the vegetation's.
         fluids_.build(frameFluids_);
+        particles_.build(glm::vec3{glm::inverse(renderCamera.view)[3]});
         // The GPU liquid: what it reported since, and this frame's commands.
         fluids_.deliver(visualEngine_->takeLiquidResults());
         snapshot.liquid = fluids_.takeFrame();
@@ -2572,20 +2589,29 @@ namespace york::engine {
         const auto index = [&](std::size_t i) {
             return !cached ? i : i < live.size() ? live[i] : prefix + (i - live.size());
         };
-        std::size_t deformedTotal = 0, impactTotal = 0;
+        std::size_t deformedTotal = 0, impactTotal = 0, jointTotal = 0;
         for (std::size_t i = 0; i < count; ++i) {
             const auto &item = snapshot.items[index(i)];
             deformedTotal += item.deformedVertices.size();
+            jointTotal += item.skinMatrices.size();
             impactTotal += item.stainImpacts.size();
         }
         // Never shrunk: a resize would clear what is about to be overwritten.
         if (snapshot.deformedStore.size() < deformedTotal)
             snapshot.deformedStore.resize(deformedTotal);
-        std::size_t deformedUsed = 0;
+        if (snapshot.jointStore.size() < jointTotal)
+            snapshot.jointStore.resize(jointTotal);
+        std::size_t deformedUsed = 0, jointsUsed = 0;
         deformedCopies_.clear();
         snapshot.stainImpactStore.reserve(impactTotal);
         for (std::size_t i = 0; i < count; ++i) {
             auto &item = snapshot.items[index(i)];
+            if (!item.skinMatrices.empty()) {
+                glm::mat4 *const to = snapshot.jointStore.data() + jointsUsed;
+                std::ranges::copy(item.skinMatrices, to);
+                item.skinMatrices = std::span<const glm::mat4>{to, item.skinMatrices.size()};
+                jointsUsed += item.skinMatrices.size();
+            }
             if (!item.deformedVertices.empty()) {
                 types::Vertex *const to = snapshot.deformedStore.data() + deformedUsed;
                 deformedUsed += item.deformedVertices.size();
@@ -2650,6 +2676,20 @@ namespace york::engine {
         std::size_t stainTotal = 0;
         for (const render::FluidDraw &fluid : frameFluids_)
             stainTotal += fluid.stains.size();
+        std::size_t segmentTotal = 0;
+        for (const render::FluidDraw &fluid : frameFluids_)
+            segmentTotal += fluid.threads.size() + fluid.trails.size();
+        std::size_t cornerTotal = 0;
+        for (const render::FluidDraw &fluid : frameFluids_) cornerTotal += fluid.sheets.size();
+        snapshot.sheetStore.clear();
+        snapshot.sheetStore.reserve(cornerTotal);
+        snapshot.segmentStore.clear();
+        snapshot.segmentStore.reserve(segmentTotal);
+        const auto keepSegments = [&snapshot](const std::span<const render::FluidSegment> segments) {
+            const std::size_t offset = snapshot.segmentStore.size();
+            snapshot.segmentStore.insert(snapshot.segmentStore.end(), segments.begin(), segments.end());
+            return std::span<const render::FluidSegment>(snapshot.segmentStore.data() + offset, segments.size());
+        };
         snapshot.stainStore.clear();
         snapshot.stainStore.reserve(stainTotal);
         for (render::FluidDraw fluid : frameFluids_) {
@@ -2657,9 +2697,16 @@ namespace york::engine {
             snapshot.stainStore.insert(snapshot.stainStore.end(), fluid.stains.begin(), fluid.stains.end());
             fluid.stains = std::span<const render::FluidStain>(snapshot.stainStore.data() + stainOffset,
                                                                fluid.stains.size());
+            fluid.threads = keepSegments(fluid.threads);
+            fluid.trails = keepSegments(fluid.trails);
+            const std::size_t cornerOffset = snapshot.sheetStore.size();
+            snapshot.sheetStore.insert(snapshot.sheetStore.end(), fluid.sheets.begin(), fluid.sheets.end());
+            fluid.sheets = std::span<const render::FluidSheetVertex>(snapshot.sheetStore.data() + cornerOffset, fluid.sheets.size());
             snapshot.fluids.push_back(fluid);
         }
 
+        snapshot.particles.assign(particles_.sprites().begin(), particles_.sprites().end());
+        snapshot.ribbons.assign(particles_.ribbons().begin(), particles_.ribbons().end());
         const auto &sceneVignettes = visualScene_.vignettes();
         snapshot.vignettes.assign(sceneVignettes.begin(), sceneVignettes.end());
         snapshot.camera = renderCamera;
@@ -2688,6 +2735,8 @@ namespace york::engine {
             .items = snapshot.items,
             .instanced = snapshot.batches,
             .fluids = snapshot.fluids,
+            .particles = snapshot.particles,
+            .ribbons = snapshot.ribbons,
             .liquid = snapshot.liquid ? &*snapshot.liquid : nullptr,
             .lights = snapshot.lights,
             .vignettes = snapshot.vignettes,

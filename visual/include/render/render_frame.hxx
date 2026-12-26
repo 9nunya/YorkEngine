@@ -13,6 +13,7 @@
 
 #include "render/resource_id.hxx"
 #include "fluid/liquid_world.hxx"
+#include "types/animation_data.hxx"
 #include "types/light.hxx"
 #include "types/texture_data.hxx"
 #include "types/ui_draw.hxx"
@@ -87,6 +88,18 @@ namespace york::render {
         std::vector<Surface> surfaces;
     };
 
+    // A skinned mesh at rest, for the GPU to deform. The renderer uploads it
+    // once and keeps it while items name it, so it never changes once
+    // published: a change is a new one with a new key.
+    struct SkinBind {
+        uint64_t key{}; // unique, nonzero
+        std::shared_ptr<const void> owner; // of what the spans point at
+        std::span<const types::Vertex> vertices;
+        std::span<const types::SkinVertex> influences; // one per vertex
+        // Vertices hidden under a garment, one byte each; empty: none.
+        std::vector<uint8_t> hidden;
+    };
+
     // Borrowed, CPU-only description of one image to render. Its spans must
     // remain valid until VisualEngine::renderFrame returns.
     struct RenderItem {
@@ -102,6 +115,16 @@ namespace york::render {
         // this frame (same count and order; the mesh's indices and
         // primitives still apply). Empty for a static mesh.
         std::span<const types::Vertex> deformedVertices;
+        // Or the same worked out on the GPU: the mesh at rest, this frame's
+        // matrix per joint, and a sphere round the result (model space).
+        std::shared_ptr<const SkinBind> skin;
+        std::span<const glm::mat4> skinMatrices;
+        glm::vec4 skinBounds{0.0f};
+        // How many vertices it brings of its own this frame; 0: the mesh's.
+        [[nodiscard]] std::size_t ownVertices() const noexcept {
+            return skin != nullptr ? skin->vertices.size() : deformedVertices.size();
+        }
+        [[nodiscard]] bool deforms() const noexcept { return ownVertices() != 0; }
         // Its stain atlas (StainAtlases), keyed by a surface id unique to the
         // part; 0 = none. Sampled at uv0. The atlas is resolution^2 texels
         // (0 disables it); absorbency (0..1) is how much wetness wicks and
@@ -226,6 +249,45 @@ namespace york::render {
     };
     static_assert(sizeof(FluidStain) == 64);
 
+    // A length of liquid between two points (m, World), `a` and `b`, each with
+    // the liquid's radius there in w. In the air (FluidDraw::threads) params
+    // is x the radius of the neck between them, y a seed 0..1. On a surface
+    // (FluidDraw::trails) w is half the width, and params x, y the film's depth
+    // at a and at b (m), z 0 fresh .. 1 dry, w how far along the trail a is (m).
+    struct FluidSegment {
+        glm::vec4 a{0.0f};
+        glm::vec4 b{0.0f};
+        glm::vec4 params{0.0f};
+    };
+    static_assert(sizeof(FluidSegment) == 48);
+
+    // A corner of a triangle of a liquid's sheet (FluidDraw::sheets).
+    struct FluidSheetVertex {
+        glm::vec4 position{0.0f}; // World (m), w the liquid's depth there (m)
+        glm::vec4 normal{0.0f};   // w 0 torn .. 1 whole
+    };
+    static_assert(sizeof(FluidSheetVertex) == 32);
+
+    // One particle: a picture facing the camera (particle.frag draws it from
+    // its kind and seed), drawn out along `stretch`.
+    struct ParticleSprite {
+        glm::vec4 position{0.0f}; // World (m), w its radius (m)
+        glm::vec4 stretch{0.0f};  // World (m) from its middle to its end; w its turn (radians)
+        glm::vec4 color{1.0f};    // linear; w opacity
+        glm::vec4 look{0.0f};     // x kind, y seed 0..1, z share of its life gone, w 0 covers .. 1 only adds light
+        glm::vec4 light{1.0f};    // x how much it takes the scene's light, y glow (times the colour), z softness (m) against surfaces, w free
+    };
+    static_assert(sizeof(ParticleSprite) == 80);
+
+    // A corner of a ribbon's triangles: trails of particles and of blades.
+    struct ParticleRibbonVertex {
+        glm::vec4 position{0.0f}; // World (m), w across it -1..1
+        glm::vec4 color{1.0f};    // linear; w opacity
+        glm::vec4 look{0.0f};     // x kind, y seed, z along it 0 newest .. 1 oldest, w as ParticleSprite::look
+        glm::vec4 light{1.0f};    // as ParticleSprite::light
+    };
+    static_assert(sizeof(ParticleRibbonVertex) == 64);
+
     // A body of liquid drawn as one continuous surface (screen-space fluid:
     // the particles are splatted as ellipsoids, their depth smoothed into a
     // surface and shaded as a liquid). The look is physical, so any liquid
@@ -276,6 +338,9 @@ namespace york::render {
         static constexpr int32_t kCpu = -1;
         std::span<const FluidParticle> particles;
         std::span<const FluidStain> stains;
+        std::span<const FluidSegment> threads; // in the air
+        std::span<const FluidSegment> trails;  // over surfaces
+        std::span<const FluidSheetVertex> sheets; // triangles
         int32_t run{kCpu};
         float radius{0.0f};
         float radiusScale{1.0f};
@@ -327,7 +392,7 @@ namespace york::render {
         float exposureCompensation{0.0f};
         // Auto exposure limits, as exposure multipliers.
         float minExposure{1.0f / 16.0f};
-        float maxExposure{16.0f};
+        float maxExposure{64.0f};
         // How fast auto exposure follows, per second (1 - e^(-rate * dt)).
         float adaptationRate{1.5f};
         // How much of the image is bloom (0..1, mixed in before exposure).
@@ -468,6 +533,9 @@ namespace york::render {
         std::span<const InstanceBatch> instanced;
         // Liquids, each drawn as one surface after the transparent pass.
         std::span<const FluidDraw> fluids;
+        // Particles, furthest first, and ribbons (triangles).
+        std::span<const ParticleSprite> particles;
+        std::span<const ParticleRibbonVertex> ribbons;
         // This frame's commands for the renderer's GPU liquid (what the
         // FluidDraws with a run draw), applied before the frame can be
         // skipped; stepped before the shadow pass.

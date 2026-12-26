@@ -87,10 +87,12 @@ namespace york::engine {
         // The most a GPU can run smoothly on a screen of `pixels`: a preset,
         // and how many million pixels it may render of them (0 = every one).
         // Fits the screen's refresh if it can: just missing it shows some
-        // frames twice as long as others. Never under 1280x720, so a 720p screen is never scaled up to.
+        // frames twice as long as others. Under 1280x720 only on the slowest chips.
         struct Pick {
             std::string preset;
             float pixelBudget{0.0f};
+            // What Low may draw here, whether it was picked or chosen by hand.
+            float lowBudget{0.95f};
         };
         [[nodiscard]] static Pick presetFor(const render::GpuRating &gpu, double pixels, int refreshHz = 0);
         // Remembers what "Auto" stands for.
@@ -102,6 +104,12 @@ namespace york::engine {
         // less. Never raised again, and a preset someone chose is left alone.
         // True when it changed.
         bool notePace(double seconds, double dropped);
+        // Told of every frame too: what the GPU took for it (0 = unknown), and how
+        // many million pixels the window has. While Low takes the GPU longer than 50
+        // frames a second allow, it draws fewer pixels, in at most two steps down to
+        // half a million. The rating can promise more than a GPU keeps up once it is
+        // warm or shares its power with the CPU. True when it changed.
+        bool noteGpu(double seconds, double gpuMs, double windowMegapixels);
 
         // Replaces everything with a preset. False when the name is unknown.
         bool applyPreset(std::string_view name);
@@ -160,6 +168,9 @@ namespace york::engine {
         // notePace: the stretch being watched (s), what was dropped in it, and how many in a row were bad.
         double paceTime_{0.0}, paceDropped_{0.0};
         int slowStretches_{0};
+        // noteGpu: the same.
+        double gpuSeconds_{0.0}, gpuTotalMs_{0.0};
+        int gpuFrames_{0}, gpuSlowStretches_{0};
         bool automatic_{false};   // the settings are "Auto"'s, not someone's choice
         bool dirty_{true};   // the first frame applies the initial values
     };

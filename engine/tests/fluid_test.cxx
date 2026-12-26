@@ -62,6 +62,8 @@ namespace {
 
     FluidInstance *addFluid(World &world, const std::string_view preset) {
         auto fluid = std::make_unique<FluidInstance>();
+        // These are the solver's tests: little liquid too goes to it, not to threads.
+        fluid->setThreadsEnabled(false);
         auto material = std::make_unique<FluidMaterialInstance>();
         material->setPreset(preset);
         fluid->addChild(std::move(material));
@@ -146,6 +148,43 @@ namespace {
     }
 
     // Emit, EmitBox and EmitStream lay particles at the solver's spacing.
+    // Liquid that is threads: what is let out is in the air or has landed,
+    // whichever way it left, and nothing passes the floor.
+    void testThreadsKeepTheirVolume() {
+        const york::engine::fluid::Threads::Sweep floor = [](const glm::vec3 from, const glm::vec3 to) -> std::optional<york::engine::fluid::ThreadHit> {
+            if (from.y < 0.0f || to.y >= 0.0f) return std::nullopt;
+            const float share = from.y / std::max(from.y - to.y, 1.0e-9f);
+            return york::engine::fluid::ThreadHit{share, glm::mix(from, to, share), {0.0f, 1.0f, 0.0f}, 0};
+        };
+        const glm::vec3 gravity{0.0f, -9.81f, 0.0f};
+        for (const int way : {0, 1, 2, 3}) {
+            york::engine::fluid::Threads threads;
+            double let = 0.0, landed = 0.0;
+            std::vector<york::engine::fluid::ThreadLanding> landings;
+            for (int frame = 0; frame < 240; ++frame) {
+                const float dt = frame % 7 == 0 ? 1.0f / 25.0f : 1.0f / 60.0f; // a slow frame now and then
+                if (way == 0 && frame % 20 == 0 && frame < 120) threads.drop({0, 1, 0}, {}, 5.0e-8f, 0.004f), let += 5.0e-8;
+                if (way == 1 && frame == 0) threads.splash({0, 1, 0}, {2, 1, 0}, 6.0e-6f, 0.5f), let += 6.0e-6;
+                if (way == 2 && frame < 60) threads.pour(1, {0, 1, 0}, {1, 0, 0}, 1.0e-5f * dt, dt, gravity), let += 1.0e-5 * dt;
+                if (way == 3 && frame < 60) threads.sheet(1, {0, 1, 0}, {0.2f, 1, 0}, {0, 0, 0.4f}, 5.0e-5f * dt, dt, gravity), let += 5.0e-5 * dt;
+                landings.clear();
+                threads.step(dt, gravity, floor, landings);
+                for (const auto &landing : landings) {
+                    landed += landing.volume;
+                    check(std::abs(landing.hit.position.y) < 1.0e-3f, "a thread lands on the floor");
+                }
+                check(std::abs(threads.volume() + landed - let) < 0.002 * let + 1.0e-12, "threads neither make nor lose liquid");
+                check(threads.points() <= york::engine::fluid::Threads::kMaxPoints, "threads stay within their budget");
+                std::vector<york::render::FluidSegment> segments;
+                threads.build(segments);
+                for (const auto &segment : segments)
+                    check(std::isfinite(segment.a.x + segment.b.y + segment.a.w + segment.b.w + segment.params.x) && segment.a.w >= 0.0f,
+                          "a thread is drawn with finite, positive sizes");
+            }
+            check(threads.empty(), "in the end all of it has landed");
+        }
+    }
+
     void testEmits() {
         World world;
         Simulation simulation{world, kTicks};
@@ -248,6 +287,31 @@ namespace {
             floorSent("while its report is not back");
         }
         std::cout << "in-flight emits keep their solids: ok\n";
+    }
+
+    // More bodies in the liquid than the solver takes colliders: the floor is still sent
+    // (without it the liquid falls out of the world), and so are as many bodies as fit.
+    void testCrowdLeavesTheFloor() {
+        World world;
+        Simulation simulation{world, kTicks};
+        FluidSystem fluids{world, simulation};
+        fluids.setRenderer([](const gpu::LiquidFrame &) { return std::vector<gpu::LiquidResult>{}; });
+        for (int k = 0; k < 300; ++k) addBox(world, {0.0f, 0.05f, 0.0f}, {0.5f, 0.5f, 0.5f}, BodyMode::Dynamic);
+        addBox(world, {0.0f, -0.5f, 0.0f}, {20.0f, 1.0f, 20.0f}, BodyMode::Static);
+        addBox(world, {0.0f, -7.0f, 0.0f}, {1.0f, 2.0f, 1.0f}, BodyMode::Static);  // the lowest thing under it
+        addBox(world, {90.0f, -50.0f, 0.0f}, {1.0f, 1.0f, 1.0f}, BodyMode::Static); // lower, but nowhere near
+        FluidInstance *fluid = addFluid(world, "Blood");
+        fluid->emit({0.0f, 0.05f, 0.0f}, {0.0f, -4.0f, 0.0f}, 20.0f * FluidInstance::kParticleVolume, 0.0f);
+        const auto frame = fluids.takeFrame();
+        check(frame.has_value(), "a frame with the emit");
+        check(frame->colliders.size() == 127, "the crowd fills the colliders, not " + std::to_string(frame->colliders.size()));
+        check(std::ranges::any_of(frame->colliders, [](const gpu::Collider &c) { return std::abs(c.position.y + 0.5f) < 1e-3f; }),
+              "the floor is among them");
+        check(std::ranges::none_of(frame->colliders, [](const gpu::Collider &c) { return c.position.y < -1.0f; }),
+              "nothing out of reach is");
+        check(std::abs(frame->killBelow + 9.0f) < 0.01f, "liquid is given up a metre under the lowest solid, not at " +
+              std::to_string(frame->killBelow));
+        std::cout << "a crowd leaves the floor its place: ok\n";
     }
 
     // ---- On the GPU ------------------------------------------------------------
@@ -1282,7 +1346,9 @@ int main(int argc, char **argv) {
         if (gpuOnly) throw std::string_view{"gpu"};
         testPresets();
         testEmits();
+        testThreadsKeepTheirVolume();
         testSolidsRoundInFlightEmits();
+        testCrowdLeavesTheFloor();
         walls::testJoinAndSpread();
         walls::testSlantedSplat();
         walls::testRunsDownAndDrains();

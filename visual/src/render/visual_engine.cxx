@@ -1,9 +1,16 @@
 #include "render/visual_engine.hxx"
 
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <stdexcept>
+#include <string>
 
 #include "platform/boot_timeline.hxx"
+#include "platform/crash_report.hxx"
+#include "render/gpu_markers.hxx"
 #include "render/vulkan_loader.hxx"
+#include "util/logger.hxx"
 
 namespace york::render {
     VisualEngine::VisualEngine(platform::Window &window)
@@ -30,6 +37,19 @@ namespace york::render {
     void VisualEngine::setShaderProvider(std::function<std::optional<std::vector<uint32_t>>(std::string_view)> provider) {
         if (initializationAttempted_)
             throw std::logic_error("shader provider must be configured before initialization");
+        // YORK_SHADER_DIR=<folder of name.spv>: these instead of the packed ones,
+        // to try a shader on a machine without sending it a whole new package.
+        if (const char *folder = std::getenv("YORK_SHADER_DIR"); folder != nullptr && *folder != 0)
+            provider = [packed = std::move(provider), root = std::filesystem::path{folder}](const std::string_view name)
+                -> std::optional<std::vector<uint32_t>> {
+                std::ifstream file{root / (std::string{name} + ".spv"), std::ios::binary | std::ios::ate};
+                if (!file)
+                    return packed(name);
+                std::vector<uint32_t> words(static_cast<std::size_t>(file.tellg()) / sizeof(uint32_t));
+                file.seekg(0);
+                file.read(reinterpret_cast<char *>(words.data()), static_cast<std::streamsize>(words.size() * sizeof(uint32_t)));
+                return words;
+            };
         pipeline_.setShaderProvider(std::move(provider));
     }
 
@@ -117,12 +137,33 @@ namespace york::render {
             assets_.releaseSceneData(entry.first);
             return true;
         });
-        renderer_.drawFrame(assets_, frame);
+        try {
+            renderer_.drawFrame(assets_, frame);
+        } catch (const vk::DeviceLostError &) {
+            reportReset();
+            throw;
+        }
+    }
+
+    void VisualEngine::reportReset() const {
+        std::string passes;
+        try {
+            passes = gpu_markers::lastPasses(device_.getQueue());
+        } catch (const std::exception &) {
+        }
+        platform::reportCrash("the driver reset the GPU" + (passes.empty() ? passes : ": it " + passes));
     }
 
     void VisualEngine::waitForFrameSlot() const {
-        if (initialized_)
+        if (!initialized_)
+            return;
+        // Where a reset is most often noticed: the frame it ended is waited for here.
+        try {
             renderer_.waitForFrameSlot();
+        } catch (const vk::DeviceLostError &) {
+            reportReset();
+            throw;
+        }
     }
 
     void VisualEngine::stepLiquid(const fluid::LiquidFrame &frame) {
@@ -195,7 +236,13 @@ namespace york::render {
     }
 
     void VisualEngine::waitIdle() const {
-        if (initialized_)
+        if (!initialized_)
+            return;
+        // A lost GPU uses nothing any more. After any other error it still might.
+        try {
             device_.getDevice().waitIdle();
+        } catch (const vk::DeviceLostError &) {
+            LOG_WARN("the GPU was lost: there is nothing to wait for");
+        }
     }
 }

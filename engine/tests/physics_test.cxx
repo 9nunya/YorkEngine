@@ -460,6 +460,34 @@ namespace {
         }
     }
 
+    // The solver finds a body's mass by its index, which is handed out only when the static data is
+    // made again: a changed property must not lose it.
+    void testPropertyChangeKeepsSolverIndex() {
+        World world;
+        Simulation simulation{world};
+        auto floor = std::make_unique<Part>(Part::Shape::Box, glm::vec3{10.0f, 1.0f, 10.0f});
+        floor->setPosition({0.0f, -0.5f, 0.0f});
+        world.addChild(std::move(floor));
+        std::vector<Part *> boxes;
+        for (int index = 0; index < 3; ++index) {
+            auto box = std::make_unique<Part>();
+            boxes.push_back(box.get());
+            box->setBodyMode(BodyMode::Dynamic);
+            box->setPosition({0.0f, 0.51f + static_cast<float>(index), 0.0f});
+            world.addChild(std::move(box));
+        }
+        for (int step = 0; step < 60; ++step)
+            simulation.step();
+        for (Part *box : boxes) {
+            const BodyHandle handle = simulation.bodyFor(*box).value();
+            const auto before = simulation.body(handle)->solverIndex;
+            check(before != 0, "a box shares the floor's place in the solver");
+            box->setFriction(0.6f);
+            simulation.step();
+            check(simulation.body(handle)->solverIndex == before, "a changed property lost the body's place in the solver");
+        }
+    }
+
     void testShowcaseRestingStacks(float timeStep, unsigned substeps) {
         World world;
         Simulation simulation{world, {.fixedTimeStep = timeStep, .substeps = substeps,
@@ -770,6 +798,7 @@ int main() {
         testContinuousSphere();
         testQueries();
         testBoxStack();
+        testPropertyChangeKeepsSolverIndex();
         testShowcaseRestingStacks(1.0f / 60.0f, 4);
         testShowcaseRestingStacks(1.0f / 300.0f, 1);
         testSleepingImpactAndSettings();

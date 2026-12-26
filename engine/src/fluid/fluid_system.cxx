@@ -37,6 +37,11 @@ namespace york::engine {
         constexpr float kFullStainVolume = 2.0e-6f;
         // Room left for the terrain's plane under the solids.
         constexpr std::size_t kMaxBodyColliders = 127;
+        // Of those, kept for what stands still, however many bodies are about:
+        // liquid that loses the floor under it falls out of the world.
+        constexpr std::size_t kFixedColliders = 64;
+        // How far under everything solid liquid is given up (m).
+        constexpr float kUnderWorld = 1.0f;
         // Smears are merged on a finer grid than impacts: a trail is a string
         // of them.
         constexpr float kSmearCell = 0.01f;
@@ -138,6 +143,7 @@ namespace york::engine {
         if (dynamic_cast<PhysicalInstance *>(&instance) != nullptr) partsRemoved_ = true;
         if (auto *mesh = dynamic_cast<MeshPartInstance *>(&instance)) {
             std::erase(meshes_, mesh);
+            for (FluidInstance *fluid : fluids_) fluid->skinRuns().remove(mesh);
             std::erase_if(poses_, [&](const auto &entry) { return entry.first.first == mesh; });
         }
         if (auto *fluid = dynamic_cast<FluidInstance *>(&instance)) {
@@ -170,6 +176,187 @@ namespace york::engine {
         for (uint32_t slot = 0; slot < kSlots; ++slot)
             if (slots_[slot] == &fluid) return slot;
         return std::nullopt;
+    }
+
+    std::optional<uint32_t> FluidSystem::claimSlot(FluidInstance &fluid) {
+        if (const auto held = slotOf(fluid)) return held;
+        for (uint32_t i = 0; i < kSlots; ++i)
+            if (slots_[i] == nullptr && draining_[i] == 0 && !layerHolds_[i]) {
+                slots_[i] = &fluid;
+                return i;
+            }
+        return std::nullopt;
+    }
+
+    void FluidSystem::stepThreads(const float seconds) {
+        for (int &frames : justDrained_) frames = std::max(frames - 1, 0);
+        if (!(seconds > 0.0f)) return;
+        const std::optional<::york::fluid::GroundTerrain> terrain = groundTerrain();
+        // The skins a thread can meet, posed once.
+        struct Skin {
+            MeshPartInstance *mesh{};
+            struct Bone {
+                PFrame frame;
+                const MeshPartInstance::BoneHull *hull{};
+            };
+            std::vector<Bone> bones;
+            glm::vec3 centre{0.0f};
+            float radius{0.0f};
+        };
+        std::vector<Skin> skins;
+        bool posed = false;
+        const auto pose = [&] {
+            posed = true;
+            for (MeshPartInstance *mesh : meshes_) {
+                if (mesh->isDestroyed() || !mesh->skinned() || !mesh->visible() || mesh->stainResolution() == 0 ||
+                    mesh->wornOn() != nullptr) continue;
+                Skin skin{mesh, {}, glm::vec3{0.0f}, 0.0f};
+                for (const MeshPartInstance::BoneHull &hull : mesh->boneHulls())
+                    skin.bones.push_back({mesh->jointWorldPFrame(hull.joint), &hull});
+                if (skin.bones.empty()) continue;
+                for (const Skin::Bone &bone : skin.bones) skin.centre += bone.frame.position / static_cast<float>(skin.bones.size());
+                for (const Skin::Bone &bone : skin.bones)
+                    skin.radius = std::max(skin.radius, glm::distance(skin.centre, bone.frame.position) + bone.hull->radius);
+                skins.push_back(std::move(skin));
+            }
+        };
+        std::vector<fluid::ThreadLanding> landings;
+        for (std::size_t f = 0; f < fluids_.size(); ++f) {
+            FluidInstance *fluid = fluids_[f];
+            const FluidMaterialInstance *found = fluid->effectiveMaterial();
+            const FluidMaterialInstance &material = found != nullptr ? *found : water_;
+            const StainLook look = stainLookOf(material);
+            fluid->marks().step(seconds, material.wallRunSettings().dryTime, material.wallRunSettings().residue > 0.05f && fluid->stainsEnabled());
+            if (!fluid->threadsBusy()) continue;
+            fluid->pourThreads(seconds, simulation_.gravity());
+            fluid->skinRuns().step(seconds, simulation_.gravity(),
+                {look.color, look.residue, look.clot, look.dryRate},
+                [fluid](const glm::vec3 position, const glm::vec3 velocity, const float volume, const float tail) {
+                    fluid->threads().drop(position, velocity, volume, tail);
+                });
+            if (fluid->threads().empty()) continue;
+            if (!posed) pose();
+            struct Struck {
+                const Skin *skin{};
+                uint32_t joint{0};
+                physics::BodyHandle body{};
+                TerrainInstance *terrain{};
+            };
+            std::vector<Struck> struck;
+            landings.clear();
+            fluid->threads().step(seconds, simulation_.gravity(), [&](const glm::vec3 from, const glm::vec3 to) -> std::optional<fluid::ThreadHit> {
+                const glm::vec3 way = to - from;
+                const float length = glm::length(way);
+                if (!(length > 1.0e-6f)) return std::nullopt;
+                std::optional<fluid::ThreadHit> best;
+                const auto take = [&](const float share, const glm::vec3 normal, const Struck &what) {
+                    if (best && best->share <= share) return;
+                    best = fluid::ThreadHit{share, from + way * share, normal, struck.size(), what.skin != nullptr};
+                    struck.push_back(what);
+                };
+                physics::QueryFilter filter;
+                filter.includeSensors = false;
+                // Past what liquid does not meet: a rig's bone shapes stand aside
+                // for the skin drawn over them.
+                for (int tries = 0; tries < 4; ++tries) {
+                    const auto hit = simulation_.rayCast(from, way / length, length, filter);
+                    if (!hit) break;
+                    const PhysicalInstance *part = simulation_.instance(hit->body);
+                    if (part == nullptr || part->fluidCollide()) {
+                        take(hit->distance / length, hit->normal, {nullptr, 0, hit->body, nullptr});
+                        break;
+                    }
+                    if (part->collisionGroup() != 0) filter.ignoreGroup = part->collisionGroup();
+                    else filter.ignore = hit->body;
+                }
+                for (TerrainInstance *ground : terrains_) {
+                    const float half = ground->size() * 0.5f;
+                    if (ground->isDestroyed() || std::abs(to.x) > half || std::abs(to.z) > half) continue;
+                    const float height = ground->heightAt(to.x, to.z);
+                    if (to.y > height) continue;
+                    const float above = from.y - ground->heightAt(from.x, from.z);
+                    take(above > 0.0f ? above / std::max(above + height - to.y, 1.0e-6f) : 0.0f, ground->normalAt(to.x, to.z), {nullptr, 0, {}, ground});
+                }
+                for (const Skin &skin : skins) {
+                    if (glm::distance(skin.centre, from) > skin.radius + length) continue;
+                    for (const Skin::Bone &bone : skin.bones) {
+                        if (glm::distance(bone.frame.position, from) > bone.hull->radius + length) continue;
+                        const glm::quat back = glm::conjugate(bone.frame.rotation);
+                        const glm::vec3 a = back * (from - bone.frame.position), d = back * way;
+                        float enter = 0.0f, leave = 1.0f;
+                        glm::vec3 facing{0.0f};
+                        bool inside = true;
+                        for (const glm::vec4 &plane : bone.hull->planes) {
+                            const float off = glm::dot(glm::vec3{plane}, a) - plane.w, rate = glm::dot(glm::vec3{plane}, d);
+                            if (off > 0.0f) inside = false;
+                            if (std::abs(rate) < 1.0e-9f) {
+                                if (off > 0.0f) { leave = -1.0f; break; }
+                                continue;
+                            }
+                            const float t = -off / rate;
+                            if (rate < 0.0f) { if (t > enter) enter = t, facing = glm::vec3{plane}; }
+                            else leave = std::min(leave, t);
+                            if (enter > leave) break;
+                        }
+                        // One that starts inside is on its way out of a wound.
+                        if (inside || enter > leave || facing == glm::vec3{0.0f}) continue;
+                        take(enter, bone.frame.rotation * facing, {&skin, bone.hull->joint, {}, nullptr});
+                    }
+                }
+                return best;
+            }, landings);
+            std::vector<FluidImpact> impacts;
+            for (const fluid::ThreadLanding &landing : landings) {
+                const Struck &what = struck[landing.hit.what];
+                const glm::vec3 normal = landing.hit.normal;
+                FluidImpact impact;
+                impact.position = landing.hit.position;
+                impact.normal = normal;
+                impact.speed = std::max(-glm::dot(landing.velocity, normal), 0.0f);
+                impact.volume = landing.volume;
+                if (what.skin != nullptr) {
+                    MeshPartInstance *mesh = what.skin->mesh;
+                    impact.hit = mesh;
+                    if (fluid->stainsEnabled()) {
+                        mesh->prepareSkinPoints();
+                        if (const auto at = mesh->skinPointNear(what.joint, landing.hit.position, 0.04f)) {
+                            const float drop = std::cbrt(3.0f * landing.volume / (4.0f * std::numbers::pi_v<float>));
+                            mesh->stainAt(*at, std::clamp(drop * 3.0f, 0.004f, 0.02f), look.color, look.strength, 1.0f, look.residue, look.clot, look.dryRate);
+                            fluid->skinRuns().land(*mesh, *at, landing.volume);
+                        }
+                    }
+                } else {
+                    PhysicalInstance *part = simulation_.instance(what.body);
+                    if (what.terrain != nullptr) impact.hit = what.terrain;
+                    else if (part != nullptr && !part->isDestroyed()) impact.hit = part;
+                    auto *mesh = dynamic_cast<MeshPartInstance *>(impact.hit);
+                    if (mesh != nullptr && mesh->stainResolution() > 0) {
+                        if (fluid->stainsEnabled())
+                            mesh->stain(impact.position, std::clamp(std::cbrt(landing.volume) * 2.0f, 0.004f, 0.03f), look.color, look.strength, 1.0f,
+                                        look.residue, look.clot, look.dryRate);
+                    } else if (const auto slot = claimSlot(*fluid)) {
+                        const std::uint64_t body = part != nullptr ? what.body.value : 0;
+                        if (normal.y >= fluid::WallRuns::kWallNormal) {
+                            fluid->marks().add(impact.position, normal, landing.velocity, landing.volume);
+                            drains_.push_back(::york::fluid::SurfaceDeposit{impact.position + normal * 0.01f, landing.volume, *slot});
+                            justDrained_[*slot] = 12;
+                        } else if (std::abs(normal.y) < fluid::WallRuns::kWallNormal) {
+                            const std::optional<float> floor = ::york::fluid::SurfaceLayer::bedBelow(ground_, terrain ? &*terrain : nullptr,
+                                                                                                     impact.position + normal * 0.02f);
+                            fluid->wallRuns().setSettings(material.wallRunSettings());
+                            fluid->wallRuns().deposit(impact.position, normal, landing.velocity, landing.volume, body,
+                                                      floor ? std::max(impact.position.y - *floor, 0.0f) : std::numeric_limits<float>::infinity());
+                        }
+                    }
+                }
+                if (impacts.size() < kMaxEventsPerReport) impacts.push_back(impact);
+            }
+            for (const FluidImpact &impact : impacts) {
+                fluid->Impacted.fire(impact);
+                // A handler may have removed the Fluid.
+                if (std::ranges::find(fluids_, fluid) == fluids_.end()) break;
+            }
+        }
     }
 
     bool FluidSystem::hasLiquid() const {
@@ -260,12 +447,7 @@ namespace york::engine {
             std::vector<FluidInstance::SprayPending> spray = fluid->takeSpray();
             auto &streams = fluid->streams();
             if (!slot && (!emitted.empty() || !spray.empty() || !streams.empty())) {
-                for (uint32_t i = 0; i < kSlots; ++i)
-                    if (slots_[i] == nullptr && draining_[i] == 0 && !layerHolds_[i]) {
-                        slots_[i] = fluid;
-                        slot = i;
-                        break;
-                    }
+                slot = claimSlot(*fluid);
                 if (!slot) {
                     if (!slotsWarned_)
                         std::cerr << "[fluid] more than " << kSlots
@@ -411,7 +593,9 @@ namespace york::engine {
 
     void FluidSystem::gatherColliders(::york::fluid::LiquidFrame &frame, Sent &sent, const glm::vec3 low, const glm::vec3 high) {
         const glm::vec3 centre = (low + high) * 0.5f;
-        const physics::ColliderProbe probe = simulation_.probeRegion(low, high);
+        // All the way down: what has nothing left under it is not coming back.
+        const physics::ColliderProbe probe = simulation_.probeRegion({low.x, std::min(low.y, frame.killBelow), low.z}, high);
+        float bottom = std::numeric_limits<float>::max();
         struct Candidate {
             float distance;
             ::york::fluid::Collider collider;
@@ -422,6 +606,8 @@ namespace york::engine {
             // A rig's bone shapes stand aside for its skinned MeshParts' hulls.
             if (const PhysicalInstance *owner = simulation_.instance(entry.body); owner != nullptr && !owner->fluidCollide())
                 continue;
+            if (!entry.dynamic) bottom = std::min(bottom, entry.minimum.y);
+            if (entry.maximum.y < low.y) continue;
             const PFrame pose = compose(entry.pose, entry.collider.localPose);
             ::york::fluid::Collider collider;
             collider.position = pose.position;
@@ -528,7 +714,19 @@ namespace york::engine {
         }
         // The nearest first, as many as the solver takes.
         std::ranges::stable_sort(candidates, {}, &Candidate::distance);
-        if (candidates.size() > kMaxBodyColliders) candidates.resize(kMaxBodyColliders);
+        if (candidates.size() > kMaxBodyColliders) {
+            const auto fixed = static_cast<std::size_t>(
+                std::ranges::count_if(candidates, [](const Candidate &c) { return !c.owner.moving; }));
+            std::size_t still = std::max(std::min(fixed, kFixedColliders),
+                                         kMaxBodyColliders - std::min(kMaxBodyColliders, candidates.size() - fixed));
+            std::size_t moving = kMaxBodyColliders - still;
+            std::erase_if(candidates, [&](const Candidate &c) {
+                std::size_t &left = c.owner.moving ? moving : still;
+                if (left == 0) return true;
+                --left;
+                return false;
+            });
+        }
         for (const Candidate &candidate : candidates) {
             frame.colliders.push_back(candidate.collider);
             sent.owners.push_back(candidate.owner);
@@ -538,6 +736,12 @@ namespace york::engine {
         for (TerrainInstance *terrain : terrains_) {
             if (terrain->isDestroyed()) continue;
             const float half = terrain->size() * 0.5f;
+            for (int x = 0; x <= 4; ++x)
+                for (int z = 0; z <= 4; ++z) {
+                    const glm::vec2 at = glm::mix(glm::vec2{low.x, low.z}, glm::vec2{high.x, high.z}, glm::vec2{x, z} * 0.25f);
+                    // (A hollow between the samples may be lower.)
+                    if (std::abs(at.x) <= half && std::abs(at.y) <= half) bottom = std::min(bottom, terrain->heightAt(at.x, at.y) - 4.0f);
+                }
             if (std::abs(centre.x) > half || std::abs(centre.z) > half) continue;
             const float ground = terrain->heightAt(centre.x, centre.z);
             if (low.y > ground + 2.0f) continue;
@@ -553,6 +757,7 @@ namespace york::engine {
             sent.owners.push_back(Owner{physics::BodyHandle{}, terrain, false, true});
             break;
         }
+        if (bottom < std::numeric_limits<float>::max()) frame.killBelow = std::max(frame.killBelow, bottom - kUnderWorld);
     }
 
     void FluidSystem::gatherGround(::york::fluid::LiquidFrame &frame, const glm::vec3 low, const glm::vec3 high) {
@@ -666,6 +871,8 @@ namespace york::engine {
         inbox.swap(inbox_);
         for (const ::york::fluid::LiquidResult &result : inbox) process(result);
 
+        stepThreads(seconds);
+
         if (partsRemoved_) {
             partsRemoved_ = false;
             for (FluidInstance *fluid : fluids_) {
@@ -698,7 +905,7 @@ namespace york::engine {
         // on walls) gives its slot back.
         for (uint32_t slot = 0; slot < kSlots; ++slot) {
             FluidInstance *fluid = slots_[slot];
-            if (fluid == nullptr) continue;
+            if (fluid == nullptr || justDrained_[slot] > 0) continue;
             if (fluid->particleCount() == 0 && fluid->sprayCount() == 0 && fluid->pendingCount() == 0 &&
                 !fluid->sprayPending() && fluid->streams().empty() && !layerHolds_[slot] &&
                 fluid->wallRuns().liquidVolume() <= 0.0) {
@@ -916,14 +1123,26 @@ namespace york::engine {
 
     void FluidSystem::build(std::vector<render::FluidDraw> &draws) {
         std::size_t drawn = 0;
-        for (const FluidInstance *fluid : fluids_)
-            if (slotOf(*fluid) || fluid->wallRuns().size() > 0) ++drawn;
+        for (FluidInstance *fluid : fluids_)
+            if (slotOf(*fluid) || fluid->wallRuns().size() > 0 || fluid->threadsBusy() || !fluid->marks().empty()) ++drawn;
         // Sized before any is filled, so the spans handed out stay valid.
         stainStore_.resize(drawn);
+        threadStore_.resize(drawn);
+        trailStore_.resize(drawn);
+        sheetStore_.resize(drawn);
         std::size_t index = 0;
-        for (const FluidInstance *fluid : fluids_) {
+        for (FluidInstance *fluid : fluids_) {
             const std::optional<uint32_t> slot = slotOf(*fluid);
-            if (!slot && fluid->wallRuns().size() == 0) continue;
+            if (!slot && fluid->wallRuns().size() == 0 && !fluid->threadsBusy() && fluid->marks().empty()) continue;
+            std::vector<render::FluidSegment> &threads = threadStore_[index];
+            std::vector<render::FluidSegment> &trails = trailStore_[index];
+            threads.clear();
+            trails.clear();
+            std::vector<render::FluidSheetVertex> &sheets = sheetStore_[index];
+            sheets.clear();
+            fluid->threads().build(threads);
+            fluid->threads().buildSheets(sheets);
+            fluid->skinRuns().build(trails, threads);
             // Its wall runs, drawn as decals.
             std::vector<render::FluidStain> &stains = stainStore_[index++];
             const fluid::WallRuns &walls = fluid->wallRuns();
@@ -939,10 +1158,14 @@ namespace york::engine {
                               walls.dryness(run), run.runLength, run.splash},
                 };
             }
+            fluid->marks().build(stains);
             const FluidMaterialInstance *material = fluid->effectiveMaterial();
             if (material == nullptr) material = &water_;
             render::FluidDraw draw;
             draw.stains = stains;
+            draw.threads = threads;
+            draw.trails = trails;
+            draw.sheets = sheets;
             draw.run = slot ? static_cast<int32_t>(*slot) : render::FluidDraw::kCpu;
             draw.radius = fluid->particleSize();
             draw.radiusScale = fluid->particleSize() / kNaturalRadius;

@@ -24,6 +24,7 @@ layout(std430, set = 0, binding = 9) readonly buffer Params {
     Collider colliders[];
 } P;
 layout(std430, set = 0, binding = 10) writeonly buffer BlockSlots { uint blockSlots[]; };
+layout(std430, set = 0, binding = 11) writeonly buffer Nearby { uvec4 nearby[]; };
 
 layout(push_constant) uniform Push {
     float dt;
@@ -35,6 +36,60 @@ layout(push_constant) uniform Push {
 #define MPM_HASH_INSERT
 #include "mpm/hash.glsl"
 #include "mpm/p2g.glsl"
+#include "mpm/hull.glsl"
+
+// The colliders a particle can touch this frame, a bit each. The maps' walls
+// and floors are so big that their bounding spheres hold every drop, so this
+// takes the real distance: once a frame here, for every substep after.
+float reachOf(uint i) {
+    float dt = P.h.gravity.w;
+    // As far as it can go, with room for being knocked on by others.
+    return 2.0 * P.h.tuning.z + (1.5 * length(velocities[i].xyz) + 1.0 + length(P.h.gravity.xyz) * dt) * dt;
+}
+
+bool inReach(uint c, vec3 x, float reach) {
+    if (!colliderInRange(P.colliders[c].position, x, reach))
+        return false;
+    vec3 n;
+    return colliderSurface(P.colliders[c], x, n) <= reach;
+}
+
+const uint kShared = 64u; // particles a workgroup shares out
+shared uint sNear[kShared * 4u];
+
+// A few drops leave most of the workgroup idle: its lanes share out their
+// tests (each lane one drop and every so-many'th collider). More drops take
+// one lane each.
+void findColliders(uint i, bool live) {
+    uint lane = gl_LocalInvocationID.x;
+    sNear[lane] = 0u;
+    barrier();
+    uint few = min(report[kCount], p.count);
+    bool shareOut = p.count <= kShared;
+    if (shareOut && few > 0u) {
+        uint mine = lane % few;
+        uint helpers = (255u - mine) / few + 1u;
+        vec3 x = positions[mine].xyz;
+        float reach = reachOf(mine);
+        for (uint c = lane / few; c < P.h.counts.x; c += helpers)
+            if (inReach(c, x, reach))
+                atomicOr(sNear[mine * 4u + (c >> 5)], 1u << (c & 31u));
+    }
+    barrier();
+    if (!live)
+        return;
+    uvec4 found = uvec4(0u);
+    if (shareOut) {
+        found = uvec4(sNear[i * 4u], sNear[i * 4u + 1u], sNear[i * 4u + 2u], sNear[i * 4u + 3u]);
+    } else {
+        vec3 x = positions[i].xyz;
+        float reach = reachOf(i);
+        for (uint c = 0u; c < P.h.counts.x; ++c)
+            if (inReach(c, x, reach))
+                found[c >> 5] |= 1u << (c & 31u);
+    }
+    nearby[i] = found;
+}
 
 void main() {
     uint i = gl_GlobalInvocationID.x;
@@ -56,5 +111,6 @@ void main() {
         e1 = strain[2u * i + 1u];
         g = surface[i];
     }
+    findColliders(i, live);
     scatter(live, xm, vj, C, material, e0, e1, g);
 }

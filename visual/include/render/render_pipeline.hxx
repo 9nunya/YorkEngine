@@ -34,6 +34,11 @@ namespace york::render {
         // holes: hidden surfaces then cost nothing on a tile-based GPU.
         [[nodiscard]] inline const vk::raii::Pipeline &getSolidPipeline() const
             { return solidPipeline_; }
+        // The scene's vertex program with no shading, for the opaque pass:
+        // draws the depth of everything solid first, so that afterwards only
+        // the surfaces in sight are shaded. Null when the scene program is not
+        // the engine's own, whose depth is the same both times.
+        [[nodiscard]] vk::Pipeline getDepthFirstPipeline() const { return *depthFirstPipeline_; }
         // The same cut down to one kind of material: standard.frag holds every
         // kind (ground, skin, leaves, relief), and what a pixel does not use
         // still costs it registers, most of all on integrated GPUs. Built in
@@ -47,6 +52,9 @@ namespace york::render {
             bool lite{false};   // single shadow lookups, no parallax (the Low preset)
             bool cut{false};    // may have holes (alpha cut-out, HideUnder)
             bool blended{false}; // glass, decals
+            // Nobody reads the ambient and surface targets this frame (no
+            // ambient occlusion, no reflections): they are left alone.
+            bool colourOnly{false};
         };
         [[nodiscard]] vk::Pipeline getMaterialPipeline(const SolidVariant &variant) const;
         [[nodiscard]] inline const vk::raii::Pipeline &getTransparentPipeline() const
@@ -57,6 +65,12 @@ namespace york::render {
         // UI write.
         [[nodiscard]] inline vk::Format getColorFormat() const
             { return colorFormat_; }
+        // A pass with only a depth attachment. It names one colour attachment
+        // that is not there (no view, format undefined; its pipelines too):
+        // Intel's Windows driver (31.0.101.2137, UHD 630) crashes in the next
+        // colour pass after one with none at all.
+        [[nodiscard]] static vk::RenderingInfo depthOnlyRendering(vk::Rect2D area,
+                                                                  const vk::RenderingAttachmentInfo &depth);
         // Linear HDR radiance the scene programs render into, before
         // exposure and tonemapping.
         static constexpr vk::Format kSceneColorFormat = vk::Format::eR16G16B16A16Sfloat;
@@ -180,8 +194,9 @@ namespace york::render {
         // we only need the ub metas chud
         vk::raii::Pipeline pipeline_{nullptr};
         vk::raii::Pipeline solidPipeline_{nullptr};
+        vk::raii::Pipeline depthFirstPipeline_{nullptr};
         // One slot per possible SolidVariant.
-        static constexpr std::size_t kVariants = 8192;
+        static constexpr std::size_t kVariants = 16384;
         mutable std::array<std::atomic<VkPipeline>, kVariants> variants_{};
         mutable std::array<std::atomic<bool>, kVariants> variantWanted_{};
         std::vector<vk::raii::Pipeline> builtVariants_;
