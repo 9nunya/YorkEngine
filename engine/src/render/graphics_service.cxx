@@ -111,7 +111,11 @@ namespace york::engine {
 
     bool GraphicsService::applyPreset(const std::string_view name) {
         if (lower(name) != "auto") {
-            const auto preset = presetSettings(name);
+            auto preset = presetSettings(name);
+            if (preset && preset->preset == "Low") {
+                const std::scoped_lock lock{mutex_};
+                preset->pixelBudget = std::min(preset->pixelBudget, detected_.lowBudget);
+            }
             if (preset)
                 commit(*preset);
             return preset.has_value();
@@ -151,7 +155,8 @@ namespace york::engine {
             if (!automatic_ || at == names.begin() || at == names.end())
                 return false;
             detected_.preset = *std::prev(at);
-            const float most = presetSettings(detected_.preset)->pixelBudget;
+            const float most = detected_.preset == "Low" ? detected_.lowBudget
+                                                         : presetSettings(detected_.preset)->pixelBudget;
             detected_.pixelBudget = detected_.pixelBudget > 0.0f ? std::min(detected_.pixelBudget, most) : most;
         }
         applyPreset("Auto");
@@ -161,7 +166,7 @@ namespace york::engine {
     void GraphicsService::setDetectedPreset(const Pick &pick) {
         if (const auto preset = presetSettings(pick.preset)) {
             const std::scoped_lock lock{mutex_};
-            detected_ = {preset->preset, pick.pixelBudget};
+            detected_ = {preset->preset, pick.pixelBudget, pick.lowBudget};
         }
     }
 
@@ -188,6 +193,11 @@ namespace york::engine {
         const double slower = gpu.passMs / kReferencePassMs * (gpu.tiled ? 1.0 : 1.35);
         // Every refresh of the screen with a little to spare, else 80 a second.
         const double everyRefresh = 920.0 / std::max(refreshHz > 0 ? refreshHz : 80, 60);
+        // Low shades little, and on the slowest chips even that is too much at
+        // 1280x720: they draw fewer pixels, never under half a million. Measured
+        // on a UHD 630 (4.6 ms rating): 36 ms at 0.9 million, 24 at 0.4.
+        const auto low = static_cast<float>(
+            std::clamp((13.0 / slower - 0.4 - kOutputMs * screen) / 1.75, 0.5, kFewest));
         for (const double wantedMs : {everyRefresh, 12.5})
             for (const Cost &cost : costs) {
                 if (small && std::string_view{cost.name} != "Medium")
@@ -195,11 +205,11 @@ namespace york::engine {
                 const double affords = (std::min(wantedMs, cost.mostMs) / slower - cost.fixedMs - kOutputMs * screen) /
                                        cost.perMegapixelMs;
                 if (affords >= screen)
-                    return {cost.name, 0.0f};
+                    return {cost.name, 0.0f, low};
                 if (affords >= cost.fewest)
-                    return {cost.name, static_cast<float>(affords)};
+                    return {cost.name, static_cast<float>(affords), low};
             }
-        return {"Low", static_cast<float>(kFewest)};
+        return {"Low", low, low};
     }
 
     void GraphicsService::setSettings(GraphicsSettings settings) {

@@ -10,6 +10,7 @@
 #include "engine/platform/platform.hxx"
 #include "engine/project/project.hxx"
 #include "platform/boot_timeline.hxx"
+#include "platform/crash_report.hxx"
 
 namespace {
     namespace fs = std::filesystem;
@@ -37,6 +38,7 @@ namespace {
 }
 
 int main(int argc, char **argv) {
+    york::platform::reportCrashes();
     york::platform::boot::begin();
     try {
         const fs::path executable = york::engine::platform::executablePath();

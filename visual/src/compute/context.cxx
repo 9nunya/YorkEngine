@@ -1,5 +1,6 @@
 #include "compute/context.hxx"
 
+#include <cstdlib>
 #include <iostream>
 #include <stdexcept>
 #include <utility>
@@ -193,6 +194,9 @@ namespace york::compute {
             },
             .layout = *kernel->layout,
         };
+        static const bool trace = std::getenv("YORK_TRACE_PIPELINES") != nullptr;
+        if (trace)
+            std::cerr << "[pipeline] kernel " << kernel->name << std::endl;
         kernel->pipeline = device_.getDevice().createComputePipeline(nullptr, create);
         return kernel;
     }
