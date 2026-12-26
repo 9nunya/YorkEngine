@@ -95,6 +95,10 @@ namespace {
               "Low should give way twice, to half a million pixels");
         check(graphics.applyPreset("High") && play(graphics, 60.0) == 0, "High gave up pixels");
         check(graphics.applyPreset("Low") && graphics.settings().pixelBudget == 0.5f, "Low forgot what it learned");
+        GraphicsService switched;
+        check(switched.applyPreset("High"), "High was refused");
+        for (int i = 0; i < 11; ++i) check(!switched.noteGpu(0.5, 30.0, 2.07), "High gave up pixels");
+        check(switched.applyPreset("Low") && play(switched, 15.0) == 0, "Low paid for what High took");
         GraphicsService small;
         check(small.applyPreset("Low") && play(small, 30.0, 0.5) == 0, "a small window was scaled up");
     }

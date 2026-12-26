@@ -78,7 +78,7 @@ namespace york::render {
         // Renderer::setRenderScale). 1.0 = native; lower trades sharpness for a
         // large fill-bound GPU saving. YORK_RENDER_SCALE overrides it.
         void setRenderScale(float scale);
-        [[nodiscard]] double gpuFrameMs() const { return renderer_.gpuFrameMs(); }
+        [[nodiscard]] double takeGpuFrameMs() { return renderer_.takeGpuFrameMs(); }
         [[nodiscard]] float renderScale() const { return renderer_.renderScale(); }
         [[nodiscard]] vk::Extent2D sceneExtent() const { return renderer_.sceneExtent(); }
         // Shadow atlas edge, before initialize() (0 = default 4096).

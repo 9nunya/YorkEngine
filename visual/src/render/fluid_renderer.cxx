@@ -948,8 +948,12 @@ namespace york::render {
                 coverage.add(glm::vec3{stain.positionRadius}, reach);
             }
             if (pool) {
-                const glm::vec3 lo = report->boundsMin - glm::vec3{0.3f, 0.05f, 0.3f};
-                const glm::vec3 hi = report->boundsMax + glm::vec3{0.3f, 0.05f, 0.3f};
+                // Up and down as far from a cell's bed as fluid_pool.frag still
+                // takes a surface for it: on a slope that is most of a cell.
+                const float slope = 0.02f + 0.75f * layer->placements()[fluid::SurfaceLayer::kLevels - 1].cellSize;
+                const glm::vec3 around{0.3f, std::max(slope, 0.05f), 0.3f};
+                const glm::vec3 lo = report->boundsMin - around;
+                const glm::vec3 hi = report->boundsMax + around;
                 coverage.addBox(lo, hi);
             }
             const std::optional<vk::Rect2D> onScreen = coverage.rect(extent);
