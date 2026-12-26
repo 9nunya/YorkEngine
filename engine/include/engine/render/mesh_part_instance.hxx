@@ -105,11 +105,23 @@ namespace york::engine {
         // Deform a hand whose bind-space joint Y runs from wrist to fingers.
         // Distances are metres; direction chooses which side the fingers curl toward.
         void setHandCurl(std::string_view joint, float amount, float direction = 1.0f);
-        [[nodiscard]] bool skinningDirty() const noexcept { return poseDirty_; }
+        [[nodiscard]] bool skinningDirty() const noexcept {
+            return skinsOnGpu() ? drawDirty_ || bind_ == nullptr : poseDirty_;
+        }
+        // Whether the renderer deforms skinned meshes itself. Then a frame works out only the
+        // joints' matrices, and the vertices are deformed here just for who asks about them
+        // (closestSkinVertex and the like). Off without a renderer; cloth never does.
+        static void setGpuSkinning(bool enabled) noexcept { gpuSkinning_ = enabled; }
+        [[nodiscard]] bool skinsOnGpu() const noexcept { return gpuSkinning_ && skin_ != nullptr && cloth_ == nullptr; }
+        // What a frame needs of this mesh's pose: its matrices, or its deformed vertices.
+        // On the GPU the draw list has to hear of it (VisualChanged) from the caller, which may
+        // be running this on a worker.
+        void prepareSkin();
         // True when the next updateSkinning writes into the existing deformed
         // buffer (no reallocation, so no VisualChanged): it then touches only
         // this mesh's own data and may run on a worker thread.
         [[nodiscard]] bool skinsInPlace() const noexcept {
+            if (skinsOnGpu()) return bind_ != nullptr;
             return skin_ != nullptr && !deformed_.empty() && deformed_.size() == skin_->vertices.size();
         }
 
@@ -227,6 +239,16 @@ namespace york::engine {
 
     private:
         void updateModelMatrices();
+        void bendHands();
+        void publishBind();
+        // The mesh at rest changed (its shape, a hand, what is hidden): the GPU needs it again.
+        void restChanged() noexcept { bind_.reset(); }
+
+        inline static bool gpuSkinning_{false};
+        std::shared_ptr<const render::SkinBind> bind_;
+        std::vector<float> jointReach_; // per joint, how far from it its vertices rest
+        glm::vec4 skinBounds_{0.0f};
+        bool drawDirty_{false}; // the pose changed since prepareSkin
 
         MeshPartInstance *wornOn_{nullptr};
         std::vector<MeshPartInstance *> wearers_; // parts whose wornOn_ is this one

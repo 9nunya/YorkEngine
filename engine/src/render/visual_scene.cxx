@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cstdlib>
 #include <stdexcept>
+#include <utility>
 
 #include "engine/core/positional_instance.hxx"
 #include "engine/render/base_part.hxx"
@@ -182,9 +183,11 @@ namespace york::engine {
 
         if (auto *positional = dynamic_cast<PositionalInstance *>(&instance)) {
             entry.worldPFrameChanged = positional->WorldPFrameChanged.connect(
-                [this, ptr = &instance](PFrame, PFrame) {
-                    refreshRenderable(*ptr);
-                    refreshLight(*ptr);
+                [this, ptr = &instance, tracked = &entry](PFrame, PFrame) {
+                    if (tracked->moved || (tracked->renderable == nullptr && tracked->light == nullptr))
+                        return;
+                    tracked->moved = true;
+                    moved_.push_back(ptr);
                 });
         }
 
@@ -208,6 +211,9 @@ namespace york::engine {
         found->second.physicsChanged.disconnect();
         if (found->second.meshPart != nullptr)
             std::erase(stained_, found->second.meshPart);
+
+        if (found->second.moved)
+            std::erase(moved_, &instance);
 
         const bool removedRenderable = itemByInstance_.erase(&instance) != 0;
         const bool removedLight = lightByInstance_.erase(&instance) != 0;
@@ -314,6 +320,16 @@ namespace york::engine {
             rebuildRenderItems();
         } else if (!renderItemsDirty_ && entry.drawSlot < renderItems_.size()) {
             renderItems_[entry.drawSlot] = next;
+        }
+    }
+
+    void VisualScene::refreshMoved() {
+        // Naming a material can fire back into here; nothing it does moves a part.
+        const std::vector<Instance *> moved = std::exchange(moved_, {});
+        for (Instance *instance : moved) tracked_.at(instance).moved = false;
+        for (Instance *instance : moved) {
+            refreshRenderable(*instance);
+            refreshLight(*instance);
         }
     }
 

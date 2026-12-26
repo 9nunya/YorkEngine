@@ -74,12 +74,19 @@ namespace york::engine::physics::detail {
             return frame;
         }
 
+        // Below these a job is over before a second thread has joined it.
+        constexpr std::size_t kParallelBodies = 96;
+        constexpr std::size_t kParallelContacts = 64;
+
         std::vector<PreparedContact> prepareContacts(const std::vector<Contact> &contactsFound,
-                                                      SubstepCache &scratch) {
-            std::vector<PreparedContact> prepared;
-            prepared.reserve(contactsFound.size());
+                                                      SubstepCache &scratch, Workers &workers) {
+            std::vector<PreparedContact> prepared(contactsFound.size());
+            // The frames are shared between contacts: all there before any thread reads one.
             for (const Contact &contact : contactsFound) {
-                PreparedContact item{};
+                massFrame(*contact.a, scratch);
+                massFrame(*contact.b, scratch);
+            }
+            const auto prepare = [&](const Contact &contact, PreparedContact &item) {
                 const auto &a = massFrame(*contact.a, scratch);
                 const auto &b = massFrame(*contact.b, scratch);
                 item.offsetA = contact.point - a.center;
@@ -95,8 +102,15 @@ namespace york::engine::physics::detail {
                 if (scratch.options.contactResponse) item.normalResponse = item.effectiveMass * contact.normal;
                 item.normalAngularA = item.angularImpulseA * contact.normal;
                 item.normalAngularB = item.angularImpulseB * contact.normal;
-                prepared.push_back(item);
-            }
+            };
+            const auto range = [&](const std::size_t begin, const std::size_t end) {
+                for (std::size_t index = begin; index < end; ++index)
+                    prepare(contactsFound[index], prepared[index]);
+            };
+            if (contactsFound.size() >= kParallelContacts)
+                workers.parallelFor(contactsFound.size(), range);
+            else
+                range(0, contactsFound.size());
             return prepared;
         }
 
@@ -283,12 +297,19 @@ namespace york::engine::physics::detail {
                 }
                 scratch.staticBroadphase.refresh(pointers, scratch.byBody);
             } else {
-                for (auto [index, offset] : scratch.movingBounds) {
-                    const auto &body = *pointers[index];
-                    auto slice = std::span{scratch.boxes}.subspan(offset, body.colliders.size());
-                    for (std::size_t i = 0; i < slice.size(); ++i)
-                        slice[i] = bounds(body.colliders[i], body.worldPose);
-                }
+                const auto refit = [&](const std::size_t begin, const std::size_t end) {
+                    for (std::size_t moving = begin; moving < end; ++moving) {
+                        const auto [index, offset] = scratch.movingBounds[moving];
+                        const auto &body = *pointers[index];
+                        auto slice = std::span{scratch.boxes}.subspan(offset, body.colliders.size());
+                        for (std::size_t i = 0; i < slice.size(); ++i)
+                            slice[i] = bounds(body.colliders[i], body.worldPose);
+                    }
+                };
+                if (scratch.movingBounds.size() >= kParallelBodies)
+                    workers.parallelFor(scratch.movingBounds.size(), refit);
+                else
+                    refit(0, scratch.movingBounds.size());
             }
             const auto candidates = scratch.staticBroadphase.active()
                 ? scratch.staticBroadphase.pairs(scratch.byBody)
@@ -845,7 +866,14 @@ namespace york::engine::physics::detail {
         contactsFound.erase(activeEnd, contactsFound.end());
         scratch.massFrames.resize(bodies.size());
         scratch.massFrameReady.assign(bodies.size(), 0);
-        const std::vector<PreparedContact> prepared = prepareContacts(contactsFound, scratch);
+        if (scratch.movingBounds.size() >= kParallelBodies)
+            workers.parallelFor(scratch.movingBounds.size(), [&](const std::size_t begin, const std::size_t end) {
+                for (std::size_t moving = begin; moving < end; ++moving) {
+                    const RigidBody &body = *bodies[scratch.movingBounds[moving].first].body;
+                    if (!body.sleeping) massFrame(body, scratch);
+                }
+            });
+        const std::vector<PreparedContact> prepared = prepareContacts(contactsFound, scratch, workers);
         const bool response = scratch.options.contactResponse;
         const std::vector<float> targets = restitutionTargets(contactsFound, prepared);
         if (!contactsFound.empty()) warmStart(contactsFound, cache, cacheIndex, prepared);

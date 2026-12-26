@@ -898,7 +898,10 @@ namespace york::render {
         writeGpuStage(commandBuffer, frameIndex, Begin);
         ++gTriangles.frames;
 
-        // Stains first: every pass below may sample the atlases.
+        // Bodies first: the stains are laid on them as they stand now.
+        recordSkinning(commandBuffer, frameIndex, frame);
+        gpu_markers::mark(commandBuffer, "skinning");
+        // Then the stains: every pass below may sample the atlases.
         recordStains(commandBuffer, frameIndex, assets, frame);
         gpu_markers::mark(commandBuffer, "stains");
         // The GPU liquid's step, then the liquids' particles and the
@@ -924,10 +927,11 @@ namespace york::render {
         // by the scene pass, wherever that one draws.
         findMovers(assets, frame);
         recordShadowPass(commandBuffer, frameIndex, assets, frame);
+        gpu_markers::mark(commandBuffer, "sunShadow");
         recordLampShadows(commandBuffer, frameIndex, assets, frame);
         recordLightProbes(commandBuffer, frame);
         writeGpuStage(commandBuffer, frameIndex, AfterShadow);
-        gpu_markers::mark(commandBuffer, "shadow");
+        gpu_markers::mark(commandBuffer, "lampShadow");
 
         if (viewportExtent_) {
             // Offscreen mode: scene into this slot's target, then the window
@@ -1852,33 +1856,142 @@ namespace york::render {
         auto &sparse = indexedDeformedOffsets_[frameIndex];
         sparse.clear();
         ring.cutAway.clear();
+        skinDispatches_.clear();
+        deformedCopies_.clear();
         if (!indexed)
             ring.offsets.assign(frame.items.size(), kNoDeformation);
         const auto count = nonSpatialCount(frame.items.size());
-        vk::DeviceSize needed = 0;
+        vk::DeviceSize needed = 0, copied = 0;
+        std::size_t matrices = 0;
         for (std::size_t i = 0; i < count; ++i) {
             const auto &item = frame.items[nonSpatialIndex(i)];
-            if (item.visible && !item.deformedVertices.empty())
-                needed += item.deformedVertices.size_bytes();
+            if (!item.visible || !item.deforms())
+                continue;
+            needed += item.ownVertices() * sizeof(types::Vertex);
+            if (item.skin != nullptr)
+                matrices += item.skinMatrices.size();
+            else
+                copied += item.deformedVertices.size_bytes();
         }
         if (needed == 0)
             return;
-        reserveRing(ring, needed);
-        vk::DeviceSize offset = 0;
-        auto *bytes = static_cast<std::byte *>(ring.mapped);
+        if (needed > ring.capacity) {
+            // This slot's fence has signalled, so its old buffer is idle.
+            const vk::DeviceSize capacity = std::max<vk::DeviceSize>(needed + needed / 2, 64 * 1024);
+            ring.buffer = nullptr;
+            ring.memory = nullptr;
+            auto allocation = util::vulkan::createBuffer(
+                device_, capacity, vk::BufferUsageFlagBits::eVertexBuffer | vk::BufferUsageFlagBits::eStorageBuffer |
+                    vk::BufferUsageFlagBits::eTransferDst, vk::MemoryPropertyFlagBits::eDeviceLocal);
+            ring.memory = std::move(allocation.memory);
+            ring.buffer = std::move(allocation.buffer);
+            ring.capacity = capacity;
+        }
+        const auto reserve = [this](compute::Buffer &buffer, const vk::DeviceSize bytes) {
+            if (bytes > buffer.size())
+                buffer = compute::Buffer{device_, bytes + bytes / 2, compute::Memory::Shared};
+        };
+        reserve(deformedStaging_[frameIndex], copied);
+        reserve(skinMatrices_[frameIndex], matrices * sizeof(glm::mat4));
+        auto *staging = static_cast<std::byte *>(deformedStaging_[frameIndex].mapped());
+        auto *joints = static_cast<glm::mat4 *>(skinMatrices_[frameIndex].mapped());
+        vk::DeviceSize offset = 0, stagingOffset = 0;
+        uint32_t firstMatrix = 0;
         for (std::size_t i = 0; i < count; ++i) {
             const auto index = nonSpatialIndex(i);
             const RenderItem &item = frame.items[index];
-            if (!item.visible || item.deformedVertices.empty())
+            if (!item.visible || !item.deforms())
                 continue;
-            std::memcpy(bytes + offset, item.deformedVertices.data(), item.deformedVertices.size_bytes());
-            // HideUnder marks the skin it cuts away with a negative alpha.
-            if (std::ranges::any_of(item.deformedVertices, [](const types::Vertex &v) { return v.color.a < 0.0f; }))
+            const vk::DeviceSize bytes = item.ownVertices() * sizeof(types::Vertex);
+            bool cut;
+            if (item.skin != nullptr) {
+                std::ranges::copy(item.skinMatrices, joints + firstMatrix);
+                skinDispatches_.push_back({item.skin->key, static_cast<uint32_t>(item.ownVertices()), firstMatrix,
+                                           static_cast<uint32_t>(item.skinMatrices.size()),
+                                           static_cast<uint32_t>(offset / sizeof(float))});
+                firstMatrix += static_cast<uint32_t>(item.skinMatrices.size());
+                cut = !item.skin->hidden.empty();
+            } else {
+                std::memcpy(staging + stagingOffset, item.deformedVertices.data(), bytes);
+                deformedCopies_.push_back({.srcOffset = stagingOffset, .dstOffset = offset, .size = bytes});
+                stagingOffset += bytes;
+                // HideUnder marks the skin it cuts away with a negative alpha.
+                cut = std::ranges::any_of(item.deformedVertices, [](const types::Vertex &v) { return v.color.a < 0.0f; });
+            }
+            if (cut)
                 ring.cutAway.push_back(offset);
             if (indexed) sparse.emplace(index, offset);
             else ring.offsets[index] = offset;
-            offset += item.deformedVertices.size_bytes();
+            offset += bytes;
         }
+    }
+
+    void Renderer::recordSkinning(vk::raii::CommandBuffer &commandBuffer, const uint32_t frameIndex,
+                                  const RenderFrame &frame) {
+        // A skin nobody has named for a while goes; no frame in flight reads it.
+        constexpr uint64_t kKeep = 240;
+        std::erase_if(restingSkins_, [&](const auto &entry) { return entry.second.used + kKeep < frameNumber_; });
+        for (auto &[key, resting] : restingSkins_)
+            if (resting.vertexStaging.valid() && resting.uploaded + maxFramesInFlight < frameNumber_)
+                resting.vertexStaging = {}, resting.influenceStaging = {};
+        if (skinDispatches_.empty() && deformedCopies_.empty())
+            return;
+        const vk::CommandBuffer commands = *commandBuffer;
+        const DeformedVertexRing &ring = deformedRings_[ringNow_];
+        bool uploaded = false;
+        for (const RenderItem &item : frame.items) {
+            if (item.skin == nullptr)
+                continue;
+            RestingSkin &resting = restingSkins_[item.skin->key];
+            resting.used = frameNumber_;
+            if (resting.vertices.valid() || !item.visible)
+                continue;
+            const SkinBind &bind = *item.skin;
+            resting.vertexStaging = compute::Buffer{device_, bind.vertices.size_bytes(), compute::Memory::Shared};
+            resting.influenceStaging = compute::Buffer{device_, bind.influences.size_bytes(), compute::Memory::Shared};
+            resting.vertices = compute::Buffer{device_, bind.vertices.size_bytes(), compute::Memory::Device};
+            resting.influences = compute::Buffer{device_, bind.influences.size_bytes(), compute::Memory::Device};
+            const auto vertices = resting.vertexStaging.view<types::Vertex>();
+            for (std::size_t v = 0; v < bind.vertices.size(); ++v) {
+                types::Vertex vertex = bind.vertices[v];
+                // A negative alpha is skin cut away under a garment (standard.frag).
+                vertex.color = glm::vec4{1.0f, 1.0f, 1.0f, !bind.hidden.empty() && bind.hidden[v] != 0 ? -1.0f : 1.0f};
+                vertices[v] = vertex;
+            }
+            std::memcpy(resting.influenceStaging.mapped(), bind.influences.data(), bind.influences.size_bytes());
+            commandBuffer.copyBuffer(resting.vertexStaging.handle(), resting.vertices.handle(),
+                                vk::BufferCopy{.size = bind.vertices.size_bytes()});
+            commandBuffer.copyBuffer(resting.influenceStaging.handle(), resting.influences.handle(),
+                                vk::BufferCopy{.size = bind.influences.size_bytes()});
+            resting.uploaded = frameNumber_;
+            uploaded = true;
+        }
+        if (!deformedCopies_.empty())
+            commandBuffer.copyBuffer(deformedStaging_[frameIndex].handle(), *ring.buffer, deformedCopies_);
+        if (!skinDispatches_.empty()) {
+            if (skinCompute_ == nullptr)
+                skinCompute_ = std::make_unique<compute::Context>(device_, pipeline_.shaderProvider(), pipeline_.shaderDirectory());
+            skinCompute_->beginFrame(frameIndex);
+            if (uploaded)
+                skinCompute_->barrier(commands, vk::PipelineStageFlagBits::eTransfer, vk::AccessFlagBits::eTransferWrite,
+                                      vk::PipelineStageFlagBits::eComputeShader, vk::AccessFlagBits::eShaderRead);
+            struct Push {
+                uint32_t count, firstMatrix, joints, firstFloat;
+            };
+            const compute::Kernel &skin = skinCompute_->kernel("compute/skin.comp", 4, sizeof(Push));
+            for (const SkinDispatch &one : skinDispatches_) {
+                const RestingSkin &resting = restingSkins_.at(one.key);
+                skinCompute_->dispatch(commands, skin,
+                                       {resting.vertices, resting.influences, skinMatrices_[frameIndex],
+                                        compute::BufferRange{*ring.buffer}},
+                                       Push{one.count, one.firstMatrix, one.joints, one.firstFloat},
+                                       compute::Context::groupsFor(one.count));
+            }
+        }
+        const vk::MemoryBarrier written{.srcAccessMask = vk::AccessFlagBits::eShaderWrite | vk::AccessFlagBits::eTransferWrite,
+                                        .dstAccessMask = vk::AccessFlagBits::eVertexAttributeRead};
+        commandBuffer.pipelineBarrier(vk::PipelineStageFlagBits::eComputeShader | vk::PipelineStageFlagBits::eTransfer,
+                                 vk::PipelineStageFlagBits::eVertexInput, {}, written, {}, {});
     }
 
     void Renderer::recordStains(vk::raii::CommandBuffer &commandBuffer, const uint32_t frameIndex,
@@ -1962,7 +2075,7 @@ namespace york::render {
         if (!revision || prefix < 128) return;
         for (std::size_t i = 0; i < prefix; ++i) {
             const RenderItem &item = frame.items[i];
-            if (!item.stableSpatialBounds || !item.deformedVertices.empty() || item.stainSurface != 0) {
+            if (!item.stableSpatialBounds || item.deforms() || item.stainSurface != 0) {
                 uncached.push_back(i);
                 continue;
             }
@@ -2057,7 +2170,7 @@ namespace york::render {
         // Scenery whose lamp shadow can be kept from frame to frame. Without
         // a spatial revision nothing says when it moves, so nothing is kept.
         bool castsFixedShadow(const RenderFrame &frame, const RenderItem &item) {
-            return frame.spatialRevision != 0 && item.stableSpatialBounds && item.deformedVertices.empty();
+            return frame.spatialRevision != 0 && item.stableSpatialBounds && !item.deforms();
         }
 
         // What moves, as a world sphere. A skinned item's vertices are this
@@ -2065,6 +2178,12 @@ namespace york::render {
         glm::vec4 movingSphere(const VisualAssets &assets, const RenderItem &item) {
             glm::vec3 lo{0.0f}, hi{0.0f};
             float slack = 0.0f;
+            if (item.skin != nullptr) {
+                const glm::mat4 &at = item.worldTransform;
+                return {glm::vec3{at * glm::vec4{glm::vec3{item.skinBounds}, 1.0f}},
+                        item.skinBounds.w * std::max({glm::length(glm::vec3{at[0]}), glm::length(glm::vec3{at[1]}),
+                                                      glm::length(glm::vec3{at[2]})})};
+            }
             if (const auto &vertices = item.deformedVertices; !vertices.empty()) {
                 lo = hi = vertices.front().position;
                 const std::size_t step = std::clamp<std::size_t>(vertices.size() / 256, 1, 32);
@@ -2180,7 +2299,7 @@ namespace york::render {
                 // wall is as near as its near end.
                 const glm::mat4 &world = item.worldTransform;
                 const glm::vec3 local{glm::inverse(world) * glm::vec4{cameraPosition, 1.0f}};
-                const glm::vec3 nearest = item.deformedVertices.empty()
+                const glm::vec3 nearest = !item.deforms()
                     ? glm::vec3{world * glm::vec4{glm::clamp(local, mesh.boundsMin(), mesh.boundsMax()), 1.0f}}
                     : glm::vec3{movingSphere(assets, item)};
                 const float step = std::min(glm::distance(nearest, cameraPosition) * 0.5f, 60000.0f);
@@ -2199,7 +2318,7 @@ namespace york::render {
             if (!item.visible)
                 continue;
             if (casters != Casters::All) {
-                const bool fixed = castsFixedShadow(frame, item) || (transparentPass && !item.deformedVertices.empty());
+                const bool fixed = castsFixedShadow(frame, item) || (transparentPass && item.deforms());
                 if ((casters == Casters::Fixed) != fixed)
                     continue;
             }
@@ -2221,13 +2340,13 @@ namespace york::render {
             const float boundScale = std::max({glm::length(glm::vec3(worldMatrix[0])),
                                                glm::length(glm::vec3(worldMatrix[1])),
                                                glm::length(glm::vec3(worldMatrix[2]))});
-            const glm::vec4 bound = !item.deformedVertices.empty()
+            const glm::vec4 bound = item.deforms()
                 ? movingSphere(assets, item)
                 : glm::vec4{glm::vec3(worldMatrix * glm::vec4((mesh.boundsMin() + mesh.boundsMax()) * 0.5f, 1.0f)),
                             0.5f * glm::length(boundsSize) * boundScale};
             const glm::vec3 boundCenter{bound};
             const float boundRadius = bound.w;
-            const bool bounded = hasBounds || !item.deformedVertices.empty();
+            const bool bounded = hasBounds || item.deforms();
             if (bounded && !sphereInClip(cullViewProj, bound))
                 continue;
 
@@ -2411,7 +2530,7 @@ namespace york::render {
             if (!item.visible || item.motionKey == 0)
                 continue;
             const PartMotion now{item.worldTransform, item.mesh, deformedOffset(frameIndex, index),
-                                 item.deformedVertices.size()};
+                                 item.ownVertices()};
             parts_[item.motionKey] = now;
             const auto found = previousParts_.find(item.motionKey);
             if (!previousPartsViewProj_ || found == previousParts_.end())

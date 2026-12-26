@@ -12,6 +12,7 @@
 
 #include <optional>
 
+#include "compute/context.hxx"
 #include "device.hxx"
 #include "depth_buffer.hxx"
 #include "frame_overlay.hxx"
@@ -389,9 +390,8 @@ namespace york::render {
         // one after instead of standing idle in between.
         static constexpr uint32_t maxFramesInFlight = 2;
 
-        // Host-visible vertex memory for CPU-skinned meshes, one per frame
-        // slot so the CPU never writes what the GPU may still read. Grows to
-        // fit and is kept mapped.
+        // Mapped vertex memory written by the CPU, one per frame slot so it
+        // never writes what the GPU may still read. Grows to fit.
         struct DeformedVertexRing {
             vk::raii::DeviceMemory memory{nullptr};
             vk::raii::Buffer buffer{nullptr};
@@ -405,7 +405,25 @@ namespace york::render {
         static constexpr vk::DeviceSize kNoDeformation = ~vk::DeviceSize{0};
         // A frame reads its own skinned vertices and, for motion, those of the
         // frame before. With the frames in flight that makes one more than them.
+        // They are in the GPU's own memory (every pass reads them again), filled
+        // by recordSkinning: deformed there, or copied from `deformedStaging_`.
         std::array<DeformedVertexRing, maxFramesInFlight + 1> deformedRings_;
+        std::array<compute::Buffer, maxFramesInFlight> deformedStaging_, skinMatrices_;
+        struct RestingSkin {
+            compute::Buffer vertices, influences;
+            // Until they are copied, and while a frame may still read them.
+            compute::Buffer vertexStaging, influenceStaging;
+            uint64_t uploaded{0}, used{0}; // frame numbers
+        };
+        std::unordered_map<uint64_t, RestingSkin> restingSkins_; // by SkinBind::key
+        struct SkinDispatch {
+            uint64_t key{};
+            uint32_t count{}, firstMatrix{}, joints{}, firstFloat{};
+        };
+        std::vector<SkinDispatch> skinDispatches_;
+        std::vector<vk::BufferCopy> deformedCopies_;
+        std::unique_ptr<compute::Context> skinCompute_;
+        void recordSkinning(vk::raii::CommandBuffer &commandBuffer, uint32_t frameIndex, const RenderFrame &frame);
         std::size_t ringNow_{0};
         [[nodiscard]] const DeformedVertexRing &skinned() const { return deformedRings_[ringNow_]; }
         [[nodiscard]] const DeformedVertexRing &skinnedBefore() const {

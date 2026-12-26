@@ -74,6 +74,7 @@ namespace york::compute {
         vk::DeviceSize offset{0};
         vk::DeviceSize range{vk::WholeSize};
         BufferRange(const Buffer &b) : buffer{b.handle()} {} // NOLINT: implicit on purpose
+        explicit BufferRange(const vk::Buffer b) : buffer{b} {}
         BufferRange(const Buffer &b, const vk::DeviceSize offset_, const vk::DeviceSize range_)
             : buffer{b.handle()}, offset{offset_}, range{range_} {}
     };
