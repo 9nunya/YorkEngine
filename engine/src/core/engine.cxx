@@ -2001,6 +2001,12 @@ namespace york::engine {
                     std::cerr << "[graphics] the game cannot keep up: preset " << graphics_->settings().preset << '\n';
                 droppedBefore = dropped;
             }
+            if (graphics_ != nullptr && window_ && visualEngine_) {
+                const auto [width, height] = window_->framebufferSize();
+                if (graphics_->noteGpu(deltaSeconds, visualEngine_->gpuFrameMs(), 1.0e-6 * width * height))
+                    std::cerr << "[graphics] the GPU cannot keep up: Low draws " << graphics_->settings().pixelBudget
+                              << " million pixels" << '\n';
+            }
 
             // The world is now the post-frame-k state; snapshot it for the next
             // iteration's submit (the other slot stays readable for this one).

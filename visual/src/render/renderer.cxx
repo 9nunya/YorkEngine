@@ -243,8 +243,11 @@ namespace york::render {
 
     void Renderer::createGpuTimestamps() {
         gpuTimingEnabled_ = std::getenv("YORK_FRAME_TIMING") != nullptr;
+#if defined(__APPLE__)
+        // A tile GPU pays for every stamp, and nothing here has needed the time.
         if (!gpuTimingEnabled_)
             return;
+#endif
         const auto limits = device_.getPhysicalDevice().getProperties().limits;
         // A device that cannot timestamp (period 0) just skips GPU timing; the
         // CPU-side FrameProfiler still reports.
@@ -253,17 +256,20 @@ namespace york::render {
             gpuTimingEnabled_ = false;
             return;
         }
+        gpuStamps_ = true;
         timestampPeriodNs_ = limits.timestampPeriod;
         vk::QueryPoolCreateInfo info;
         info.queryType = vk::QueryType::eTimestamp;
         info.queryCount = kGpuStages * maxFramesInFlight;
         timestampPool_ = vk::raii::QueryPool{device_.getDevice(), info};
-        gpu_markers::create(device_.getDevice(), timestampPeriodNs_, maxFramesInFlight);
+        if (gpuTimingEnabled_)
+            gpu_markers::create(device_.getDevice(), timestampPeriodNs_, maxFramesInFlight);
     }
 
     void Renderer::writeGpuStage(vk::raii::CommandBuffer &commandBuffer, const uint32_t frameIndex,
                                  const GpuStage stage) {
-        if (!gpuTimingEnabled_)
+        // Only the whole frame is timed unless someone asked for its parts.
+        if (!gpuStamps_ || (!gpuTimingEnabled_ && stage != Begin && stage != End))
             return;
         // Begin marks the top of the frame; every later boundary marks the
         // point where all prior passes have drained, so consecutive deltas are
@@ -274,9 +280,20 @@ namespace york::render {
     }
 
     void Renderer::readGpuTimestamps(const uint32_t frameIndex) {
-        if (!gpuTimingEnabled_ || !gpuStageWritten_[frameIndex])
+        gpuFrameMs_ = 0.0;
+        if (!gpuStamps_ || !gpuStageWritten_[frameIndex])
             return;
         const uint32_t base = frameIndex * kGpuStages;
+        const auto stamp = [&](const GpuStage stage) {
+            const auto [result, value] = timestampPool_.getResult<std::uint64_t>(
+                base + stage, 1, sizeof(std::uint64_t), vk::QueryResultFlagBits::e64);
+            return result == vk::Result::eSuccess ? value : std::uint64_t{0};
+        };
+        const std::uint64_t began = stamp(Begin), ended = stamp(End);
+        if (began != 0 && ended > began)
+            gpuFrameMs_ = static_cast<double>(ended - began) * timestampPeriodNs_ * 1.0e-6;
+        if (!gpuTimingEnabled_)
+            return;
         const auto [result, stamps] = timestampPool_.getResults<std::uint64_t>(
             base, kGpuStages, kGpuStages * sizeof(std::uint64_t), sizeof(std::uint64_t), vk::QueryResultFlagBits::e64);
         if (result != vk::Result::eSuccess)
@@ -889,9 +906,11 @@ namespace york::render {
         // Timestamp queries must be reset on the device before they are
         // written; this slot's range is reset here, read back next time this
         // slot comes round (after its fence).
-        if (gpuTimingEnabled_) {
+        if (gpuStamps_) {
             commandBuffer.resetQueryPool(*timestampPool_, frameIndex * kGpuStages, kGpuStages);
             gpuStageWritten_[frameIndex] = true;
+        }
+        if (gpuTimingEnabled_) {
             gpu_markers::beginSlot(commandBuffer, frameIndex);
         }
         writeGpuStage(commandBuffer, frameIndex, Begin);

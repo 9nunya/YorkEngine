@@ -153,6 +153,8 @@ namespace york::render {
         // fill (terrain + trees), so this scales frame time roughly with the
         // pixel count. YORK_RENDER_SCALE overrides it for tuning.
         void setRenderScale(float scale);
+        // What the GPU took for the last frame it finished (ms); 0 when unknown.
+        [[nodiscard]] double gpuFrameMs() const { return gpuFrameMs_; }
         // Shadow atlas edge; takes effect at initialize() (0 = default).
         // Before initialize() it only records the size; after, it rebuilds the
         // atlas (idling the GPU), so call it from the thread that renders.
@@ -595,6 +597,8 @@ namespace york::render {
         vk::raii::QueryPool timestampPool_{nullptr};
         double timestampPeriodNs_{0.0};
         bool gpuTimingEnabled_{false};
+        bool gpuStamps_{false};
+        double gpuFrameMs_{0.0};
         std::array<bool, maxFramesInFlight> gpuStageWritten_{};
         // The liquid's solver frame each slot recorded (0: none).
         std::array<uint64_t, maxFramesInFlight> liquidFrames_{};

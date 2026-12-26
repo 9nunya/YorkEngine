@@ -163,6 +163,42 @@ namespace york::engine {
         return true;
     }
 
+    bool GraphicsService::noteGpu(const double seconds, const double gpuMs, const double windowMegapixels) {
+        constexpr double kStretch = 3.0, kMostMs = 20.0, kHitch = 0.5;
+        const auto restart = [this] {
+            gpuSeconds_ = gpuTotalMs_ = 0.0;
+            gpuFrames_ = 0;
+        };
+        if (seconds > kHitch || gpuMs <= 0.0) {
+            if (seconds > kHitch)
+                restart();
+            return false;
+        }
+        gpuSeconds_ += seconds;
+        gpuTotalMs_ += gpuMs;
+        ++gpuFrames_;
+        if (gpuSeconds_ < kStretch)
+            return false;
+        gpuSlowStretches_ = gpuTotalMs_ > kMostMs * gpuFrames_ ? gpuSlowStretches_ + 1 : 0;
+        restart();
+        if (gpuSlowStretches_ < 2)
+            return false;
+        gpuSlowStretches_ = 0;
+        const std::scoped_lock lock{mutex_};
+        // A scale of its own was asked for on purpose.
+        if (settings_.preset != "Low" || settings_.renderScale > 0.0f || settings_.pixelBudget <= 0.0f)
+            return false;
+        const double drawn = std::min(static_cast<double>(settings_.pixelBudget), windowMegapixels);
+        const float next = drawn > 0.75 ? 0.7f : 0.5f;
+        if (drawn < next + 0.05)
+            return false;
+        settings_.pixelBudget = detected_.lowBudget = next;
+        if (detected_.preset == "Low")
+            detected_.pixelBudget = next;
+        dirty_ = true;
+        return true;
+    }
+
     void GraphicsService::setDetectedPreset(const Pick &pick) {
         if (const auto preset = presetSettings(pick.preset)) {
             const std::scoped_lock lock{mutex_};
