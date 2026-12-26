@@ -1,8 +1,7 @@
 #version 450
 
 // A length of a liquid thread in the air (FluidDraw::threads): a round body
-// from A to B, as thick at each end as its radius there and thinner between
-// (the neck a stretching thread draws out). One screen rectangle along it;
+// from A to B, as thick at each end as its radius there. One screen rectangle along it;
 // the fragment shader finds the body in it (fluid_thread.frag). A drop on
 // its own is a short one with a thin tail. Joined lengths share their ends,
 // so a stream is one unbroken body however far apart its points are.
@@ -16,7 +15,6 @@ layout(location = 2) in vec4 inParams; // x neck radius (m), y seed
 layout(location = 0) out vec3 vRay;            // view space, z = -1
 layout(location = 1) flat out vec4 vA;         // view space, radius
 layout(location = 2) flat out vec4 vB;
-layout(location = 3) flat out vec2 vNeck;      // neck radius (m), seed
 
 const vec2 kCorners[6] = vec2[](vec2(-1.0, -1.0), vec2(1.0, -1.0), vec2(1.0, 1.0),
                                 vec2(-1.0, -1.0), vec2(1.0, 1.0), vec2(-1.0, 1.0));
@@ -46,6 +44,5 @@ void main() {
     vRay = vec3((ndc + ubo.projection[2].xy) / vec2(ubo.projection[0][0], ubo.projection[1][1]), -1.0);
     vA = vec4(a, inA.w);
     vB = vec4(b, inB.w);
-    vNeck = inParams.xy;
     gl_Position = vec4(ndc, 0.0, 1.0);
 }

@@ -497,28 +497,71 @@ namespace york::engine::fluid {
         std::erase_if(threads_, [](const Thread &thread) { return thread.points.empty() && thread.id == 0; });
     }
 
+    // A strand is one curve through its points, as thick everywhere as the volume
+    // there makes it: drawn point by point it was a string of beads. It narrows
+    // only where it is about to part.
     void Threads::build(std::vector<render::FluidSegment> &out) const {
-        for (const Thread &thread : threads_)
-            for (std::size_t i = 0; i < thread.points.size(); ++i) {
-                const Point &a = thread.points[i];
-                if (a.joined && i + 1 < thread.points.size()) {
-                    const Point &b = thread.points[i + 1];
-                    const float distance = glm::distance(a.position, b.position);
-                    const float ball = 0.5f * (ballRadius(a.volume) + ballRadius(b.volume));
-                    const float strain = std::clamp(distance / std::max(a.snap * ball, 1.0e-6f), 0.0f, 1.0f);
-                    const float neck = std::min(a.shown, b.shown) * std::sqrt(std::max(1.0f - strain * strain * 0.93f, 0.0f));
-                    out.push_back({glm::vec4{a.position, a.shown}, glm::vec4{b.position, b.shown}, glm::vec4{neck, 0.0f, 0.0f, 0.0f}});
+        constexpr int kPieces = 3;
+        std::vector<float> radii, smooth;
+        for (const Thread &thread : threads_) {
+            const std::vector<Point> &points = thread.points;
+            for (std::size_t from = 0; from < points.size();) {
+                std::size_t to = from;
+                while (points[to].joined && to + 1 < points.size()) ++to;
+                if (to == from) {
+                    // On its own: a drop, a little drawn out behind when it is fast.
+                    const Point &a = points[from++];
+                    const float speed = glm::length(a.velocity);
+                    const float tail = std::min(speed * 0.0045f, a.shown * 2.2f);
+                    const glm::vec3 back = speed > 1.0e-3f ? a.velocity / -speed * tail : glm::vec3{0.0f, 1.0e-5f, 0.0f};
+                    const float slim = a.shown * (1.0f - 0.12f * tail / std::max(a.shown * 2.2f, 1.0e-6f));
+                    out.push_back({glm::vec4{a.position, slim}, glm::vec4{a.position + back, slim * 0.42f},
+                                   glm::vec4{slim * 0.72f, 0.0f, 0.0f, 0.0f}});
                     continue;
                 }
-                if (i > 0 && thread.points[i - 1].joined) continue; // drawn as the last end of its thread
-                // On its own: a drop, a little drawn out behind when it is fast.
-                const float speed = glm::length(a.velocity);
-                const float tail = std::min(speed * 0.0045f, a.shown * 2.2f);
-                const glm::vec3 back = speed > 1.0e-3f ? a.velocity / -speed * tail : glm::vec3{0.0f, 1.0e-5f, 0.0f};
-                const float slim = a.shown * (1.0f - 0.12f * tail / std::max(a.shown * 2.2f, 1.0e-6f));
-                out.push_back({glm::vec4{a.position, slim}, glm::vec4{a.position + back, slim * 0.42f},
-                               glm::vec4{slim * 0.72f, 0.0f, 0.0f, 0.0f}});
+                const std::size_t count = to - from + 1;
+                radii.resize(count);
+                for (std::size_t k = 0; k < count; ++k) {
+                    const Point &p = points[from + k];
+                    const float length = 0.5f * ((k > 0 ? glm::distance(p.position, points[from + k - 1].position) : 0.0f) +
+                                                 (k + 1 < count ? glm::distance(p.position, points[from + k + 1].position) : 0.0f));
+                    // Thicker than a round strand of its volume is a ball on a string.
+                    radii[k] = std::min(p.shown, 1.15f * std::sqrt(p.volume / (kPi * std::max(length, 1.0e-6f))));
+                }
+                for (int pass = 0; pass < 2; ++pass) {
+                    smooth = radii;
+                    for (std::size_t k = 0; k < count; ++k)
+                        radii[k] = 0.5f * smooth[k] + 0.25f * (smooth[k > 0 ? k - 1 : 0] + smooth[std::min(k + 1, count - 1)]);
+                }
+                // It runs out to a tip behind and has a small round head, not two blunt ends.
+                radii.front() *= 0.62f;
+                radii.back() *= 0.16f;
+                if (count > 3) radii[count - 2] *= 0.66f;
+                for (std::size_t k = 0; k + 1 < count; ++k) {
+                    const Point &a = points[from + k], &b = points[from + k + 1];
+                    const glm::vec3 before = k > 0 ? points[from + k - 1].position : a.position;
+                    const glm::vec3 after = k + 2 < count ? points[from + k + 2].position : b.position;
+                    const glm::vec3 leave = 0.5f * (b.position - before), arrive = 0.5f * (after - a.position);
+                    const float ball = 0.5f * (ballRadius(a.volume) + ballRadius(b.volume));
+                    const float strain = std::clamp(glm::distance(a.position, b.position) / std::max(a.snap * ball, 1.0e-6f), 0.0f, 1.0f);
+                    const float parting = std::clamp((strain - 0.65f) / 0.35f, 0.0f, 1.0f);
+                    const auto at = [&](const float t) {
+                        const float t2 = t * t, t3 = t2 * t, waist = 4.0f * t * (1.0f - t);
+                        return glm::vec4{a.position * (2.0f * t3 - 3.0f * t2 + 1.0f) + leave * (t3 - 2.0f * t2 + t) +
+                                             b.position * (3.0f * t2 - 2.0f * t3) + arrive * (t3 - t2),
+                                         glm::mix(radii[k], radii[k + 1], t) * (1.0f - 0.7f * parting * parting * waist)};
+                    };
+                    glm::vec4 last = at(0.0f);
+                    for (int piece = 1; piece <= kPieces; ++piece) {
+                        const glm::vec4 next = at(static_cast<float>(piece) / kPieces);
+                        // (A neck no thinner than the ends: the piece is a plain cone.)
+                        out.push_back({last, next, glm::vec4{0.5f * (last.w + next.w), 0.0f, 0.0f, 0.0f}});
+                        last = next;
+                    }
+                }
+                from = to + 1;
             }
+        }
     }
 
     void LandingMarks::add(const glm::vec3 position, const glm::vec3 normal, const glm::vec3 velocity, const float volume) {
