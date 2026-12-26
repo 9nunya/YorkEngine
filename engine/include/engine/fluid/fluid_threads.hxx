@@ -89,8 +89,8 @@ namespace york::engine::fluid {
             float rested{0.0f}; // s it has lain still
             bool alive{true};
             // Not liquid any more, but still where the sheet's outline is drawn
-            // from: torn out of it (Torn) or come down (Landed); Gone, neither.
-            enum class Was : std::uint8_t { Torn, Landed, Gone } was{Was::Torn};
+            // from: torn out of it (Torn) or come down (Landed).
+            enum class Was : std::uint8_t { Torn, Landed } was{Was::Torn};
         };
         struct Curtain {
             std::uint64_t id{0};

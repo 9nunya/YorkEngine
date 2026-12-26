@@ -21,8 +21,9 @@ layout(set = 0, binding = 2) uniform sampler2D skyMap;
 #include "fluid_stain.glsl"
 
 void main() {
-    float noise = stainNoise(vWorld.xz * 90.0 + vWorld.y * vec2(37.0, 61.0));
-    float whole = vNormal.w + (noise - 0.5) * 0.22 * smoothstep(1.0, 0.7, vNormal.w);
+    // It tears raggedly, in long fingers down the way it falls.
+    float noise = 0.6 * stainNoise(vWorld.xz * 60.0 + vWorld.y * vec2(17.0, 23.0)) + 0.4 * stainNoise(vWorld.xz * 150.0 + vWorld.y * vec2(61.0, 47.0));
+    float whole = vNormal.w + (noise - 0.5) * 0.5 * smoothstep(1.0, 0.7, vNormal.w);
     float edge = max(fwidth(whole), 1.0e-4);
     float cover = clamp((whole - 0.5) / edge + 0.5, 0.0, 1.0);
     if (cover <= 0.01)

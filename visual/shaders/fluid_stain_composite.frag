@@ -87,6 +87,11 @@ void main() {
     // On coverage alone: a very thin film's edge may round to 0 in half floats.
     if (cover <= 0.001)
         discard;
+    // A film of a few microns is not seen; drawn, it was a pale blot with the
+    // grid's outline round every small mark.
+    cover *= smoothstep(4.0e-6, 3.0e-5, t);
+    if (cover <= 0.001)
+        discard;
     t = max(t, 1.0e-6);
     float dryness = clamp(film.g / t, 0.0, 1.0);
 
