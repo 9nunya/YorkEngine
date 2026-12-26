@@ -228,7 +228,7 @@ namespace york::engine {
             const StainLook look = stainLookOf(material);
             fluid->marks().step(seconds, material.wallRunSettings().dryTime, material.wallRunSettings().residue > 0.05f && fluid->stainsEnabled());
             if (!fluid->threadsBusy()) continue;
-            fluid->pourThreads(seconds);
+            fluid->pourThreads(seconds, simulation_.gravity());
             fluid->skinRuns().step(seconds, simulation_.gravity(),
                 {look.color, look.residue, look.clot, look.dryRate},
                 [fluid](const glm::vec3 position, const glm::vec3 velocity, const float volume, const float tail) {

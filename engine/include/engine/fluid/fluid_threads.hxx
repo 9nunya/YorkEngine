@@ -43,7 +43,8 @@ namespace york::engine::fluid {
         void drop(glm::vec3 position, glm::vec3 velocity, float volume, float tail = 0.0f);
         // A stream: call every frame with the volume poured since the last
         // call. `id` (from the caller, not 0) keeps it one thread.
-        void pour(std::uint64_t id, glm::vec3 origin, glm::vec3 velocity, float volume, float seconds);
+        void pour(std::uint64_t id, glm::vec3 origin, glm::vec3 velocity, float volume, float seconds,
+                  glm::vec3 gravity);
         // Thrown out at once: ligaments, the faster end of each ahead.
         void splash(glm::vec3 origin, glm::vec3 velocity, float volume, float spread);
         void step(float seconds, glm::vec3 gravity, const Sweep &sweep, std::vector<ThreadLanding> &landings);
@@ -67,7 +68,7 @@ namespace york::engine::fluid {
             std::uint64_t id{0}; // of the stream still pouring into it; 0 none
             float quiet{0.0f};   // s since it last poured
             float owed{0.0f};    // m^3 poured, not yet a point
-            float gap{0.0f};     // m of the stream since its last point
+            float phase{0.0f};   // of its slow sway and thickening
             std::vector<Point> points; // the first to leave first
         };
         [[nodiscard]] float random();

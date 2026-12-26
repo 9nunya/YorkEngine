@@ -59,7 +59,7 @@ namespace york::engine::fluid {
     }
 
     void Threads::pour(const std::uint64_t id, const glm::vec3 origin, const glm::vec3 velocity, const float volume,
-                       const float seconds) {
+                       const float seconds, const glm::vec3 gravity) {
         auto found = std::ranges::find_if(threads_, [id](const Thread &thread) { return thread.id == id; });
         if (found == threads_.end()) {
             threads_.push_back(Thread{});
@@ -76,14 +76,18 @@ namespace york::engine::fluid {
         const int count = std::min(static_cast<int>(thread.owed / std::min(each, kDrip)), 24);
         for (int k = 0; k < count && points_ < kMaxPoints; ++k) {
             const float each_ = std::min(each, kDrip);
-            const float ago = seconds * (static_cast<float>(count - 1 - k) + random() * 0.4f) / static_cast<float>(std::max(count, 1));
-            // Never quite even: it thickens and thins as it runs.
-            const float part = std::min(thread.owed, each_ * (0.75f + 0.5f * random()));
+            const float ago = seconds * static_cast<float>(count - 1 - k) / static_cast<float>(std::max(count, 1));
+            // Never quite even: it thickens, thins and sways as it runs, slowly
+            // enough that neighbouring points agree and it stays one smooth line.
+            thread.phase += 0.45f + 0.35f * random();
+            const float part = std::min(thread.owed, each_ * (1.0f + 0.35f * std::sin(thread.phase)));
             glm::vec3 u{0.0f}, w{0.0f};
             if (speed > 1.0e-3f) across(velocity / speed, u, w);
-            const glm::vec3 sway = (u * (random() - 0.5f) + w * (random() - 0.5f)) * speed * 0.03f;
+            const glm::vec3 sway = (u * std::sin(thread.phase * 0.23f) + w * std::sin(thread.phase * 0.17f + 1.3f)) * speed * 0.012f;
             if (!thread.points.empty() && glm::distance(thread.points.back().position, origin) < 0.05f) thread.points.back().joined = true;
-            thread.points.push_back({origin + velocity * ago, velocity + sway, part, ballRadius(part) * 0.7f, snapLength(), false});
+            // What left earlier in the frame has fallen for that long already;
+            // without it every frame's points would be a step in the stream.
+            thread.points.push_back({origin + velocity * ago + gravity * (0.5f * ago * ago), velocity + sway + gravity * ago, part, ballRadius(part) * 0.7f, snapLength() * 1.5f, false});
             thread.owed -= part;
             ++points_;
         }
@@ -112,7 +116,7 @@ namespace york::engine::fluid {
             Thread thread;
             float weight = 0.0f;
             std::vector<float> weights(static_cast<std::size_t>(count));
-            for (int k = 0; k < count; ++k) weight += weights[static_cast<std::size_t>(k)] = (k == 0 ? 2.2f : 1.0f) * (0.3f + random());
+            for (int k = 0; k < count; ++k) weight += weights[static_cast<std::size_t>(k)] = (k == 0 ? 1.7f : k + 1 == count ? 0.35f : 1.0f) * (0.3f + random());
             for (int k = 0; k < count; ++k) {
                 const float back = static_cast<float>(k) / static_cast<float>(count - 1);
                 const float part = own * weights[static_cast<std::size_t>(k)] / weight;
@@ -189,7 +193,7 @@ namespace york::engine::fluid {
                     if (after) length += 0.5f * glm::distance(points[i].position, points[i + 1].position);
                     has = std::min(ball, std::sqrt(points[i].volume / (kPi * std::max(length, 1.0e-5f))) * 1.12f);
                     // An end bulges: the liquid there is drawn back into it.
-                    if (before != after) has = glm::mix(has, ball, 0.55f);
+                    if (before != after) has = glm::mix(has, ball, 0.25f);
                 }
                 points[i].shown += (has - points[i].shown) * follow;
             }
@@ -275,7 +279,7 @@ namespace york::engine::fluid {
 
     void LandingMarks::build(std::vector<render::FluidStain> &out) const {
         for (const Mark &mark : marks_) {
-            const float film = std::clamp(mark.volume / (kPi * mark.target * mark.target * mark.elongation), 1.2e-4f, 0.0014f);
+            const float film = std::clamp(mark.volume / (kPi * mark.target * mark.target * mark.elongation), 3.5e-4f, 0.0014f);
             out.push_back({glm::vec4{mark.position, mark.radius}, glm::vec4{mark.normal, film * (1.0f - 0.5f * mark.dryness)},
                            glm::vec4{mark.along, mark.elongation}, glm::vec4{mark.seed, mark.dryness, 0.0f, mark.splash}});
         }

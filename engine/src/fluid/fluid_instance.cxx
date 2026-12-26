@@ -188,11 +188,11 @@ namespace york::engine {
         streams_.push_back(std::move(stream));
     }
 
-    void FluidInstance::pourThreads(const float seconds) {
+    void FluidInstance::pourThreads(const float seconds, const glm::vec3 gravity) {
         for (ThinStream &stream : thinStreams_) {
             const float span = std::min(seconds, stream.remaining);
             stream.remaining -= seconds;
-            if (span > 0.0f) threads_.pour(stream.id, stream.origin, stream.velocity, stream.flowRate * span, span);
+            if (span > 0.0f) threads_.pour(stream.id, stream.origin, stream.velocity, stream.flowRate * span, span, gravity);
         }
         std::erase_if(thinStreams_, [](const ThinStream &stream) { return stream.remaining <= 0.0f; });
     }

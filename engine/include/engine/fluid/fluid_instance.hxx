@@ -202,7 +202,7 @@ namespace york::engine {
         [[nodiscard]] fluid::SkinRuns &skinRuns() noexcept { return skinRuns_; }
         [[nodiscard]] fluid::LandingMarks &marks() noexcept { return marks_; }
         // Advances the streams that are threads.
-        void pourThreads(float seconds);
+        void pourThreads(float seconds, glm::vec3 gravity);
         // Drawn or moving without the solver.
         [[nodiscard]] bool threadsBusy() const noexcept {
             return !threads_.empty() || !skinRuns_.empty() || !thinStreams_.empty();
