@@ -10,6 +10,7 @@
 #include "platform/crash_report.hxx"
 #include "render/gpu_markers.hxx"
 #include "render/vulkan_loader.hxx"
+#include "util/logger.hxx"
 
 namespace york::render {
     VisualEngine::VisualEngine(platform::Window &window)
@@ -139,19 +140,30 @@ namespace york::render {
         try {
             renderer_.drawFrame(assets_, frame);
         } catch (const vk::DeviceLostError &) {
-            std::string passes;
-            try {
-                passes = gpu_markers::lastPasses(device_.getQueue());
-            } catch (const std::exception &) {
-            }
-            platform::reportCrash("the driver reset the GPU" + (passes.empty() ? passes : ": it " + passes));
+            reportReset();
             throw;
         }
     }
 
+    void VisualEngine::reportReset() const {
+        std::string passes;
+        try {
+            passes = gpu_markers::lastPasses(device_.getQueue());
+        } catch (const std::exception &) {
+        }
+        platform::reportCrash("the driver reset the GPU" + (passes.empty() ? passes : ": it " + passes));
+    }
+
     void VisualEngine::waitForFrameSlot() const {
-        if (initialized_)
+        if (!initialized_)
+            return;
+        // Where a reset is most often noticed: the frame it ended is waited for here.
+        try {
             renderer_.waitForFrameSlot();
+        } catch (const vk::DeviceLostError &) {
+            reportReset();
+            throw;
+        }
     }
 
     void VisualEngine::stepLiquid(const fluid::LiquidFrame &frame) {
@@ -224,7 +236,13 @@ namespace york::render {
     }
 
     void VisualEngine::waitIdle() const {
-        if (initialized_)
-            device_.drain();
+        if (!initialized_)
+            return;
+        // A lost GPU uses nothing any more. After any other error it still might.
+        try {
+            device_.getDevice().waitIdle();
+        } catch (const vk::DeviceLostError &) {
+            LOG_WARN("the GPU was lost: there is nothing to wait for");
+        }
     }
 }

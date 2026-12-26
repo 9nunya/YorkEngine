@@ -635,7 +635,7 @@ void main() {
     // Skin reflects a little less than most dielectrics (index ~1.4), and its
     // pores and creases hide a good part of that again, until something wet
     // fills them.
-    float wetSkin = skin ? smoothstep(0.5, 0.3, roughness) : 0.0;
+    float wetSkin = skin ? 1.0 - smoothstep(0.3, 0.5, roughness) : 0.0;
     float sheen = skin ? mix(0.8, 1.0, wetSkin) : 1.0;
     vec3 f0 = skin ? vec3(0.028) : mix(vec3(mix(0.04, 0.02, puddle)), baseColor.rgb, metallic);
     // Red light travels furthest under skin before it comes back out, blue

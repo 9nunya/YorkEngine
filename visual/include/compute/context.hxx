@@ -185,6 +185,10 @@ namespace york::compute {
         uint32_t queueFamily_{0};
         std::unordered_map<std::string, std::unique_ptr<Kernel>> kernels_;
         std::array<vk::raii::DescriptorPool, kSlots> pools_{nullptr, nullptr, nullptr};
+        // More for a slot whose own ran out, kept for its later frames.
+        std::array<std::vector<vk::raii::DescriptorPool>, kSlots> morePools_;
+        uint32_t slot_{0};
+        std::size_t moreUsed_{0};
         vk::raii::DescriptorPool immediatePool_{nullptr};
         vk::DescriptorPool active_{};
         vk::raii::CommandPool commandPool_{nullptr};

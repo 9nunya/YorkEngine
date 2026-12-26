@@ -268,7 +268,9 @@ namespace york::render {
         createGraphicsPipeline(true);
         constexpr SolidVariant general{.kind = 99};
         solidPipeline_ = buildGraphicsPipeline(programSpec_, *pipelineLayout_, false, &general);
-        if (programSpec_.shaders.front().name == "standard.vert") {
+        // Only with the engine's own surfaces: another fragment shader may write depth.
+        if (programSpec_.shaders.front().name == "standard.vert" && programSpec_.shaders.size() == 2 &&
+            programSpec_.shaders.back().name == "standard.frag") {
             ShaderProgramSpec depthFirst = programSpec_;
             depthFirst.name = "depth first";
             depthFirst.shaders.erase(depthFirst.shaders.begin() + 1, depthFirst.shaders.end());

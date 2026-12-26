@@ -269,7 +269,15 @@ namespace york::engine {
             for (std::size_t i = 0; i < std::min(count, hiddenCount_.size()); ++i) bind->hidden[i] = hiddenCount_[i] > 0;
         }
         jointReach_.assign(skin_->skeleton->jointCount(), -1.0f);
-        for (std::size_t i = 0; i < count; ++i)
+        rigidLow_ = glm::vec3{std::numeric_limits<float>::max()};
+        rigidHigh_ = glm::vec3{std::numeric_limits<float>::lowest()};
+        for (std::size_t i = 0; i < count; ++i) {
+            const auto &weights = skin_->influences[i].weights;
+            if (weights[0] <= 0.0f && weights[1] <= 0.0f && weights[2] <= 0.0f && weights[3] <= 0.0f) {
+                rigidLow_ = glm::min(rigidLow_, bind->vertices[i].position);
+                rigidHigh_ = glm::max(rigidHigh_, bind->vertices[i].position);
+                continue;
+            }
             for (int slot = 0; slot < 4; ++slot) {
                 const std::size_t joint = skin_->influences[i].joints[slot];
                 if (skin_->influences[i].weights[slot] <= 0.0f || joint >= jointReach_.size()) continue;
@@ -277,6 +285,7 @@ namespace york::engine {
                                       glm::vec4{bind->vertices[i].position, 1.0f}};
                 jointReach_[joint] = std::max(jointReach_[joint], glm::length(local));
             }
+        }
         bind_ = std::move(bind);
     }
 
@@ -291,7 +300,7 @@ namespace york::engine {
             skin_->skeleton->skinMatrices(modelMatrices_, skinMatrices_);
             // A blended vertex lies between where each of its joints would put it, and none
             // of them puts it further from itself than it rests.
-            glm::vec3 lo{std::numeric_limits<float>::max()}, hi{std::numeric_limits<float>::lowest()};
+            glm::vec3 lo = rigidLow_, hi = rigidHigh_;
             for (std::size_t joint = 0; joint < jointReach_.size(); ++joint) {
                 if (jointReach_[joint] < 0.0f) continue;
                 const glm::mat4 &model = modelMatrices_[joint];
