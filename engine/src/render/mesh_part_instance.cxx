@@ -563,6 +563,227 @@ namespace york::engine {
         }
     };
 
+    struct MeshPartInstance::SkinTopology {
+        static constexpr uint32_t kNone = std::numeric_limits<uint32_t>::max();
+        const SkinnedMeshSource *skin{};
+        std::vector<uint32_t> across; // per triangle edge k (corner k to k + 1), the triangle beyond it
+        std::vector<uint32_t> ofVertex; // a triangle each vertex is in
+
+        explicit SkinTopology(const SkinnedMeshSource &source) : skin{&source} {
+            const std::size_t count = source.indices.size() / 3;
+            across.assign(count * 3, kNone);
+            ofVertex.assign(source.vertices.size(), kNone);
+            // Vertices split along UV seams are one place: welded by where they rest.
+            struct Hash {
+                std::size_t operator()(const glm::ivec3 &c) const noexcept {
+                    return static_cast<std::size_t>(c.x) * 73856093u ^ static_cast<std::size_t>(c.y) * 19349663u ^
+                           static_cast<std::size_t>(c.z) * 83492791u;
+                }
+            };
+            std::unordered_map<glm::ivec3, uint32_t, Hash> places;
+            places.reserve(source.vertices.size());
+            std::vector<uint32_t> weld(source.vertices.size());
+            glm::vec3 low{std::numeric_limits<float>::max()}, high{std::numeric_limits<float>::lowest()};
+            for (const types::Vertex &vertex : source.vertices) low = glm::min(low, vertex.position), high = glm::max(high, vertex.position);
+            const float step = std::max(glm::length(high - low), 1.0e-6f) * 2.0e-6f;
+            for (std::size_t i = 0; i < weld.size(); ++i)
+                weld[i] = places.try_emplace(glm::ivec3{glm::round((source.vertices[i].position - low) / step)},
+                                             static_cast<uint32_t>(i)).first->second;
+            std::unordered_map<uint64_t, uint32_t> edges;
+            edges.reserve(count * 3);
+            for (uint32_t t = 0; t < count; ++t)
+                for (uint32_t k = 0; k < 3; ++k) {
+                    ofVertex[source.indices[t * 3 + k]] = t;
+                    const uint32_t a = weld[source.indices[t * 3 + k]], b = weld[source.indices[t * 3 + (k + 1) % 3]];
+                    const uint64_t key = (static_cast<uint64_t>(std::min(a, b)) << 32) | std::max(a, b);
+                    const auto [it, first] = edges.try_emplace(key, t * 3 + k);
+                    if (first) continue;
+                    if (it->second / 3 != t && across[it->second] == kNone) {
+                        across[it->second] = t;
+                        across[t * 3 + k] = it->second / 3;
+                    }
+                }
+        }
+    };
+
+    const MeshPartInstance::SkinTopology &MeshPartInstance::topology() const {
+        if (!topology_ || topology_->skin != skin_.get()) topology_ = std::make_shared<const SkinTopology>(*skin_);
+        return *topology_;
+    }
+
+    void MeshPartInstance::prepareSkinPoints() {
+        if (!skin_) return;
+        adoptPose();
+        updateModelMatrices();
+        skinMatrices_.resize(pose_.size());
+        skin_->skeleton->skinMatrices(modelMatrices_, skinMatrices_);
+    }
+
+    glm::vec3 MeshPartInstance::skinCorner(const uint32_t vertex, glm::vec3 *normal) const {
+        const types::Vertex &rest = skin_->vertices[vertex];
+        glm::vec3 position = rest.position, facing = rest.normal;
+        if (vertex < skin_->influences.size()) {
+            const types::SkinVertex &influence = skin_->influences[vertex];
+            glm::mat4 blend{0.0f};
+            float total = 0.0f;
+            for (int k = 0; k < 4; ++k)
+                if (influence.weights[k] > 0.0f && influence.joints[k] < skinMatrices_.size()) {
+                    blend += skinMatrices_[influence.joints[k]] * influence.weights[k];
+                    total += influence.weights[k];
+                }
+            if (total > 1.0e-4f) {
+                position = glm::vec3{blend * glm::vec4{position, 1.0f}} / total;
+                facing = glm::mat3{blend} * facing;
+            }
+        }
+        const PFrame world = worldPFrame();
+        if (normal != nullptr) *normal = world.rotation * (facing / size());
+        return world.position + world.rotation * (position * size());
+    }
+
+    MeshPartInstance::SkinPlace MeshPartInstance::skinPlace(const SkinPoint &point) const {
+        SkinPlace place;
+        glm::vec3 facing{0.0f};
+        for (int k = 0; k < 3; ++k) {
+            glm::vec3 normal;
+            place.position += skinCorner(skin_->indices[point.triangle * 3 + static_cast<uint32_t>(k)], &normal) * point.weights[k];
+            facing += normal * point.weights[k];
+        }
+        const float length = glm::length(facing);
+        if (length > 1.0e-8f) place.normal = facing / length;
+        return place;
+    }
+
+    std::optional<MeshPartInstance::SkinPoint> MeshPartInstance::skinPointAtVertex(const uint32_t vertex) const {
+        if (!skin_ || vertex >= skin_->vertices.size()) return std::nullopt;
+        const uint32_t triangle = topology().ofVertex[vertex];
+        if (triangle == SkinTopology::kNone) return std::nullopt;
+        // Just inside the triangle: a point on a corner has no edge to leave by.
+        SkinPoint point{triangle, glm::vec3{0.1f}};
+        for (int k = 0; k < 3; ++k)
+            if (skin_->indices[triangle * 3 + static_cast<uint32_t>(k)] == vertex) point.weights[k] = 0.8f;
+        return point;
+    }
+
+    std::optional<MeshPartInstance::SkinPoint> MeshPartInstance::skinPointNear(const uint32_t joint, const glm::vec3 worldPoint,
+                                                                               const float reach) const {
+        if (!skin_ || skin_->indices.empty() || joint >= skinMatrices_.size()) return std::nullopt;
+        if (!woundGrid_ || woundGrid_->scale != size())
+            const_cast<MeshPartInstance *>(this)->woundGrid_ = std::make_shared<const WoundGrid>(*skin_, size());
+        // Where that joint's skin rests: the pose taken back out.
+        const PFrame world = worldPFrame();
+        const glm::vec3 local = (glm::conjugate(world.rotation) * (worldPoint - world.position)) / size();
+        const glm::vec3 at = glm::vec3{glm::inverse(skinMatrices_[joint]) * glm::vec4{local, 1.0f}} * size();
+        std::vector<uint32_t> near;
+        woundGrid_->near(at, reach, near);
+        std::optional<SkinPoint> found;
+        float best = reach * reach;
+        for (const uint32_t triangle : near) {
+            const auto corner = [&](const uint32_t k) { return skin_->vertices[skin_->indices[triangle * 3 + k]].position * size(); };
+            const glm::vec3 a = corner(0), ab = corner(1) - a, ac = corner(2) - a, ap = at - a;
+            // The foot of the perpendicular, kept in the triangle (near enough at its corners).
+            const float d00 = glm::dot(ab, ab), d01 = glm::dot(ab, ac), d11 = glm::dot(ac, ac);
+            const float d20 = glm::dot(ap, ab), d21 = glm::dot(ap, ac), area = d00 * d11 - d01 * d01;
+            if (!(area > 1.0e-16f)) continue;
+            glm::vec3 w;
+            w.y = std::clamp((d11 * d20 - d01 * d21) / area, 0.02f, 0.96f);
+            w.z = std::clamp((d00 * d21 - d01 * d20) / area, 0.02f, 0.96f);
+            w.x = 1.0f - w.y - w.z;
+            if (w.x < 0.02f) {
+                const float scale = 0.98f / (w.y + w.z);
+                w.y *= scale, w.z *= scale, w.x = 0.02f;
+            }
+            const glm::vec3 away = a + ab * w.y + ac * w.z - at;
+            const float distance = glm::dot(away, away);
+            if (distance < best) best = distance, found = SkinPoint{triangle, w};
+        }
+        return found;
+    }
+
+    bool MeshPartInstance::walkSkin(SkinPoint &point, glm::vec3 &direction, const float distance) const {
+        const SkinTopology &mesh = topology();
+        float left = distance;
+        for (int crossings = 0; crossings < 24; ++crossings) {
+            const uint32_t base = point.triangle * 3;
+            const std::array corner{skinCorner(skin_->indices[base], nullptr), skinCorner(skin_->indices[base + 1], nullptr),
+                                    skinCorner(skin_->indices[base + 2], nullptr)};
+            const glm::vec3 ab = corner[1] - corner[0], ac = corner[2] - corner[0];
+            const glm::vec3 cross = glm::cross(ab, ac);
+            const float doubled = glm::length(cross);
+            if (!(doubled > 1.0e-12f)) return false;
+            const glm::vec3 n = cross / doubled;
+            const glm::vec3 flat = direction - n * glm::dot(direction, n);
+            const float along = glm::length(flat);
+            if (along < 1.0e-5f) return false;
+            const glm::vec3 d = flat / along;
+            // How the corner weights change per metre along d.
+            glm::vec3 rate;
+            rate.y = glm::dot(glm::cross(d, ac), n) / doubled;
+            rate.z = glm::dot(glm::cross(ab, d), n) / doubled;
+            rate.x = -rate.y - rate.z;
+            float exit = left;
+            int leaving = -1; // the corner whose weight runs out: the edge facing it is crossed
+            for (int k = 0; k < 3; ++k)
+                if (rate[k] < -1.0e-6f && point.weights[k] / -rate[k] < exit) exit = std::max(point.weights[k] / -rate[k], 0.0f), leaving = k;
+            point.weights += rate * exit;
+            direction = d;
+            if (leaving < 0) return true;
+            left -= exit;
+            const uint32_t next = mesh.across[base + static_cast<uint32_t>((leaving + 1) % 3)];
+            const glm::vec3 at = corner[0] * point.weights.x + corner[1] * point.weights.y + corner[2] * point.weights.z;
+            point.weights = glm::max(point.weights, glm::vec3{1.0e-4f});
+            point.weights /= point.weights.x + point.weights.y + point.weights.z;
+            if (next == SkinTopology::kNone) return false;
+            // The same place in the triangle beyond.
+            const std::array far{skinCorner(skin_->indices[next * 3], nullptr), skinCorner(skin_->indices[next * 3 + 1], nullptr),
+                                 skinCorner(skin_->indices[next * 3 + 2], nullptr)};
+            const glm::vec3 u = far[1] - far[0], v = far[2] - far[0], m = glm::cross(u, v), p = at - far[0];
+            const float size2 = glm::dot(m, m);
+            if (!(size2 > 1.0e-20f)) return false;
+            glm::vec3 w;
+            w.y = glm::dot(glm::cross(p, v), m) / size2;
+            w.z = glm::dot(glm::cross(u, p), m) / size2;
+            w.x = 1.0f - w.y - w.z;
+            w = glm::max(w, glm::vec3{1.0e-4f});
+            const SkinPoint before = point;
+            point = SkinPoint{next, w / (w.x + w.y + w.z)};
+            // A valley between the two: each would send it back to the other.
+            const glm::vec3 over = m / std::sqrt(size2);
+            const glm::vec3 beyond = d - over * glm::dot(d, over);
+            const glm::vec3 inward = (far[0] + far[1] + far[2]) / 3.0f - at;
+            if (glm::dot(beyond, inward) <= 0.0f && glm::dot(beyond, beyond) < 0.05f) {
+                point = before;
+                return false;
+            }
+        }
+        return true;
+    }
+
+    uint32_t MeshPartInstance::trianglePrimitive(const uint32_t triangle) const {
+        uint32_t result = 0;
+        if (skin_)
+            eachPrimitive(*skin_, [&](const uint32_t primitive, const std::size_t first, const std::size_t last) {
+                if (std::size_t{triangle} * 3 >= first && std::size_t{triangle} * 3 < last) result = primitive;
+            });
+        return result;
+    }
+
+    void MeshPartInstance::stainAt(const SkinPoint &point, const float radius, const glm::vec3 color, const float amount,
+                                   const float wetness, const float residue, const float clot, const float dryRate) {
+        if (!skin_ || stainResolution() == 0 || pendingStains_.size() >= kMaxPendingStains || !(radius > 0.0f)) return;
+        const SkinPlace place = skinPlace(point);
+        const PFrame world = worldPFrame();
+        const glm::vec3 local = (glm::conjugate(world.rotation) * (place.position + place.normal * 0.002f - world.position)) / size();
+        const bool wasEmpty = pendingStains_.empty() && !stainClear_;
+        pendingStains_.push_back({.localPoint = local, .radius = radius, .color = color, .amount = std::clamp(amount, 0.0f, 1.0f),
+                                  .wetness = std::clamp(wetness, 0.0f, 1.0f), .residue = residue, .clot = clot, .dryRate = dryRate});
+        if (stainSurface_ == 0) {
+            stainSurface_ = nextStainSurface.fetch_add(1);
+            VisualChanged.fire();
+        }
+        if (wasEmpty) StainsPending.fire();
+    }
+
     uint32_t MeshPartInstance::skinVertexPrimitive(const uint32_t vertex) const {
         uint32_t result = 0;
         if (skin_)

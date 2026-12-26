@@ -191,6 +191,36 @@ namespace york::engine {
         [[nodiscard]] float stainAbsorbency() const noexcept;
         void setStainAbsorbency(float absorbency);
         [[nodiscard]] bool stainAbsorbencyAuthored() const noexcept { return stainAbsorbency_.has_value(); }
+        // ---- Walking on the skin -------------------------------------------
+        // A place on a skinned part's surface: a triangle and where in it.
+        // It stays on the same bit of skin through every pose. Only the
+        // triangle's three vertices are deformed to find it, so this is cheap
+        // however many vertices the mesh has.
+        struct SkinPoint {
+            uint32_t triangle{0};
+            glm::vec3 weights{1.0f, 0.0f, 0.0f}; // of its corners, summing to 1
+        };
+        struct SkinPlace {
+            glm::vec3 position{0.0f}; // World
+            glm::vec3 normal{0.0f, 1.0f, 0.0f};
+        };
+        // Brings the joints up to the pose; once before a batch of the calls below.
+        void prepareSkinPoints();
+        [[nodiscard]] SkinPlace skinPlace(const SkinPoint &point) const;
+        [[nodiscard]] std::optional<SkinPoint> skinPointAtVertex(uint32_t vertex) const;
+        // The nearest point of the skin round `joint` to a World point, within `reach` metres.
+        [[nodiscard]] std::optional<SkinPoint> skinPointNear(uint32_t joint, glm::vec3 worldPoint, float reach) const;
+        // Moves along the surface by `distance` metres in `direction` (World; its
+        // part in the surface counts), over triangle edges and UV seams. False when
+        // it stopped at an edge of the mesh, or where the next triangle would take
+        // it back. `direction` comes back turned into the surface it ended on.
+        bool walkSkin(SkinPoint &point, glm::vec3 &direction, float distance) const;
+        // The mesh's primitive (0-based) a triangle belongs to.
+        [[nodiscard]] uint32_t trianglePrimitive(uint32_t triangle) const;
+        // The same at a point of the skin (see SkinPoint), without looking for it.
+        void stainAt(const SkinPoint &point, float radius, glm::vec3 color, float amount, float wetness,
+                     float residue, float clot, float dryRate);
+
         // What is queued for the next frame.
         [[nodiscard]] std::span<const render::StainImpact> pendingStains() const noexcept { return pendingStains_; }
         [[nodiscard]] bool stainClearPending() const noexcept { return stainClear_; }
@@ -298,6 +328,12 @@ namespace york::engine {
         uint64_t woundSurface_{0};
         struct WoundGrid;
         std::shared_ptr<const WoundGrid> woundGrid_;
+        // Per triangle edge (3 a triangle), the triangle across it; found once per mesh.
+        struct SkinTopology;
+        mutable std::shared_ptr<const SkinTopology> topology_;
+        [[nodiscard]] const SkinTopology &topology() const;
+        // A corner of a triangle as the pose has it, in World.
+        [[nodiscard]] glm::vec3 skinCorner(uint32_t vertex, glm::vec3 *normal) const;
 
         struct Cloth;
         std::unique_ptr<Cloth> cloth_;
