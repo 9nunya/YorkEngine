@@ -256,10 +256,18 @@ namespace york::engine {
                 };
                 physics::QueryFilter filter;
                 filter.includeSensors = false;
-                if (const auto hit = simulation_.rayCast(from, way / length, length, filter)) {
-                    // A rig's bone shapes stand aside for the skin drawn over them.
+                // Past what liquid does not meet: a rig's bone shapes stand aside
+                // for the skin drawn over them.
+                for (int tries = 0; tries < 4; ++tries) {
+                    const auto hit = simulation_.rayCast(from, way / length, length, filter);
+                    if (!hit) break;
                     const PhysicalInstance *part = simulation_.instance(hit->body);
-                    if (part == nullptr || part->fluidCollide()) take(hit->distance / length, hit->normal, {nullptr, 0, hit->body, nullptr});
+                    if (part == nullptr || part->fluidCollide()) {
+                        take(hit->distance / length, hit->normal, {nullptr, 0, hit->body, nullptr});
+                        break;
+                    }
+                    if (part->collisionGroup() != 0) filter.ignoreGroup = part->collisionGroup();
+                    else filter.ignore = hit->body;
                 }
                 for (TerrainInstance *ground : terrains_) {
                     const float half = ground->size() * 0.5f;
