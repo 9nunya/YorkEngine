@@ -28,6 +28,9 @@ namespace york::engine {
         std::vector<glm::vec3> base;      // per vertex: skinned position, model space
         std::vector<glm::vec3> position, previous, target, normal, offset;
         std::vector<glm::vec3> goal, fall, substepGoal; // per-step scratch, kept to avoid reallocating
+        struct Capsule { glm::vec3 from, along; float radius, inverseLength2; };
+        std::vector<ClothCollider> colliders;
+        std::vector<Capsule> capsules, capsulesBefore, capsulesNow; // World: this step's, the last one's, the substep's
         glm::vec3 origin{0.0f};
         glm::vec2 motion{0.0f};
         bool primed{false};
@@ -1210,9 +1213,21 @@ namespace york::engine {
         const auto in = [](const float v, const float lo, const float hi) { return std::isfinite(v) && v >= lo && v <= hi; };
         if (!in(settings.maxDistanceScale, 0.0f, 10.0f) || !in(settings.gravity, -100.0f, 100.0f) ||
             !in(settings.damping, 0.0f, 1.0f) || !in(settings.inertia, 0.0f, 1.0f) || !in(settings.shape, 0.0f, 1.0f) ||
-            !in(settings.stretch, 0.0f, 1.0f) || !in(settings.compression, 0.0f, 1.0f) || settings.iterations < 1 || settings.iterations > 16)
+            !in(settings.stretch, 0.0f, 1.0f) || !in(settings.backstop, 0.0f, 1.0f) || !in(settings.compression, 0.0f, 1.0f) || settings.iterations < 1 || settings.iterations > 16)
             throw std::invalid_argument("invalid cloth settings");
         if (cloth_) cloth_->settings = settings;
+    }
+
+    void MeshPartInstance::setClothColliders(std::vector<ClothCollider> colliders) {
+        if (!cloth_) throw std::invalid_argument("SetClothColliders needs EnableCloth first");
+        for (const ClothCollider &collider : colliders) {
+            const auto finite = [](const glm::vec3 &v) { return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z); };
+            if (collider.joint >= skinMatrices_.size() || !finite(collider.from) || !finite(collider.to) ||
+                !std::isfinite(collider.radius) || collider.radius <= 0.0f)
+                throw std::invalid_argument("invalid cloth collider");
+        }
+        cloth_->colliders = std::move(colliders);
+        cloth_->capsulesBefore.clear();
     }
 
     void MeshPartInstance::resetCloth() {
@@ -1258,6 +1273,7 @@ namespace york::engine {
             c.target = goal;
             std::fill(c.offset.begin(), c.offset.end(), glm::vec3{0.0f});
             c.primed = true;
+            c.capsulesBefore.clear();
             applyCloth();
             return;
         }
@@ -1267,7 +1283,7 @@ namespace york::engine {
             glm::vec3 &x = c.position[p];
             if (reach <= 1.0e-5f) { x = at; return; }
             // Backstop: never inside the skinned surface (the body is under it).
-            const glm::vec3 n = c.normal[p];
+            const glm::vec3 n = c.normal[p] * k.backstop;
             const float inward = std::min(0.004f * scale, reach * 0.3f);
             const float depth = glm::dot(x - at, n);
             if (depth < -inward) x -= n * (depth + inward);
@@ -1275,6 +1291,36 @@ namespace york::engine {
             const float distance2 = glm::dot(d, d);
             if (distance2 > reach * reach)
                 x = at + d * (reach * glm::inversesqrt(distance2));
+        };
+
+        // What it is pushed out of, where the joints have it now. It moves
+        // along with the substeps, or a fast turn would jump past the cloth.
+        c.capsules.clear();
+        for (const ClothCollider &collider : c.colliders) {
+            const PFrame joint = jointWorldPFrame(collider.joint);
+            const glm::vec3 from = joint.transformPoint(collider.from * scale), to = joint.transformPoint(collider.to * scale);
+            c.capsules.push_back({from, to - from, collider.radius * scale, 0.0f});
+        }
+        if (c.capsulesBefore.size() != c.capsules.size()) c.capsulesBefore = c.capsules;
+        const auto capsulesAt = [&](const float t) {
+            c.capsulesNow.resize(c.capsules.size());
+            for (std::size_t i = 0; i < c.capsules.size(); ++i) {
+                const Cloth::Capsule &was = c.capsulesBefore[i], &is = c.capsules[i];
+                const glm::vec3 along = glm::mix(was.along, is.along, t);
+                const float length2 = glm::dot(along, along);
+                c.capsulesNow[i] = {glm::mix(was.from, is.from, t), along, is.radius, length2 > 1.0e-12f ? 1.0f / length2 : 0.0f};
+            }
+        };
+        const auto pushOut = [&](const std::size_t p) {
+            if (c.maxDistance[p] <= 1.0e-4f) return;
+            glm::vec3 &x = c.position[p];
+            for (const Cloth::Capsule &capsule : c.capsulesNow) {
+                const float t = std::clamp(glm::dot(x - capsule.from, capsule.along) * capsule.inverseLength2, 0.0f, 1.0f);
+                const glm::vec3 out = x - (capsule.from + capsule.along * t);
+                const float distance2 = glm::dot(out, out);
+                if (distance2 >= capsule.radius * capsule.radius || distance2 < 1.0e-12f) continue;
+                x += out * (capsule.radius * glm::inversesqrt(distance2) - 1.0f);
+            }
         };
 
         // Gravity, less the gravity the garment's drape already holds: the
@@ -1311,6 +1357,7 @@ namespace york::engine {
             c.substepGoal.resize(count);
             for (int s = 1; s <= substeps; ++s) {
                 const float t0 = static_cast<float>(s - 1) / substeps, t1 = static_cast<float>(s) / substeps;
+                capsulesAt(t1);
                 for (std::size_t p = 0; p < count; ++p) {
                     const glm::vec3 from = glm::mix(c.target[p], goal[p], t0), to = glm::mix(c.target[p], goal[p], t1);
                     c.substepGoal[p] = to;
@@ -1342,12 +1389,15 @@ namespace york::engine {
                         xb -= correction * (1.0f - edge.shareA);
                     }
                     for (std::size_t p = 0; p < count; ++p) limit(p, c.substepGoal[p]);
+                    if (!c.capsulesNow.empty())
+                        for (std::size_t p = 0; p < count; ++p) pushOut(p);
                 }
             }
         } else {
             for (std::size_t p = 0; p < count; ++p) limit(p, goal[p]);
         }
         c.target = goal;
+        c.capsulesBefore = c.capsules;
         float sum = 0.0f, largest = 0.0f;
         std::size_t free = 0;
         for (std::size_t p = 0; p < count; ++p) {

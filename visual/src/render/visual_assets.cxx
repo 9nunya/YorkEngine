@@ -67,11 +67,19 @@ namespace york::render {
 
         // "Skin", "skin_body", "HeadSkin"...: the name is the only mark a
         // glTF material carries that survives cooking.
-        [[nodiscard]] bool isSkinMaterial(const std::string_view name) {
+        [[nodiscard]] bool isNamed(const std::string_view name, const std::string_view word) {
             std::string lower(name);
             std::ranges::transform(lower, lower.begin(),
                                    [](const unsigned char c) { return static_cast<char>(std::tolower(c)); });
-            return lower.find("skin") != std::string::npos;
+            return lower.find(word) != std::string::npos;
+        }
+
+        [[nodiscard]] bool isSkinMaterial(const std::string_view name) { return isNamed(name, "skin"); }
+
+        // Hair is cut out of cards as leaves are, so it is asked for by both:
+        // its name, and a normal map, which holds the way its strands run.
+        [[nodiscard]] bool isHairMaterial(const types::SceneMaterialData &data) {
+            return data.normalMapTextureIndex.has_value() && isNamed(data.name, "hair");
         }
 
         [[nodiscard]] types::FragmentMaterialParams buildMaterialParams(
@@ -98,10 +106,11 @@ namespace york::render {
             params.alphaMode = static_cast<uint32_t>(data.alphaMode);
             params.doubleSided = data.doubleSided ? 1u : 0u;
             // 1 unlit, 2 foliage (transmits light), 3 skin (scatters light
-            // under the surface), 0 plain lit. Skin is any material named so.
+            // under the surface), 5 hair (shines along its strands), 0 plain
+            // lit. Skin and hair are any material named so.
             const bool foliage = data.foliage ||
                                  (data.doubleSided && data.alphaMode == types::MaterialAlphaMode::Mask);
-            params.unlit = data.unlit ? 1u : foliage ? 2u : isSkinMaterial(data.name) ? 3u : 0u;
+            params.unlit = data.unlit ? 1u : isHairMaterial(data) ? 5u : foliage ? 2u : isSkinMaterial(data.name) ? 3u : 0u;
             params.textureTexCoordSets0 = {
                 data.baseColorTexCoord,
                 data.metallicRoughnessTexCoord,

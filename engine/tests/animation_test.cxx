@@ -880,6 +880,25 @@ namespace {
         mesh.stepCloth(1.0f / 60.0f);
         check(near(deformed()[side * side - 1].position, source->vertices[side * side - 1].position, 1.0e-5f),
               "a teleport snaps the cloth onto the pose");
+        // A capsule where the loose rows hang pushes them out in front of it,
+        // further than their max distance; the pinned row stays.
+        mesh.setLocalPFrame(PFrame{});
+        mesh.setClothSettings({.backstop = 0.0f});
+        mesh.setClothColliders({{.joint = 0, .from = {-0.2f, 1.7f, -0.05f}, .to = {0.6f, 1.7f, -0.05f}, .radius = 0.15f}});
+        mesh.resetCloth();
+        stepFor(0.5f);
+        {
+            const auto v = deformed();
+            bool out = true, pinned = true;
+            for (int i = 0; i < side * side; ++i) {
+                const glm::vec2 from{v[i].position.y - 1.7f, v[i].position.z + 0.05f};
+                if (i < side) pinned = pinned && near(v[i].position, source->vertices[i].position, 1.0e-5f);
+                else out = out && glm::length(from) >= 0.149f;
+            }
+            check(out, "free cloth is pushed out of its colliders");
+            check(pinned, "a collider does not move pinned cloth");
+        }
+        mesh.setClothColliders({});
         bool rejected = false;
         try { mesh.setClothSettings({.damping = 2.0f}); } catch (const std::invalid_argument &) { rejected = true; }
         check(rejected, "invalid cloth settings are rejected");

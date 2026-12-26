@@ -528,6 +528,7 @@ namespace york::engine {
             field("Shape", base.shape);
             field("Stretch", base.stretch);
             field("Compression", base.compression);
+            field("Backstop", base.backstop);
             float iterations = static_cast<float>(base.iterations);
             field("Iterations", iterations);
             base.iterations = static_cast<int>(iterations);
@@ -547,6 +548,47 @@ namespace york::engine {
             MeshPartInstance &mesh = requireSkinned(state);
             const auto settings = checkClothSettings(state, 2, mesh.clothSettings());
             guarded(state, [&] { mesh.setClothSettings(settings); });
+            return 0;
+        }
+
+        // { { Joint = "chest", From = Vector3, To = Vector3, Radius = 0.12 }, ... }
+        int meshSetClothColliders(lua_State *state) {
+            MeshPartInstance &mesh = requireSkinned(state);
+            luaL_checktype(state, 2, LUA_TTABLE);
+            const int count = lua_objlen(state, 2);
+            for (int i = 1; i <= count; ++i) {
+                lua_rawgeti(state, 2, i);
+                luaL_checktype(state, -1, LUA_TTABLE);
+                lua_pop(state, 1);
+            }
+            std::vector<MeshPartInstance::ClothCollider> colliders;
+            guarded(state, [&] {
+                for (int i = 1; i <= count; ++i) {
+                    lua_rawgeti(state, 2, i);
+                    MeshPartInstance::ClothCollider collider;
+                    lua_getfield(state, -1, "Joint");
+                    const char *name = lua_tostring(state, -1);
+                    const auto joint = name ? mesh.skin()->skeleton->findJoint(name) : std::nullopt;
+                    if (!joint) throw std::invalid_argument("SetClothColliders: no such Joint");
+                    collider.joint = *joint;
+                    lua_pop(state, 1);
+                    const auto point = [&](const char *key) {
+                        lua_getfield(state, -1, key);
+                        const float *v = lua_tovector(state, -1);
+                        if (!v) throw std::invalid_argument("SetClothColliders: From and To are Vector3s");
+                        const glm::vec3 at{v[0], v[1], v[2]};
+                        lua_pop(state, 1);
+                        return at;
+                    };
+                    collider.from = point("From");
+                    collider.to = point("To");
+                    lua_getfield(state, -1, "Radius");
+                    collider.radius = static_cast<float>(lua_tonumber(state, -1));
+                    lua_pop(state, 2);
+                    colliders.push_back(collider);
+                }
+                mesh.setClothColliders(std::move(colliders));
+            });
             return 0;
         }
 
@@ -937,6 +979,7 @@ namespace york::engine {
             else if (key == "SetHandCurl") lua_pushcfunction(state, meshSetHandCurl, "SetHandCurl");
             else if (key == "EnableCloth") lua_pushcfunction(state, meshEnableCloth, "EnableCloth");
             else if (key == "SetClothSettings") lua_pushcfunction(state, meshSetClothSettings, "SetClothSettings");
+            else if (key == "SetClothColliders") lua_pushcfunction(state, meshSetClothColliders, "SetClothColliders");
             else if (key == "DisableCloth") lua_pushcfunction(state, meshDisableCloth, "DisableCloth");
             else if (key == "ResetCloth") lua_pushcfunction(state, meshResetCloth, "ResetCloth");
             else if (key == "ClothParticles") lua_pushnumber(state, static_cast<double>(mesh->clothParticleCount()));

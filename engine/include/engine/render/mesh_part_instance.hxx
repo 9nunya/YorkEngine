@@ -149,7 +149,21 @@ namespace york::engine {
             float stretch{0.3f};           // 0..1 resistance to edges lengthening (knits give, denim does not)
             float compression{0.25f};     // 0..1 resistance to edges shortening
             int iterations{2};            // constraint passes per substep
+            // How strictly it is kept from sinking inside its own skinned
+            // surface: 1 for a garment (the body is under that), 0 for hair,
+            // whose cards face every way.
+            float backstop{1.0f};
         };
+        // A capsule on a joint (points and radius in metres, in the joint's
+        // frame) that free cloth is pushed out of, past its max distance if
+        // it has to be: long hair on the shoulders and back it hangs over.
+        struct ClothCollider {
+            uint32_t joint{0};
+            glm::vec3 from{0.0f}, to{0.0f};
+            float radius{0.0f};
+        };
+        // Kept while the cloth is on (enableCloth starts without any).
+        void setClothColliders(std::vector<ClothCollider> colliders);
         bool enableCloth(const ClothSettings &settings);
         bool enableCloth() { return enableCloth(ClothSettings{}); }
         void disableCloth();

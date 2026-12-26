@@ -518,6 +518,11 @@ void main() {
     float skinVariance = 0.0;
     vec3 emissive = vec3(0.0);
     bool skin = false;
+    // Hair: its normal map holds which way the strands run over the picture
+    // (cos and sin of twice the angle, so a strand's two directions are one).
+    bool hair = materialKind() == 5u;
+    vec3 strand = vec3(0.0);
+    float strandShade = 0.5;
     if (materialKind() == 4u) {
         // A Terrain's layered ground.
         vec3 groundAlbedo, groundNormal;
@@ -563,7 +568,14 @@ void main() {
 
     // The surface before its fine relief (skin's scattered light sees this).
     smoothN = N;
-    if ((kMaps & 4u) != 0u) {
+    if (hair) {
+        vec2 twice = texture(normalMap, normalUv + shift).xy * 2.0 - 1.0;
+        float angle = 0.5 * atan(twice.y, twice.x + 1.0e-5);
+        strand = normalize(T * cos(angle) + B * sin(angle));
+        // No two strands lie quite alike: the picture's own light and dark
+        // breaks the shine up into them.
+        strandShade = dot(texture(baseColorMap, baseColorUv).rgb, vec3(0.3333));
+    } else if ((kMaps & 4u) != 0u) {
         vec3 tangentNormal = texture(normalMap, normalUv + shift).xyz * 2.0 - 1.0;
         // Pores and creases finer than a pixel average out to a shorter
         // normal: they still scatter the shine (Toksvig).
@@ -649,6 +661,17 @@ void main() {
         skinNg = normalize(mix(N, smoothN, kSkinBlur.g));
         skinNb = normalize(mix(N, smoothN, kSkinBlur.b));
     }
+    // Hair (Kajiya and Kay, with Marschner's two shines): white off the top
+    // of each strand, leaning to its root, and a wider one of the hair's own
+    // colour from inside it, leaning to the tip. Wet, it clings and glistens.
+    vec3 strandFirst = vec3(0.0), strandSecond = vec3(0.0);
+    float wetHair = 0.0;
+    if (hair) {
+        wetHair = 1.0 - smoothstep(0.3, 0.8, roughness);
+        float apart = strandShade - 0.5;
+        strandFirst = normalize(strand + N * (0.10 + apart * 0.6));
+        strandSecond = normalize(strand + N * (-0.14 + apart * 0.6));
+    }
     vec3 directLighting = vec3(0.0);
     bool foliage = materialKind() == 2u;
     // What every light of this pixel shares.
@@ -663,7 +686,7 @@ void main() {
     float sunVisibility = 1.0;
     if (ubo.counts.y != 0u) {
         float facing = dot(N, ubo.lights[ubo.counts.y - 1u].directionRange.xyz);
-        if (facing > 0.0 || foliage || skin)
+        if (facing > 0.0 || foliage || skin || hair)
             sunVisibility = sampleShadow(vWorldPosition, abs(facing), facing < 0.0 ? -N : N);
     }
     // Bits of the lights that can reach this object.
@@ -678,10 +701,10 @@ void main() {
 
         float rawNDotL = dot(N, L);
         float nDotL = max(rawNDotL, 0.0);
-        if (nDotL <= 0.0 && !foliage && !skin)
+        if (nDotL <= 0.0 && !foliage && !skin && !hair)
             continue;
         vec3 radiance = light.colorIntensity.rgb * light.colorIntensity.a * attenuation;
-        if (max(radiance.r, max(radiance.g, radiance.b)) * (foliage || skin ? 1.0 : nDotL) <= faint)
+        if (max(radiance.r, max(radiance.g, radiance.b)) * (foliage || skin || hair ? 1.0 : nDotL) <= faint)
             continue;
         // One shadow lookup serves both the lit face and, for foliage, the
         // light through it. It leans toward the light, off whichever face
@@ -703,6 +726,24 @@ void main() {
             // Light through a leaf is filtered by it twice over: deeper and
             // more saturated than its surface colour.
             directLighting += baseColor.rgb * baseColor.rgb * radiance * transmission * visibility / kPi;
+        }
+        if (hair) {
+            vec3 H = normalize(V + L);
+            // Lit as a head of hair (its surface) and as single strands.
+            float along = dot(strand, L);
+            float round = clamp((rawNDotL + 0.35) / 1.35, 0.0, 1.0);
+            float diffuse = round * mix(1.0, sqrt(max(1.0 - along * along, 0.0)), 0.5);
+            float first = dot(strandFirst, H), second = dot(strandSecond, H);
+            float narrow = mix(44.0, 200.0, wetHair), broad = mix(12.0, 50.0, wetHair);
+            float facingLight = smoothstep(-0.1, 0.35, rawNDotL);
+            float shineFirst = pow(max(1.0 - first * first, 0.0), narrow * 0.5) * mix(0.009, 0.12, wetHair);
+            float shineSecond = pow(max(1.0 - second * second, 0.0), broad * 0.5) * 0.45;
+            // A little comes through it, looking into the light.
+            float through = pow(clamp(dot(V, -L), 0.0, 1.0), 6.0) * 0.25;
+            vec3 lit = baseColor.rgb / kPi * (diffuse + through + shineSecond * facingLight)
+                     + vec3(shineFirst * facingLight * strandShade * strandShade * 2.0);
+            directLighting += lit * radiance * visibility * mix(1.0, occlusion, 0.7);
+            continue;
         }
         if (skin) {
             vec3 nDotLc = vec3(dot(skinNr, L), dot(skinNg, L), dot(skinNb, L));
@@ -783,7 +824,7 @@ void main() {
         // One scalar channel holds the share, so the per-channel F term is
         // taken at its luminance (nearly constant for dielectrics).
         float reflectance = dot(f0 * brdf.x + brdf.y, vec3(0.2126, 0.7152, 0.0722));
-        reflectionShare = max(reflectance, 0.0) * horizon * horizon * (skin ? wetSkin : 1.0); // (dry skin mirrors nothing)
+        reflectionShare = max(reflectance, 0.0) * horizon * horizon * (skin ? wetSkin : hair ? 0.0 : 1.0); // (dry skin mirrors nothing)
     }
     vec3 color = ambient + directLighting + emissive;
     // Linear HDR radiance; exposure and tonemapping happen in the post pass.

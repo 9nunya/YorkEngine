@@ -1172,9 +1172,13 @@ declare extern type MeshPart extends PositionalInstance with
     -- Moves a garment as cloth within the max distance its mesh authors per
     -- vertex (TEXCOORD_1.x metres; 0 = pinned to the bones), never inside
     -- its skinned surface. False when the mesh authors none. Settings:
-    -- MaxDistanceScale, Gravity, Damping, Inertia, Shape, Stretch, Compression, Iterations.
+    -- MaxDistanceScale, Gravity, Damping, Inertia, Shape, Stretch, Compression, Iterations,
+    -- Backstop (1: never inside its own skinned surface; 0 for hair).
     function EnableCloth(self, settings: { [string]: number }?): boolean
     function SetClothSettings(self, settings: { [string]: number }): ()
+    -- Capsules on this mesh's joints (metres, in the joint's frame) that its free
+    -- cloth is pushed out of: long hair on the shoulders it hangs over.
+    function SetClothColliders(self, colliders: { { Joint: string, From: Vector3, To: Vector3, Radius: number } }): ()
     function DisableCloth(self): ()
     -- Snaps the cloth back onto the skinned pose (after a teleport).
     function ResetCloth(self): ()
