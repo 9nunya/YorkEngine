@@ -905,6 +905,10 @@ namespace york::engine::physics {
             next.angularVelocity = entry.body.angularVelocity;
             next.force = entry.body.force;
             next.torque = entry.body.torque;
+            // Handed out only when the solver's static data is made again, which a changed
+            // property does not ask for: lost here, the body is solved with the mass and
+            // place of whichever is first, and a ragdoll flies apart.
+            next.solverIndex = entry.body.solverIndex;
             // The solver's static data holds box slots per body and no filters or masses, so
             // a moving body that stays one, with as many colliders, leaves it as it was.
             if (entry.body.mode == BodyMode::Static || next.mode == BodyMode::Static ||
