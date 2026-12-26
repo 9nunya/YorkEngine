@@ -249,6 +249,18 @@ namespace york::render {
     };
     static_assert(sizeof(FluidStain) == 64);
 
+    // A length of liquid between two points (m, World), `a` and `b`, each with
+    // the liquid's radius there in w. In the air (FluidDraw::threads) params
+    // is x the radius of the neck between them, y a seed 0..1. On a surface
+    // (FluidDraw::trails) w is half the width, and params x, y the film's depth
+    // at a and at b (m), z 0 fresh .. 1 dry, w how far along the trail a is (m).
+    struct FluidSegment {
+        glm::vec4 a{0.0f};
+        glm::vec4 b{0.0f};
+        glm::vec4 params{0.0f};
+    };
+    static_assert(sizeof(FluidSegment) == 48);
+
     // A body of liquid drawn as one continuous surface (screen-space fluid:
     // the particles are splatted as ellipsoids, their depth smoothed into a
     // surface and shaded as a liquid). The look is physical, so any liquid
@@ -299,6 +311,8 @@ namespace york::render {
         static constexpr int32_t kCpu = -1;
         std::span<const FluidParticle> particles;
         std::span<const FluidStain> stains;
+        std::span<const FluidSegment> threads; // in the air
+        std::span<const FluidSegment> trails;  // over surfaces
         int32_t run{kCpu};
         float radius{0.0f};
         float radiusScale{1.0f};
