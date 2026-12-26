@@ -251,6 +251,7 @@ namespace york::engine {
         std::vector<std::vector<render::FluidStain>> stainStore_;
         std::vector<std::vector<render::FluidSegment>> threadStore_;
         std::vector<std::vector<render::FluidSegment>> trailStore_;
+        std::vector<std::vector<render::FluidSheetVertex>> sheetStore_;
         // Frames a slot is kept after liquid was put on the surface for it by
         // hand: until the layer has reported it.
         std::array<int, ::york::fluid::MpmSolver::kMaxMaterials> justDrained_{};

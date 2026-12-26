@@ -335,6 +335,8 @@ namespace york::render {
             {ShaderStage::Fragment, "fluid_filter.frag"},
             {ShaderStage::Fragment, "fluid_composite.frag"},
             {ShaderStage::Fragment, "fluid_sprite.frag"},
+            {ShaderStage::Vertex, "fluid_sheet.vert"},
+            {ShaderStage::Fragment, "fluid_sheet.frag"},
             {ShaderStage::Vertex, "fluid_thread.vert"},
             {ShaderStage::Fragment, "fluid_thread.frag"},
             {ShaderStage::Vertex, "fluid_trail.vert"},

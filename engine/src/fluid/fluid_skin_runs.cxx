@@ -106,7 +106,7 @@ namespace york::engine::fluid {
                 const float along = run.places.empty() ? 0.0f : run.places.back().along + kPlaceGap;
                 // It starts as wide as the wound lets it and settles.
                 const float wide = kWidth * run.size * (0.6f + 0.35f * random(run.seed) + 0.5f * std::pow(random(run.seed), 4.0f)) *
-                                   (along < 0.02f ? 1.25f : 1.0f) * (0.75f + 0.25f * std::min(run.volume / (kFlows * 2.0f), 2.0f));
+                                   (along < 0.02f ? 1.25f : 1.0f) * std::clamp(0.7f * std::sqrt(run.volume / kFlows), 0.8f, 3.2f);
                 run.places.push_back({run.head, at.position, at.normal, wide, kFilm, along});
                 run.mesh->stainAt(run.head, wide * 2.1f, look.color, 0.35f, 0.8f, look.residue, look.clot, look.dryRate);
             };

@@ -632,6 +632,22 @@ namespace york::engine {
             return 0;
         }
 
+        // fluid:Pour(a, b, velocity, flowRate, seconds): a sheet along a line.
+        static int fluidPour(lua_State *state) {
+            FluidInstance &fluid = requireFluid(state);
+            const glm::vec3 a = checkVector(state, 2);
+            const glm::vec3 b = checkVector(state, 3);
+            const glm::vec3 velocity = checkVector(state, 4);
+            const float flowRate = checkFinite(state, 5);
+            const float seconds = checkFinite(state, 6);
+            try {
+                fluid.pour(a, b, velocity, flowRate, seconds);
+            } catch (const std::invalid_argument &error) {
+                luaL_error(state, "%s", error.what());
+            }
+            return 0;
+        }
+
         // fluid:Bleed(mesh, vertex, volume) -> boolean: let out on the skin.
         static int fluidBleed(lua_State *state) {
             FluidInstance &fluid = requireFluid(state);
@@ -684,6 +700,7 @@ namespace york::engine {
                 if (key == "EmitStream") { pushMethod(state, fluidEmitStream, "EmitStream"); return true; }
                 if (key == "EmitBox") { pushMethod(state, fluidEmitBox, "EmitBox"); return true; }
                 if (key == "Splash") { pushMethod(state, fluidSplash, "Splash"); return true; }
+                if (key == "Pour") { pushMethod(state, fluidPour, "Pour"); return true; }
                 if (key == "Bleed") { pushMethod(state, fluidBleed, "Bleed"); return true; }
                 if (key == "EmitSpray") { pushMethod(state, fluidEmitSpray, "EmitSpray"); return true; }
                 if (key == "GetSprayCount") { pushMethod(state, fluidGetSprayCount, "GetSprayCount"); return true; }

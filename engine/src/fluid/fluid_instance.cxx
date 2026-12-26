@@ -152,7 +152,7 @@ namespace york::engine {
         const FluidMaterialInstance *made = effectiveMaterial();
         if (threadsOn_ && radius <= kThinStream && (made == nullptr || made->elasticity() <= 0.0f)) {
             const float most = std::numbers::pi_v<float> * radius * radius * speed;
-            thinStreams_.push_back({++streamId_, origin, velocity, std::min(flowRate, most), duration});
+            thinStreams_.push_back({++streamId_, origin, velocity, std::min(flowRate, most), duration, std::nullopt});
             return;
         }
         const glm::vec3 axis = velocity / speed;
@@ -192,9 +192,18 @@ namespace york::engine {
         for (ThinStream &stream : thinStreams_) {
             const float span = std::min(seconds, stream.remaining);
             stream.remaining -= seconds;
-            if (span > 0.0f) threads_.pour(stream.id, stream.origin, stream.velocity, stream.flowRate * span, span, gravity);
+            if (span > 0.0f && stream.far)
+                threads_.sheet(stream.id, stream.origin, *stream.far, stream.velocity, stream.flowRate * span, span, gravity);
+            else if (span > 0.0f) threads_.pour(stream.id, stream.origin, stream.velocity, stream.flowRate * span, span, gravity);
         }
         std::erase_if(thinStreams_, [](const ThinStream &stream) { return stream.remaining <= 0.0f; });
+    }
+
+    void FluidInstance::pour(const glm::vec3 a, const glm::vec3 b, const glm::vec3 velocity, const float flowRate, const float seconds) {
+        if (!finite(a) || !finite(b) || !finite(velocity)) throw std::invalid_argument("Pour needs a finite line and velocity");
+        if (!std::isfinite(flowRate) || flowRate < 0.0f || !std::isfinite(seconds) || seconds < 0.0f)
+            throw std::invalid_argument("Pour needs a flow rate and a duration of 0 or more");
+        if (flowRate > 0.0f && seconds > 0.0f) thinStreams_.push_back({++streamId_, a, velocity, flowRate, seconds, b});
     }
 
     void FluidInstance::splash(const glm::vec3 origin, const glm::vec3 velocity, const float volume, const float spread) {

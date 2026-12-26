@@ -362,12 +362,38 @@ namespace york::render {
             .vertexAttributeDescriptionCount = static_cast<uint32_t>(kSegmentAttributes.size()),
             .pVertexAttributeDescriptions = kSegmentAttributes.data(),
         };
+        constexpr vk::VertexInputBindingDescription kSheetBinding{
+            .binding = 0, .stride = sizeof(FluidSheetVertex), .inputRate = vk::VertexInputRate::eVertex,
+        };
+        constexpr std::array kSheetAttributes{
+            vk::VertexInputAttributeDescription{.location = 0, .binding = 0, .format = vk::Format::eR32G32B32A32Sfloat,
+                                                .offset = offsetof(FluidSheetVertex, position)},
+            vk::VertexInputAttributeDescription{.location = 1, .binding = 0, .format = vk::Format::eR32G32B32A32Sfloat,
+                                                .offset = offsetof(FluidSheetVertex, normal)},
+        };
+        constexpr vk::PipelineVertexInputStateCreateInfo kSheetInput{
+            .vertexBindingDescriptionCount = 1, .pVertexBindingDescriptions = &kSheetBinding,
+            .vertexAttributeDescriptionCount = static_cast<uint32_t>(kSheetAttributes.size()),
+            .pVertexAttributeDescriptions = kSheetAttributes.data(),
+        };
     }
 
     void FluidRenderer::uploadSegments(Slot &slot, const RenderFrame &frame) const {
         if (slot.segmentsUploaded)
             return;
         slot.segmentsUploaded = true;
+        std::size_t corners = 0;
+        for (const FluidDraw &fluid : frame.fluids)
+            corners += fluid.sheets.size();
+        if (corners > 0) {
+            reserve(slot.sheets, corners * sizeof(FluidSheetVertex), vk::BufferUsageFlagBits::eVertexBuffer);
+            auto *to = static_cast<std::byte *>(slot.sheets.mapped);
+            for (const FluidDraw &fluid : frame.fluids) {
+                if (!fluid.sheets.empty())
+                    std::memcpy(to, fluid.sheets.data(), fluid.sheets.size_bytes());
+                to += fluid.sheets.size_bytes();
+            }
+        }
         std::size_t total = 0;
         for (const FluidDraw &fluid : frame.fluids)
             total += fluid.threads.size() + fluid.trails.size();
@@ -465,7 +491,7 @@ namespace york::render {
     vk::raii::Pipeline FluidRenderer::buildParticles(const char *vertex, const char *fragment, const vk::Format color,
                                                      const vk::Format depth, const bool additive,
                                                      const vk::raii::PipelineLayout &layout,
-                                                     const bool segments) const {
+                                                     const bool segments, const bool sheets) const {
         const std::array stages{
             vk::PipelineShaderStageCreateInfo{
                 .stage = vk::ShaderStageFlagBits::eVertex, .module = pipeline_.shaderModule(vertex), .pName = "main",
@@ -495,7 +521,7 @@ namespace york::render {
             .depthTestEnable = depthTest, .depthWriteEnable = depthTest, .depthCompareOp = vk::CompareOp::eLess,
         };
         vk::PipelineColorBlendAttachmentState blend = blendState(additive);
-        if (segments) {
+        if (segments || sheets) {
             // Threads: their outline is antialiased into what is behind.
             blend.blendEnable = true;
             blend.srcColorBlendFactor = vk::BlendFactor::eSrcAlpha;
@@ -521,7 +547,7 @@ namespace york::render {
         createInfo.pNext = &rendering;
         createInfo.stageCount = static_cast<uint32_t>(stages.size());
         createInfo.pStages = stages.data();
-        createInfo.pVertexInputState = segments ? &kSegmentInput : &vertexInput;
+        createInfo.pVertexInputState = sheets ? &kSheetInput : segments ? &kSegmentInput : &vertexInput;
         createInfo.pInputAssemblyState = &inputAssembly;
         createInfo.pViewportState = &viewportState;
         createInfo.pRasterizationState = &rasterization;
@@ -606,6 +632,8 @@ namespace york::render {
         compositePipeline_ = buildFullscreen("fluid_composite.frag", kSceneFormat, spriteLayout_, sceneDepth);
         spritePipeline_ = buildParticles("fluid_particle.vert", "fluid_sprite.frag", kSceneFormat, sceneDepth, false,
                                          spriteLayout_);
+        sheetPipeline_ = buildParticles("fluid_sheet.vert", "fluid_sheet.frag", kSceneFormat, sceneDepth, false,
+                                        spriteLayout_, false, true);
         threadPipeline_ = buildParticles("fluid_thread.vert", "fluid_thread.frag", kSceneFormat, sceneDepth, false,
                                          spriteLayout_, true);
         sprayPipeline_ = buildParticles("fluid_spray.vert", "fluid_spray.frag", kSceneFormat, sceneDepth, false,
@@ -1119,7 +1147,7 @@ namespace york::render {
             Slot &slot;
             ~Done() { slot.prepared = false; }
         } done{slots_[slotIndex % kSlots]};
-        const bool threads = std::ranges::any_of(frame.fluids, [](const FluidDraw &fluid) { return !fluid.threads.empty(); });
+        const bool threads = std::ranges::any_of(frame.fluids, [](const FluidDraw &fluid) { return !fluid.threads.empty() || !fluid.sheets.empty(); });
         if ((!done.slot.uploaded && !threads) || extent.width == 0 || extent.height == 0)
             return;
         Slot &slot = prepare(slotIndex, extent, depthView, skyMap, skySampler);
@@ -1377,16 +1405,22 @@ namespace york::render {
         }
         // 7. Threads, over whatever liquid they fly from or fall into.
         uint32_t threadFirst = 0;
+        uint32_t sheetFirst = 0;
         for (const FluidDraw &fluid : frame.fluids) {
             const uint32_t thisFirst = threadFirst;
             const auto count = static_cast<uint32_t>(fluid.threads.size());
             threadFirst += count;
-            if (count == 0)
+            const uint32_t thisSheet = sheetFirst;
+            const auto corners = static_cast<uint32_t>(fluid.sheets.size());
+            sheetFirst += corners;
+            if (count == 0 && corners == 0)
                 continue;
             ScreenCoverage coverage{viewProjection};
             for (const FluidSegment &thread : fluid.threads)
                 coverage.add(0.5f * glm::vec3{thread.a + thread.b},
                              0.5f * glm::distance(glm::vec3{thread.a}, glm::vec3{thread.b}) + 1.2f * std::max(thread.a.w, thread.b.w));
+            for (const FluidSheetVertex &corner : fluid.sheets)
+                coverage.add(glm::vec3{corner.position}, 0.004f);
             const auto found = coverage.rect(extent);
             if (!found)
                 continue;
@@ -1413,12 +1447,19 @@ namespace york::render {
             commandBuffer.beginRendering(info);
             sceneViewport(commandBuffer, extent, onScreen);
             // (Set 1, the drops, is not read by a thread.)
-            commandBuffer.bindPipeline(vk::PipelineBindPoint::eGraphics, *threadPipeline_);
+            commandBuffer.bindPipeline(vk::PipelineBindPoint::eGraphics, corners > 0 ? *sheetPipeline_ : *threadPipeline_);
             commandBuffer.bindDescriptorSets(vk::PipelineBindPoint::eGraphics, *spriteLayout_, 0, frameSet, {});
             commandBuffer.bindDescriptorSets(vk::PipelineBindPoint::eGraphics, *spriteLayout_, 2, *slot.compositeSet, {});
             commandBuffer.pushConstants<LiquidConstants>(*spriteLayout_, both, 0, constantsOf(fluid, 0.0015f, copyArea));
-            commandBuffer.bindVertexBuffers(0, *slot.segments.buffer, vk::DeviceSize{0});
-            commandBuffer.draw(6, count, 0, thisFirst);
+            if (corners > 0) {
+                commandBuffer.bindVertexBuffers(0, *slot.sheets.buffer, vk::DeviceSize{0});
+                commandBuffer.draw(corners, 1, thisSheet, 0);
+                commandBuffer.bindPipeline(vk::PipelineBindPoint::eGraphics, *threadPipeline_);
+            }
+            if (count > 0) {
+                commandBuffer.bindVertexBuffers(0, *slot.segments.buffer, vk::DeviceSize{0});
+                commandBuffer.draw(6, count, 0, thisFirst);
+            }
             commandBuffer.endRendering();
             depthBarrier(commandBuffer, depthImage, false);
         }

@@ -26,6 +26,7 @@ namespace york::engine::fluid {
         glm::vec3 position{0.0f};
         glm::vec3 normal{0.0f, 1.0f, 0.0f};
         std::uint64_t what{0}; // the caller's own
+        bool takes{false}; // it takes all that reaches it (a skin, which runs it down itself)
     };
     struct ThreadLanding {
         ThreadHit hit;
@@ -46,11 +47,16 @@ namespace york::engine::fluid {
         void pour(std::uint64_t id, glm::vec3 origin, glm::vec3 velocity, float volume, float seconds,
                   glm::vec3 gravity);
         // Thrown out at once: ligaments, the faster end of each ahead.
+        // A sheet: `volume` let out this frame all along the line from `a` to
+        // `b`. It slides over what it lands on, leaves it where that turns
+        // under, and falls as a curtain that narrows, tears and ends as threads.
+        void sheet(std::uint64_t id, glm::vec3 a, glm::vec3 b, glm::vec3 velocity, float volume, float seconds, glm::vec3 gravity);
+        void buildSheets(std::vector<render::FluidSheetVertex> &out) const;
         void splash(glm::vec3 origin, glm::vec3 velocity, float volume, float spread);
         void step(float seconds, glm::vec3 gravity, const Sweep &sweep, std::vector<ThreadLanding> &landings);
-        void clear() { threads_.clear(); points_ = 0; }
+        void clear() { threads_.clear(); curtains_.clear(); points_ = 0; }
 
-        [[nodiscard]] bool empty() const noexcept { return threads_.empty(); }
+        [[nodiscard]] bool empty() const noexcept { return threads_.empty() && curtains_.empty(); }
         [[nodiscard]] std::size_t points() const noexcept { return points_; }
         [[nodiscard]] double volume() const noexcept;
         void build(std::vector<render::FluidSegment> &out) const;
@@ -74,6 +80,27 @@ namespace york::engine::fluid {
         [[nodiscard]] float random();
         [[nodiscard]] float snapLength();
 
+        struct Knot {
+            glm::vec3 position{0.0f}, velocity{0.0f};
+            glm::vec3 surface{0.0f}; // the normal of what it slides on; 0 in the air
+            float volume{0.0f};
+            float depth{0.0f}; // m of liquid here
+            float tear{0.0f};  // the depth at which it parts
+            float rested{0.0f}; // s it has lain still
+            bool alive{true};
+            // Not liquid any more, but still where the sheet's outline is drawn
+            // from: torn out of it (Torn) or come down (Landed); Gone, neither.
+            enum class Was : std::uint8_t { Torn, Landed, Gone } was{Was::Torn};
+        };
+        struct Curtain {
+            std::uint64_t id{0};
+            float quiet{0.0f}, owed{0.0f}, phase{0.0f};
+            std::size_t columns{0};
+            std::vector<float> weak; // per column, 0 holds .. 1 parts early: what is left is strands
+            std::vector<std::vector<Knot>> rows; // the first to leave first
+        };
+        void stepCurtains(float seconds, float dt, int steps, glm::vec3 gravity, const Sweep &sweep, std::vector<ThreadLanding> &landings);
+        std::vector<Curtain> curtains_;
         std::vector<Thread> threads_;
         std::size_t points_{0};
         std::uint32_t seed_{0x6d2b79f5u};

@@ -2671,6 +2671,10 @@ namespace york::engine {
         std::size_t segmentTotal = 0;
         for (const render::FluidDraw &fluid : frameFluids_)
             segmentTotal += fluid.threads.size() + fluid.trails.size();
+        std::size_t cornerTotal = 0;
+        for (const render::FluidDraw &fluid : frameFluids_) cornerTotal += fluid.sheets.size();
+        snapshot.sheetStore.clear();
+        snapshot.sheetStore.reserve(cornerTotal);
         snapshot.segmentStore.clear();
         snapshot.segmentStore.reserve(segmentTotal);
         const auto keepSegments = [&snapshot](const std::span<const render::FluidSegment> segments) {
@@ -2687,6 +2691,9 @@ namespace york::engine {
                                                                fluid.stains.size());
             fluid.threads = keepSegments(fluid.threads);
             fluid.trails = keepSegments(fluid.trails);
+            const std::size_t cornerOffset = snapshot.sheetStore.size();
+            snapshot.sheetStore.insert(snapshot.sheetStore.end(), fluid.sheets.begin(), fluid.sheets.end());
+            fluid.sheets = std::span<const render::FluidSheetVertex>(snapshot.sheetStore.data() + cornerOffset, fluid.sheets.size());
             snapshot.fluids.push_back(fluid);
         }
 

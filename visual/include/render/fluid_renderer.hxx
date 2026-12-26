@@ -152,6 +152,7 @@ namespace york::render {
             compute::Buffer ellipsoids; // FluidEllipsoid per drop (the pre-pass writes it)
             std::unique_ptr<FluidAnisotropy> anisotropy;
             Buffer stains;
+            Buffer sheets;
             Buffer segments; // every liquid's threads in turn, then every liquid's trails
             vk::raii::DescriptorSet particleSet{nullptr};
             vk::raii::DescriptorSet sceneDepthSet{nullptr};
@@ -227,7 +228,8 @@ namespace york::render {
         void createPipelines();
         [[nodiscard]] vk::raii::Pipeline buildParticles(const char *vertex, const char *fragment, vk::Format color,
                                                         vk::Format depth, bool additive,
-                                                        const vk::raii::PipelineLayout &layout, bool segments = false) const;
+                                                        const vk::raii::PipelineLayout &layout, bool segments = false,
+                                                        bool sheets = false) const;
         [[nodiscard]] vk::raii::Pipeline buildFullscreen(const char *fragment, vk::Format format,
                                                          const vk::raii::PipelineLayout &layout,
                                                          vk::Format depth = vk::Format::eUndefined,
@@ -271,6 +273,7 @@ namespace york::render {
         vk::raii::Pipeline stainPipeline_{nullptr};
         vk::raii::Pipeline trailPipeline_{nullptr};
         vk::raii::Pipeline threadPipeline_{nullptr};
+        vk::raii::Pipeline sheetPipeline_{nullptr};
         vk::raii::Pipeline stainCompositePipeline_{nullptr};
         vk::raii::Pipeline poolPipeline_{nullptr};
         vk::raii::Pipeline opaquePipeline_{nullptr};

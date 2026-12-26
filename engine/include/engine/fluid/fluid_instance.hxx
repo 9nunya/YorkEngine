@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <string>
 #include <utility>
+#include <optional>
 #include <vector>
 
 #include <glm/glm.hpp>
@@ -114,6 +115,10 @@ namespace york::engine {
         // radians of `velocity`: ligaments that stretch, part and gather into
         // drops, as liquid struck out of something does.
         void splash(glm::vec3 origin, glm::vec3 velocity, float volume, float spread);
+        // A wide thin flow: `flowRate` m^3/s for `seconds`, let out all along the
+        // line from `a` to `b` at `velocity`. A sheet: it slides over curved
+        // surfaces, falls off them as a curtain, narrows and tears into threads.
+        void pour(glm::vec3 a, glm::vec3 b, glm::vec3 velocity, float flowRate, float seconds);
         // `volume` m^3 let out on a skinned MeshPart's surface at `vertex`: it
         // runs down the skin from there, follows the pose, leaves a trail, and
         // drips where it can go no lower. Call it every frame a wound bleeds.
@@ -241,6 +246,7 @@ namespace york::engine {
             std::uint64_t id{0};
             glm::vec3 origin{0.0f}, velocity{0.0f};
             float flowRate{0.0f}, remaining{0.0f};
+            std::optional<glm::vec3> far; // a sheet's other end
         };
         std::vector<ThinStream> thinStreams_;
         std::uint64_t streamId_{0};

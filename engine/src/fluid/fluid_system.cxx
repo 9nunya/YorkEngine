@@ -251,7 +251,7 @@ namespace york::engine {
                 std::optional<fluid::ThreadHit> best;
                 const auto take = [&](const float share, const glm::vec3 normal, const Struck &what) {
                     if (best && best->share <= share) return;
-                    best = fluid::ThreadHit{share, from + way * share, normal, struck.size()};
+                    best = fluid::ThreadHit{share, from + way * share, normal, struck.size(), what.skin != nullptr};
                     struck.push_back(what);
                 };
                 physics::QueryFilter filter;
@@ -1129,6 +1129,7 @@ namespace york::engine {
         stainStore_.resize(drawn);
         threadStore_.resize(drawn);
         trailStore_.resize(drawn);
+        sheetStore_.resize(drawn);
         std::size_t index = 0;
         for (FluidInstance *fluid : fluids_) {
             const std::optional<uint32_t> slot = slotOf(*fluid);
@@ -1137,7 +1138,10 @@ namespace york::engine {
             std::vector<render::FluidSegment> &trails = trailStore_[index];
             threads.clear();
             trails.clear();
+            std::vector<render::FluidSheetVertex> &sheets = sheetStore_[index];
+            sheets.clear();
             fluid->threads().build(threads);
+            fluid->threads().buildSheets(sheets);
             fluid->skinRuns().build(trails, threads);
             // Its wall runs, drawn as decals.
             std::vector<render::FluidStain> &stains = stainStore_[index++];
@@ -1161,6 +1165,7 @@ namespace york::engine {
             draw.stains = stains;
             draw.threads = threads;
             draw.trails = trails;
+            draw.sheets = sheets;
             draw.run = slot ? static_cast<int32_t>(*slot) : render::FluidDraw::kCpu;
             draw.radius = fluid->particleSize();
             draw.radiusScale = fluid->particleSize() / kNaturalRadius;

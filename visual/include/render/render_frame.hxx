@@ -261,6 +261,13 @@ namespace york::render {
     };
     static_assert(sizeof(FluidSegment) == 48);
 
+    // A corner of a triangle of a liquid's sheet (FluidDraw::sheets).
+    struct FluidSheetVertex {
+        glm::vec4 position{0.0f}; // World (m), w the liquid's depth there (m)
+        glm::vec4 normal{0.0f};   // w 0 torn .. 1 whole
+    };
+    static_assert(sizeof(FluidSheetVertex) == 32);
+
     // A body of liquid drawn as one continuous surface (screen-space fluid:
     // the particles are splatted as ellipsoids, their depth smoothed into a
     // surface and shaded as a liquid). The look is physical, so any liquid
@@ -313,6 +320,7 @@ namespace york::render {
         std::span<const FluidStain> stains;
         std::span<const FluidSegment> threads; // in the air
         std::span<const FluidSegment> trails;  // over surfaces
+        std::span<const FluidSheetVertex> sheets; // triangles
         int32_t run{kCpu};
         float radius{0.0f};
         float radiusScale{1.0f};

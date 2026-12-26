@@ -820,6 +820,10 @@ declare extern type Fluid extends YorkInstance with
     -- `velocity`: ligaments that stretch, part and gather into drops, as
     -- liquid struck out of something does.
     function Splash(self, origin: Vector3, velocity: Vector3, volume: number, spread: number?): ()
+    -- A wide thin flow, `flowRate` m^3/s for `seconds`, let out all along the
+    -- line from `a` to `b`: a sheet that slides over curved surfaces, leaves
+    -- them where they turn under, and falls as a curtain that narrows and tears.
+    function Pour(self, a: Vector3, b: Vector3, velocity: Vector3, flowRate: number, seconds: number): ()
     -- `volume` m^3 let out on a skinned MeshPart at a skin vertex: it runs
     -- down the skin, follows the pose, leaves a trail and drips where it can
     -- go no lower. Call it every frame a wound bleeds. False: no such vertex.
