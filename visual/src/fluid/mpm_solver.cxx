@@ -218,8 +218,8 @@ namespace york::fluid {
             {"mpm/keys.comp", 6, sizeof(CountPush)},
             {"mpm/gather.comp", 16, sizeof(CountPush)},
             {"mpm/grid.comp", 6, sizeof(SubstepPush)},
-            {"mpm/p2g.comp", 11, sizeof(SubstepPush)},
-            {"mpm/g2p.comp", 15, sizeof(SubstepPush)},
+            {"mpm/p2g.comp", 12, sizeof(SubstepPush)},
+            {"mpm/g2p.comp", 16, sizeof(SubstepPush)},
             {"mpm/spray_keys.comp", 7, sizeof(CountPush)},
             {"mpm/spray_gather.comp", 11, sizeof(CountPush)},
             {"mpm/spray_pair.comp", 6, sizeof(CountPush)},
@@ -240,7 +240,9 @@ namespace york::fluid {
         if (settings_.capacity == 0 || !(settings_.cellSize > 0.0f))
             throw std::invalid_argument("MpmSolver needs a capacity and a positive cell size");
         settings_.maxBlocks = std::max(settings_.maxBlocks, 64u);
-        settings_.maxColliders = std::max(settings_.maxColliders, 1u);
+        // The kernels keep a bit for each in a uvec4.
+        settings_.maxColliders = std::clamp(settings_.maxColliders, 1u, 128u);
+        settings_.smallSubsteps = std::max(settings_.smallSubsteps, 1u);
         settings_.maxImpacts = std::max(settings_.maxImpacts, 1u);
         settings_.maxSubsteps = std::max(settings_.maxSubsteps, 1u);
         settings_.sprayCapacity = std::max(settings_.sprayCapacity, 1u);
@@ -265,6 +267,7 @@ namespace york::fluid {
             grid = deviceBuffer(context_, tableSize_ * 64ull * 16ull);
         report_ = deviceBuffer(context_, readback_.capacity());
         render_ = deviceBuffer(context_, n * 32);
+        nearby_ = deviceBuffer(context_, n * 16);
         // The bulk's draw per material, then the spray's (kSprayDraws).
         draws_ = deviceBuffer(context_, 2ull * kMaxSlots * 16ull);
         const vk::DeviceSize drops = settings_.sprayCapacity;
@@ -380,6 +383,14 @@ namespace york::fluid {
         removal_ = std::pair{min, max};
     }
 
+    std::optional<float> MpmSolver::softened(const float dt) const {
+        if (bound_ + pending_.size() > settings_.smallBody ||
+            std::ranges::any_of(materials_, [](const Material &m) { return m.shearModulus > 0.0f; }))
+            return std::nullopt;
+        const auto steps = static_cast<float>(std::min(settings_.smallSubsteps, settings_.maxSubsteps));
+        return 0.6f * settings_.cellSize * steps / dt;
+    }
+
     uint32_t MpmSolver::substepsFor(const StepParams &params) const {
         const float h = settings_.cellSize;
         const float speed = std::max(lastMaxSpeed_, pendingSpeed_) + glm::length(params.gravity) * params.dt;
@@ -404,7 +415,8 @@ namespace york::fluid {
         if (elasticWave > 0.0f)
             limit = std::min(limit, 0.4f * h / std::max(speed + elasticWave, 1.0e-3f));
         const auto steps = static_cast<uint32_t>(std::ceil(params.dt / limit - 1.0e-4f));
-        return std::clamp(steps, 1u, settings_.maxSubsteps);
+        return std::clamp(steps, 1u, softened(params.dt) ? std::min(settings_.smallSubsteps, settings_.maxSubsteps)
+                                                          : settings_.maxSubsteps);
     }
 
     void MpmSolver::writeParams(const uint32_t slot, const StepParams &params, const uint32_t emitted,
@@ -446,12 +458,15 @@ namespace york::fluid {
         std::memcpy(bytes, &header, sizeof header);
         bytes += sizeof header;
 
+        // Given its substeps by the caller (tests, tools), nothing is softened.
+        const std::optional<float> sound = params.substeps == 0 ? softened(params.dt) : std::nullopt;
         std::array<GpuMaterial, kMaxSlots> gpuMaterials{};
         for (std::size_t i = 0; i < materials_.size(); ++i) {
             const Material &m = materials_[i];
             gpuMaterials[i].a = glm::vec4{std::clamp(m.density, 1.0f, 4000.0f), std::max(m.viscosity, 0.0f),
                                           std::clamp(m.flowIndex, 0.1f, 2.0f), std::max(m.yieldStress, 0.0f)};
-            gpuMaterials[i].b = glm::vec4{std::max(m.bulkModulus, 0.0f), std::max(m.tensileStrength, 0.0f),
+            gpuMaterials[i].b = glm::vec4{std::max(sound ? std::min(m.bulkModulus, std::max(m.density, 1.0f) * *sound * *sound)
+                                                              : m.bulkModulus, 0.0f), std::max(m.tensileStrength, 0.0f),
                                           std::max(m.surfaceTension, 0.0f), std::max(m.shearModulus, 0.0f)};
             gpuMaterials[i].elastic = glm::vec4{m.fractureStretch, 0.0f, 0.0f, 0.0f};
         }
@@ -543,7 +558,7 @@ namespace york::fluid {
         // Bulk particles may break up this frame: room for their drops in
         // the spray's dispatches.
         sprayMask_ = params.sprayMask;
-        const uint32_t breakups = sprayMask_ != 0 && bound_ > 0 ? settings_.maxBreakups * settings_.dropsPerParticle : 0u;
+        const uint32_t breakups = sprayMask_ != 0 ? std::min(settings_.maxBreakups, bound_) * settings_.dropsPerParticle : 0u;
         sprayBound_ = std::min(settings_.sprayCapacity, sprayBound_ + sprayEmitted + breakups);
         const bool spray = sprayBound_ > 0;
 
@@ -622,9 +637,9 @@ namespace york::fluid {
             profiler_.mark(commands, "gather");
             const float dt = params.dt / static_cast<float>(substeps);
             const SubstepPush first{dt, 0u, 0u, bound_};
-            context_.dispatch(commands, context_.kernel("mpm/p2g.comp", 11, sizeof(SubstepPush)),
+            context_.dispatch(commands, context_.kernel("mpm/p2g.comp", 12, sizeof(SubstepPush)),
                               {to.positions, to.velocities, to.affine, to.attributes, to.strain, to.surface,
-                               hashKeys_, grids_[0], report_, paramBuffer, blockSlots_},
+                               hashKeys_, grids_[0], report_, paramBuffer, blockSlots_, nearby_},
                               first, groups);
             computeToIndirect(context_, commands);
             profiler_.mark(commands, "p2g");
@@ -671,10 +686,10 @@ namespace york::fluid {
                                   &push, sizeof push, compute::BufferRange{report_, kGridGroupsWord * 4ull, 12});
         context_.barrier(commands);
         if (marks) profiler_.mark(commands, "grid");
-        context_.dispatch(commands, context_.kernel("mpm/g2p.comp", 15, sizeof(SubstepPush)),
+        context_.dispatch(commands, context_.kernel("mpm/g2p.comp", 16, sizeof(SubstepPush)),
                           {set.positions, set.velocities, set.affine, set.attributes, set.strain, set.surface,
                            hashKeys_, current, next, report_, paramBuffer, render_, blockSlots_, sprayPositions_,
-                           sprayVelocities_},
+                           sprayVelocities_, nearby_},
                           push, compute::Context::groupsFor(bound_));
         computeToIndirect(context_, commands);
         if (marks) profiler_.mark(commands, "g2p");
