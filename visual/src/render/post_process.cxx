@@ -978,8 +978,7 @@ namespace york::render {
         const bool autoFocus = settings.autoFocus && dofOn && canReadDepth_ && slot.depthImage && slot.depthView;
         if (autoFocus) {
             // A 5x5 block of depth at the centre, read next time this slot
-            // comes round. The depth is not used again this frame; the next
-            // frame's clear waits for this copy.
+            // comes round. The next frame's clear waits for this copy.
             barrier(commandBuffer, slot.depthImage, vk::ImageLayout::eDepthStencilReadOnlyOptimal,
                     vk::ImageLayout::eTransferSrcOptimal,
                     vk::PipelineStageFlagBits::eFragmentShader | vk::PipelineStageFlagBits::eLateFragmentTests,
@@ -993,6 +992,12 @@ namespace york::render {
                 .imageExtent = {5, 5, 1},
             };
             commandBuffer.copyImageToBuffer(slot.depthImage, vk::ImageLayout::eTransferSrcOptimal, *slot.focusBuffer, copy);
+            // The temporal resolve samples it after this.
+            barrier(commandBuffer, slot.depthImage, vk::ImageLayout::eTransferSrcOptimal,
+                    vk::ImageLayout::eDepthStencilReadOnlyOptimal,
+                    vk::PipelineStageFlagBits::eTransfer, vk::AccessFlagBits::eNone,
+                    vk::PipelineStageFlagBits::eFragmentShader, vk::AccessFlagBits::eShaderRead, 0, 1,
+                    vk::ImageAspectFlagBits::eDepth);
             const vk::BufferMemoryBarrier hostRead{
                 .srcAccessMask = vk::AccessFlagBits::eTransferWrite, .dstAccessMask = vk::AccessFlagBits::eHostRead,
                 .srcQueueFamilyIndex = vk::QueueFamilyIgnored, .dstQueueFamilyIndex = vk::QueueFamilyIgnored,
