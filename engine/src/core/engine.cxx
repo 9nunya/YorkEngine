@@ -2003,7 +2003,7 @@ namespace york::engine {
             }
             if (graphics_ != nullptr && window_ && visualEngine_) {
                 const auto [width, height] = window_->framebufferSize();
-                if (graphics_->noteGpu(deltaSeconds, visualEngine_->gpuFrameMs(), 1.0e-6 * width * height))
+                if (graphics_->noteGpu(deltaSeconds, visualEngine_->takeGpuFrameMs(), 1.0e-6 * width * height))
                     std::cerr << "[graphics] the GPU cannot keep up: Low draws " << graphics_->settings().pixelBudget
                               << " million pixels" << '\n';
             }

@@ -169,11 +169,20 @@ namespace york::engine {
             gpuSeconds_ = gpuTotalMs_ = 0.0;
             gpuFrames_ = 0;
         };
-        if (seconds > kHitch || gpuMs <= 0.0) {
-            if (seconds > kHitch)
-                restart();
+        const std::scoped_lock lock{mutex_};
+        // Only Low gives way, and not a scale of its own that was asked for on
+        // purpose. What another preset took says nothing about Low.
+        if (settings_.preset != "Low" || settings_.renderScale > 0.0f || settings_.pixelBudget <= 0.0f) {
+            restart();
+            gpuSlowStretches_ = 0;
             return false;
         }
+        if (seconds > kHitch) {
+            restart();
+            return false;
+        }
+        if (gpuMs <= 0.0)
+            return false;
         gpuSeconds_ += seconds;
         gpuTotalMs_ += gpuMs;
         ++gpuFrames_;
@@ -184,10 +193,6 @@ namespace york::engine {
         if (gpuSlowStretches_ < 2)
             return false;
         gpuSlowStretches_ = 0;
-        const std::scoped_lock lock{mutex_};
-        // A scale of its own was asked for on purpose.
-        if (settings_.preset != "Low" || settings_.renderScale > 0.0f || settings_.pixelBudget <= 0.0f)
-            return false;
         const double drawn = std::min(static_cast<double>(settings_.pixelBudget), windowMegapixels);
         const float next = drawn > 0.75 ? 0.7f : 0.5f;
         if (drawn < next + 0.05)

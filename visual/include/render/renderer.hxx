@@ -8,6 +8,7 @@
 #include <chrono>
 #include <span>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include <optional>
@@ -153,8 +154,9 @@ namespace york::render {
         // fill (terrain + trees), so this scales frame time roughly with the
         // pixel count. YORK_RENDER_SCALE overrides it for tuning.
         void setRenderScale(float scale);
-        // What the GPU took for the last frame it finished (ms); 0 when unknown.
-        [[nodiscard]] double gpuFrameMs() const { return gpuFrameMs_; }
+        // What the GPU took for the last frame it finished (ms), told once; 0 when
+        // unknown or nothing has finished since.
+        [[nodiscard]] double takeGpuFrameMs() { return std::exchange(gpuFrameMs_, 0.0); }
         // Shadow atlas edge; takes effect at initialize() (0 = default).
         // Before initialize() it only records the size; after, it rebuilds the
         // atlas (idling the GPU), so call it from the thread that renders.
