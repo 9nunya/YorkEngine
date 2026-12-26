@@ -1,5 +1,10 @@
 #include "fluid/liquid_world.hxx"
 
+#include <string>
+#include <iostream>
+#include <format>
+#include <cstdlib>
+#include <chrono>
 #include <algorithm>
 #include <cmath>
 #include <limits>
@@ -302,6 +307,21 @@ namespace york::fluid {
         if (solverFrame != 0) {
             solver_.retire(solverFrame);
             report = solver_.takeReport();
+        }
+        // YORK_FRAME_TIMING: once a second, what the last step's parts took.
+        static const bool timed = std::getenv("YORK_FRAME_TIMING") != nullptr;
+        if (timed && report) {
+            static auto last = std::chrono::steady_clock::now();
+            if (const auto now = std::chrono::steady_clock::now(); now - last > std::chrono::seconds{1}) {
+                last = now;
+                std::string line;
+                for (const auto &[name, ms] : timings())
+                    line += std::format(" | {} {:.2f}", name, ms);
+                std::cerr << std::format("[liquid] dt {:.1f} ms substeps {} particles {} blocks {} colliders {} spray {} bound {}/{}{}\n",
+                                         dt_ * 1000.0f, report->substeps, report->particles, report->activeBlocks,
+                                         report->colliderImpulses.size(), report->sprayDrops, solver_.particleBound(),
+                                         solver_.sprayBound(), line);
+            }
         }
         if (!report) {
             if (surface) {

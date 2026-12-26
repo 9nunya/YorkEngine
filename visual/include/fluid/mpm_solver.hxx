@@ -316,6 +316,13 @@ namespace york::fluid {
             uint32_t maxColliders{128};
             uint32_t maxImpacts{4096};   // per frame (bulk impacts, absorbed films, spray deposits and absorptions)
             uint32_t maxSubsteps{40};
+            // With at most this many particles (a fight's blood) and nothing
+            // elastic among them, a frame takes no more than smallSubsteps:
+            // the liquid is made as much softer as that needs. A puddle that
+            // small has no depth to squash it, and a long frame must not cost
+            // more steps and so make the next one longer still.
+            uint32_t smallBody{256};
+            uint32_t smallSubsteps{8};
             float cfl{1.0f};             // cells a sound wave or particle crosses per substep
             float viscousSafety{0.5f};   // of the explicit viscous limit rho h^2 / (6 dt)
             float maxSpeed{30.0f};       // m/s, particles are clamped to it
@@ -385,6 +392,9 @@ namespace york::fluid {
 
         // The substeps record() would take for `params` now.
         [[nodiscard]] uint32_t substepsFor(const StepParams &params) const;
+        // The fastest sound (m/s) the liquids may carry in a step of `dt`;
+        // none with too much liquid to be softened (Settings::smallBody).
+        [[nodiscard]] std::optional<float> softened(float dt) const;
 
         // ---- GPU outputs (valid after a frame's work has run) ----
         // render::FluidParticle per particle, 32 bytes: vec4 (world
@@ -480,6 +490,7 @@ namespace york::fluid {
         compute::Buffer hashKeys_, blockSlots_;
         compute::Buffer grids_[2]; // fixed-point P2G target / node velocities, alternating by substep
         compute::Buffer report_, render_, draws_;
+        compute::Buffer nearby_; // uvec4 per particle: the colliders in its reach this frame, a bit each
         std::vector<compute::Buffer> params_;  // one per frame slot
         std::vector<compute::Buffer> uploads_; // one per frame slot
         compute::RadixSort sort_;
