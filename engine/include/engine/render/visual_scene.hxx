@@ -28,12 +28,14 @@ namespace york::engine {
         // Rebuilt on demand: bodies move every physics tick, and rebuilding the
         // whole list for each one that moved made a tick quadratic in parts.
         [[nodiscard]] const std::vector<render::RenderItem> &renderItems() const noexcept {
+            settleMoved();
             if (renderItemsDirty_) buildRenderItems();
             return renderItems_;
         }
-        [[nodiscard]] std::uint64_t spatialRevision() const noexcept { return spatialRevision_; }
-        [[nodiscard]] std::uint64_t packetRevision() const noexcept { return packetRevision_; }
+        [[nodiscard]] std::uint64_t spatialRevision() const noexcept { settleMoved(); return spatialRevision_; }
+        [[nodiscard]] std::uint64_t packetRevision() const noexcept { settleMoved(); return packetRevision_; }
         [[nodiscard]] const std::vector<std::size_t> &liveDrawSlots() const noexcept {
+            settleMoved();
             if (renderItemsDirty_) buildRenderItems();
             return liveDrawSlots_;
         }
@@ -42,6 +44,7 @@ namespace york::engine {
         // terrain from its last use; trim it and refresh only live slots.
         void copyRenderItems(std::vector<render::RenderItem> &out, std::uint64_t &revision) const;
         [[nodiscard]] const std::vector<types::Light> &lights() const noexcept {
+            settleMoved();
             if (lightsDirty_) buildLights();
             return lights_;
         }
@@ -62,6 +65,7 @@ namespace york::engine {
             VignetteInstance *vignette{};
             Part *part{};
             MeshPartInstance *meshPart{};
+            bool moved{false}; // in `moved_`
             mutable std::size_t drawSlot{static_cast<std::size_t>(-1)};
             Event<Instance *>::Connection destroying;
             Event<ClassAttribute, bool>::Connection classAttributeChanged;
@@ -89,6 +93,12 @@ namespace york::engine {
         void rebuildLights() noexcept { lightsDirty_ = true; }
         void buildRenderItems() const;
         void buildLights() const;
+        // Brings what moved since the last look up to date. A body moves every physics
+        // tick, but only where it is when a frame is drawn matters here.
+        void settleMoved() const {
+            if (!moved_.empty()) const_cast<VisualScene *>(this)->refreshMoved();
+        }
+        void refreshMoved();
         void rebuildVignettes();
 
         World &world_;
@@ -98,6 +108,7 @@ namespace york::engine {
         std::unordered_map<Instance *, TrackedInstance> tracked_;
         std::unordered_map<Instance *, render::RenderItem> itemByInstance_;
         std::unordered_map<Instance *, types::Light> lightByInstance_;
+        std::vector<Instance *> moved_;
         std::vector<Instance *> renderOrder_;
         std::vector<Instance *> lightOrder_;
         mutable std::vector<render::RenderItem> renderItems_;

@@ -5,13 +5,14 @@
 namespace york::compute {
     std::span<const render::ShaderMeta> kernelShaders() {
         using render::ShaderStage;
-        static const std::array<render::ShaderMeta, 26> kernels{{
+        static const std::array<render::ShaderMeta, 27> kernels{{
             {ShaderStage::Compute, "compute/scan_reduce.comp"},
             {ShaderStage::Compute, "compute/scan_block.comp"},
             {ShaderStage::Compute, "compute/radix_histogram.comp"},
             {ShaderStage::Compute, "compute/radix_scatter.comp"},
             {ShaderStage::Compute, "compute/hash_keys.comp"},
             {ShaderStage::Compute, "compute/hash_ranges.comp"},
+            {ShaderStage::Compute, "compute/skin.comp"},             // Renderer::recordSkinning
             {ShaderStage::Compute, "compute/fluid_points.comp"},     // render/fluid_anisotropy.hxx
             {ShaderStage::Compute, "compute/fluid_anisotropy.comp"},
             // The stain atlas update (render/stain_atlases.hxx): image

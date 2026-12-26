@@ -144,20 +144,24 @@ namespace york::engine {
                 continue;
             if (mesh->skinsInPlace())
                 skinQueue_.push_back(mesh);
-            else
-                mesh->updateSkinning();
+            else {
+                mesh->prepareSkin();
+                if (mesh->skinsOnGpu()) mesh->VisualChanged.fire();
+            }
         }
         if (!skinQueue_.empty()) {
             clothErrors_.assign(skinQueue_.size(), {});
             clothWorkers_->parallelFor(skinQueue_.size(), [&](const std::size_t begin, const std::size_t end) {
                 for (std::size_t i = begin; i < end; ++i) {
                     try {
-                        skinQueue_[i]->updateSkinning();
+                        skinQueue_[i]->prepareSkin();
                     } catch (const std::exception &error) {
                         clothErrors_[i] = error.what();
                     }
                 }
             });
+            for (std::size_t i = 0; i < skinQueue_.size(); ++i)
+                if (skinQueue_[i]->skinsOnGpu()) skinQueue_[i]->VisualChanged.fire();
             for (std::size_t i = 0; i < skinQueue_.size(); ++i)
                 if (!clothErrors_[i].empty())
                     diagnostics_.push_back("Skinning " + skinQueue_[i]->name() + ": " + clothErrors_[i]);

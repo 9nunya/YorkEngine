@@ -114,8 +114,10 @@ namespace york::engine {
             builtParentRevision_.assign(pose_.size(), 0);
             modelRevision_.assign(pose_.size(), 0);
             matricesDirty_ = true;
-            poseDirty_ = true;
-            updateSkinning();
+            poseDirty_ = drawDirty_ = true;
+            jointReach_.clear();
+            restChanged();
+            prepareSkin();
         } else {
             poseDirty_ = false;
             matricesDirty_ = false;
@@ -158,7 +160,7 @@ namespace york::engine {
             return;
         current = local;
         localRevision_[joint] = ++revisionClock_;
-        poseDirty_ = true;
+        poseDirty_ = drawDirty_ = true;
         matricesDirty_ = true;
     }
 
@@ -167,7 +169,7 @@ namespace york::engine {
             return;
         pose_ = skin_->skeleton->restPose();
         std::fill(localRevision_.begin(), localRevision_.end(), ++revisionClock_);
-        poseDirty_ = true;
+        poseDirty_ = drawDirty_ = true;
         matricesDirty_ = true;
     }
 
@@ -215,12 +217,7 @@ namespace york::engine {
         return compose(worldPFrame(), PFrame{position, glm::normalize(glm::quat_cast(basis))});
     }
 
-    void MeshPartInstance::updateSkinning() {
-        if (!poseDirty_ || !skin_)
-            return;
-        updateModelMatrices();
-        skin_->skeleton->skinMatrices(modelMatrices_, skinMatrices_);
-        const auto *before = deformed_.data();
+    void MeshPartInstance::bendHands() {
         // Curl is a bind-space edit. Moving bones alone cannot change it.
         if (curlsDirty_) {
             handVertices_ = skin_->vertices;
@@ -250,6 +247,71 @@ namespace york::engine {
             }
             curlsDirty_ = false;
         }
+    }
+
+    void MeshPartInstance::publishBind() {
+        static std::atomic<std::uint64_t> keys{0};
+        bendHands();
+        const std::size_t count = skin_->vertices.size();
+        auto bind = std::make_shared<render::SkinBind>();
+        bind->key = ++keys;
+        if (handVertices_.size() == count) {
+            auto bent = std::make_shared<std::pair<std::shared_ptr<const SkinnedMeshSource>, std::vector<types::Vertex>>>(skin_, handVertices_);
+            bind->vertices = bent->second;
+            bind->owner = std::move(bent);
+        } else {
+            bind->vertices = skin_->vertices;
+            bind->owner = skin_;
+        }
+        bind->influences = skin_->influences;
+        if (std::ranges::any_of(hiddenCount_, [](const std::uint16_t covers) { return covers > 0; })) {
+            bind->hidden.resize(count);
+            for (std::size_t i = 0; i < std::min(count, hiddenCount_.size()); ++i) bind->hidden[i] = hiddenCount_[i] > 0;
+        }
+        jointReach_.assign(skin_->skeleton->jointCount(), -1.0f);
+        for (std::size_t i = 0; i < count; ++i)
+            for (int slot = 0; slot < 4; ++slot) {
+                const std::size_t joint = skin_->influences[i].joints[slot];
+                if (skin_->influences[i].weights[slot] <= 0.0f || joint >= jointReach_.size()) continue;
+                const glm::vec3 local{skin_->skeleton->inverseBind(static_cast<uint32_t>(joint)) *
+                                      glm::vec4{bind->vertices[i].position, 1.0f}};
+                jointReach_[joint] = std::max(jointReach_[joint], glm::length(local));
+            }
+        bind_ = std::move(bind);
+    }
+
+    void MeshPartInstance::prepareSkin() {
+        if (!skinsOnGpu()) {
+            updateSkinning();
+            return;
+        }
+        if (bind_ == nullptr) publishBind();
+        if (drawDirty_) {
+            updateModelMatrices();
+            skin_->skeleton->skinMatrices(modelMatrices_, skinMatrices_);
+            // A blended vertex lies between where each of its joints would put it, and none
+            // of them puts it further from itself than it rests.
+            glm::vec3 lo{std::numeric_limits<float>::max()}, hi{std::numeric_limits<float>::lowest()};
+            for (std::size_t joint = 0; joint < jointReach_.size(); ++joint) {
+                if (jointReach_[joint] < 0.0f) continue;
+                const glm::mat4 &model = modelMatrices_[joint];
+                const float reach = jointReach_[joint] * std::max({glm::length(glm::vec3{model[0]}), glm::length(glm::vec3{model[1]}),
+                                                                   glm::length(glm::vec3{model[2]})});
+                lo = glm::min(lo, glm::vec3{model[3]} - reach);
+                hi = glm::max(hi, glm::vec3{model[3]} + reach);
+            }
+            skinBounds_ = lo.x <= hi.x ? glm::vec4{(lo + hi) * 0.5f, 0.5f * glm::length(hi - lo)} : glm::vec4{0.0f};
+            drawDirty_ = false;
+        }
+    }
+
+    void MeshPartInstance::updateSkinning() {
+        if (!poseDirty_ || !skin_)
+            return;
+        updateModelMatrices();
+        skin_->skeleton->skinMatrices(modelMatrices_, skinMatrices_);
+        const auto *before = deformed_.data();
+        bendHands();
         skinVertices(*skin_, skinMatrices_, deformed_, handVertices_);
         if (cloth_) {
             cloth_->base.resize(deformed_.size());
@@ -652,14 +714,16 @@ namespace york::engine {
                     curl.amount = amount;
                     curl.direction = direction;
                     curlsDirty_ = true;
-                    poseDirty_ = true;
+        restChanged();
+                    poseDirty_ = drawDirty_ = true;
                 }
                 return;
             }
         }
         handCurls_.push_back({*joint, amount, direction});
         curlsDirty_ = true;
-        poseDirty_ = true;
+        restChanged();
+        poseDirty_ = drawDirty_ = true;
     }
 
     glm::vec4 MeshPartInstance::vertexColor(const std::size_t index) const {
@@ -671,6 +735,7 @@ namespace york::engine {
     }
 
     void MeshPartInstance::refreshColors() {
+        restChanged();
         for (std::size_t i = 0; i < deformed_.size(); ++i) deformed_[i].color = vertexColor(i);
     }
 
@@ -889,18 +954,18 @@ namespace york::engine {
         cloth->fall.resize(count);
         cloth_ = std::move(cloth);
         setClothSettings(settings);
-        poseDirty_ = true;
+        poseDirty_ = drawDirty_ = true;
         updateSkinning();
         // The default StainAbsorbency follows whether the part is cloth.
-        if (!stainAbsorbency_) VisualChanged.fire();
+        if (!stainAbsorbency_ || gpuSkinning_) VisualChanged.fire();
         return true;
     }
 
     void MeshPartInstance::disableCloth() {
         if (!cloth_) return;
         cloth_.reset();
-        poseDirty_ = true;
-        if (!stainAbsorbency_) VisualChanged.fire();
+        poseDirty_ = drawDirty_ = true;
+        if (!stainAbsorbency_ || gpuSkinning_) VisualChanged.fire();
     }
 
     std::size_t MeshPartInstance::clothParticleCount() const noexcept { return cloth_ ? cloth_->seed.size() : 0; }
@@ -1069,6 +1134,7 @@ namespace york::engine {
     }
 
     LocalBounds MeshPartInstance::localBounds() const {
+        if (skinsOnGpu()) const_cast<MeshPartInstance *>(this)->updateSkinning();
         if (skin_ && !deformed_.empty()) {
             LocalBounds bounds{glm::vec3{std::numeric_limits<float>::max()},
                                glm::vec3{std::numeric_limits<float>::lowest()}};
@@ -1085,8 +1151,13 @@ namespace york::engine {
 
     render::RenderItem MeshPartInstance::visualTransform() const {
         render::RenderItem item = BasePart::visualTransform();
-        if (skin_)
+        if (skinsOnGpu() && bind_ != nullptr) {
+            item.skin = bind_;
+            item.skinMatrices = skinMatrices_;
+            item.skinBounds = skinBounds_;
+        } else if (skin_) {
             item.deformedVertices = deformed_;
+        }
         // Impacts are attached per frame (VisualScene::takeStains), never
         // here: this item is cached between frames.
         item.stainSurface = stainSurface_;

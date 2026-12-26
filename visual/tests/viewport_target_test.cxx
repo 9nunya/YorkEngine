@@ -1,3 +1,6 @@
+#include <glm/gtc/matrix_transform.hpp>
+#include <memory>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -193,6 +196,50 @@ int main() {
             const Rgb movedBottom = texel(moved, 100, 75);
             require(movedTop.r < 100, "deformed vertices were ignored (quad still in the top half)");
             require(movedBottom.r > 120 && movedBottom.g < 40, "deformed quad is missing from the bottom half");
+
+            // The same shape bent on the GPU: two joints whose weighted share is the
+            // same metre down, behind an item with joints and vertices of its own.
+            const std::vector<york::types::Vertex> resting = makeQuad().meshes.front().vertices;
+            const std::vector<york::types::SkinVertex> influences(
+                resting.size(), york::types::SkinVertex{{2, 0, 1, 0}, {0.25f, 0.0f, 0.75f, 0.0f}});
+            const std::array joints{glm::mat4{7.0f}, glm::translate(glm::mat4{1.0f}, {0.0f, -0.6f, 0.0f}),
+                                    glm::translate(glm::mat4{1.0f}, {0.0f, -2.2f, 0.0f})};
+            const auto bind = std::make_shared<york::render::SkinBind>();
+            bind->key = 901;
+            bind->vertices = resting;
+            bind->influences = influences;
+            york::render::RenderItem posed = item;
+            posed.skin = bind;
+            posed.skinMatrices = joints;
+            posed.skinBounds = {0.0f, 0.0f, 0.0f, 10.0f};
+            york::render::RenderItem aside = posed;
+            aside.worldTransform = glm::translate(glm::mat4{1.0f}, {500.0f, 0.0f, 0.0f});
+            const auto worst = [](const auto &a, const auto &b) {
+                int most = 0;
+                for (uint32_t y = 0; y < 100; ++y)
+                    for (uint32_t x = 0; x < 200; ++x) {
+                        const Rgb p = texel(a, x, y), q = texel(b, x, y);
+                        most = std::max({most, std::abs(p.r - q.r), std::abs(p.g - q.g), std::abs(p.b - q.b)});
+                    }
+                return most;
+            };
+            const std::array pair{aside, posed};
+            skinnedFrame.items = pair;
+            for (int i = 0; i < 3; ++i)
+                engine.renderFrame(skinnedFrame);
+            const auto bent = engine.captureViewport();
+            std::cout << "skinned on the GPU: differs by " << worst(moved, bent) << '\n';
+            require(worst(moved, bent) <= 2, "the GPU's skinning draws another picture than the CPU's");
+
+            // All of its skin hidden: a new bind, and nothing of it is drawn.
+            const auto covered = std::make_shared<york::render::SkinBind>(*bind);
+            covered->key = 902;
+            covered->hidden.assign(resting.size(), 1);
+            posed.skin = covered;
+            skinnedFrame.items = {&posed, 1};
+            for (int i = 0; i < 3; ++i)
+                engine.renderFrame(skinnedFrame);
+            require(texel(engine.captureViewport(), 100, 75).r < 100, "hidden skin was drawn");
 
             for (int i = 0; i < 3; ++i)
                 engine.renderFrame(frame);

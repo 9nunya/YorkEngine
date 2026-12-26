@@ -160,6 +160,9 @@ namespace york::engine::physics {
         // Includes the caller; one keeps the deterministic scalar reference path.
         unsigned workerCount{1};
         bool useSimd{true};
+        // Whether diagnostics() reports joint errors, forces and motor solves. Working them
+        // out goes over every joint once a substep, so a game leaves it off.
+        bool measureJoints{true};
         // Numerical alternatives, all off by default: a comma-separated list such as
         // "reciprocal,contact-response". YORK_PHYSICS_EXPERIMENTS supplies it when this is empty.
         std::string experiments;

@@ -76,13 +76,22 @@ namespace york::engine {
 
         ScratchFrame scratch;
         std::vector<WorldChange> &affected = scratch.list();
-        const std::vector<Instance *> below = descendants();
-        affected.reserve(below.size() + 1);
+        // Parents before children, so each world frame composes from the one above it
+        // instead of climbing to the root again. The physics writes every awake body
+        // through here every tick.
         const PFrame oldWorld = worldPFrame();
         affected.push_back({this, oldWorld});
-        for (Instance *descendant : below)
-            if (auto *positional = cast(descendant))
-                affected.push_back({positional, positional->worldPFrame()});
+        const auto gather = [&affected](const auto &self, const Instance &node, const PFrame &world) -> void {
+            eachChild(node, [&](Instance &child) {
+                if (auto *positional = cast(&child)) {
+                    const PFrame childWorld = compose(world, positional->localPFrame_);
+                    affected.push_back({positional, childWorld});
+                    self(self, child, childWorld);
+                } else
+                    self(self, child, world);
+            });
+        };
+        gather(gather, *this, oldWorld);
 
         localPFrame_ = frame;
         if (positionChanged)

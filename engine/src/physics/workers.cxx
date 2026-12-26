@@ -117,18 +117,30 @@ namespace york::engine::physics::detail {
 
         // False once stopping.
         bool waitForGeneration(std::uint64_t observed) {
-            const auto deadline = std::chrono::steady_clock::now() + spinBeforeSleep;
-            for (unsigned spin = 0;; ++spin) {
-                if (stopping.load(std::memory_order_relaxed)) return false;
-                if (generation.load(std::memory_order_acquire) != observed) return true;
-                relax();
-                if ((spin & 63u) == 63u && std::chrono::steady_clock::now() >= deadline) break;
+            for (;;) {
+                const auto deadline = std::chrono::steady_clock::now() + spinBeforeSleep;
+                for (unsigned spin = 0;; ++spin) {
+                    if (stopping.load(std::memory_order_relaxed)) return false;
+                    if (generation.load(std::memory_order_acquire) != observed) return true;
+                    relax();
+                    if ((spin & 63u) == 63u && !awake.load(std::memory_order_relaxed) &&
+                        std::chrono::steady_clock::now() >= deadline)
+                        break;
+                }
+                std::unique_lock lock{mutex};
+                ++sleepers;
+                ready.wait(lock, [&] { return stopping.load() || awake.load() || generation.load() != observed; });
+                --sleepers;
+                if (stopping.load()) return false;
+                if (generation.load() != observed) return true;
+                // Only told to stay awake: back to spinning.
             }
-            std::unique_lock lock{mutex};
-            ++sleepers;
-            ready.wait(lock, [&] { return stopping.load() || generation.load() != observed; });
-            --sleepers;
-            return !stopping.load();
+        }
+
+        void stayAwake(bool on) {
+            std::lock_guard lock{mutex};
+            awake.store(on);
+            if (on && sleepers != 0) ready.notify_all();
         }
 
         void parallelFor(std::size_t count, const std::function<void(std::size_t, std::size_t)> &task) {
@@ -188,6 +200,7 @@ namespace york::engine::physics::detail {
         unsigned sleepers{};
         std::atomic<std::uint64_t> generation{0};
         std::atomic<bool> stopping{false};
+        std::atomic<bool> awake{false};
         std::atomic<Job *> current{nullptr};
         std::atomic<unsigned> users{0};
         std::exception_ptr error;
@@ -196,6 +209,8 @@ namespace york::engine::physics::detail {
     Workers::Workers(unsigned count) : impl_{std::make_unique<Impl>(count)} {}
     Workers::~Workers() = default;
     unsigned Workers::count() const noexcept { return impl_->workerCount; }
+    void Workers::stayAwake(const bool on) { impl_->stayAwake(on); }
+
     void Workers::parallelFor(std::size_t count, const std::function<void(std::size_t, std::size_t)> &work) {
         impl_->parallelFor(count, work);
     }

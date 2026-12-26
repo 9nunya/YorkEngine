@@ -1,0 +1,72 @@
+#version 450
+
+// Linear blend skinning (Renderer::recordSkinning), the GPU's version of
+// skinVertices in engine/src/animation/skeleton.cxx. Vertices are read and
+// written as plain floats: types::Vertex is 18 of them, packed as C++ has it.
+layout(local_size_x = 256) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer Rest { float rest[]; };
+// types::SkinVertex: four 16-bit joints, then four weights.
+layout(std430, set = 0, binding = 1) readonly buffer Influences { uint influences[]; };
+layout(std430, set = 0, binding = 2) readonly buffer Matrices { mat4 matrices[]; };
+layout(std430, set = 0, binding = 3) writeonly buffer Deformed { float deformed[]; };
+
+layout(push_constant) uniform Push {
+    uint count;       // vertices
+    uint firstMatrix;
+    uint joints;
+    uint firstFloat;  // where in `deformed` this mesh starts
+} p;
+
+const uint kVertex = 18u;
+const uint kInfluence = 6u;
+
+void main() {
+    uint index = gl_GlobalInvocationID.x;
+    if (index >= p.count)
+        return;
+    uint from = index * kVertex;
+    vec3 position = vec3(rest[from], rest[from + 1u], rest[from + 2u]);
+    vec3 normal = vec3(rest[from + 3u], rest[from + 4u], rest[from + 5u]);
+    vec3 tangent = vec3(rest[from + 10u], rest[from + 11u], rest[from + 12u]);
+
+    uint at = index * kInfluence;
+    uvec4 joints = uvec4(influences[at] & 0xffffu, influences[at] >> 16, influences[at + 1u] & 0xffffu, influences[at + 1u] >> 16);
+    mat4 blended = mat4(0.0);
+    float total = 0.0;
+    for (uint slot = 0u; slot < 4u; ++slot) {
+        float weight = uintBitsToFloat(influences[at + 2u + slot]);
+        if (weight <= 0.0 || joints[slot] >= p.joints)
+            continue;
+        blended += matrices[p.firstMatrix + joints[slot]] * weight;
+        total += weight;
+    }
+    if (total > 1.0e-6) {
+        if (total < 0.999 || total > 1.001)
+            blended /= total;
+        position = (blended * vec4(position, 1.0)).xyz;
+        vec3 n = mat3(blended) * normal;
+        float nLength = length(n);
+        if (nLength > 1.0e-8)
+            normal = n / nLength;
+        vec3 t = mat3(blended) * tangent;
+        float tLength = length(t);
+        if (tLength > 1.0e-8)
+            tangent = t / tLength;
+    }
+
+    uint to = p.firstFloat + index * kVertex;
+    deformed[to] = position.x;
+    deformed[to + 1u] = position.y;
+    deformed[to + 2u] = position.z;
+    deformed[to + 3u] = normal.x;
+    deformed[to + 4u] = normal.y;
+    deformed[to + 5u] = normal.z;
+    for (uint i = 6u; i < 10u; ++i)
+        deformed[to + i] = rest[from + i];
+    deformed[to + 10u] = tangent.x;
+    deformed[to + 11u] = tangent.y;
+    deformed[to + 12u] = tangent.z;
+    for (uint i = 13u; i < kVertex; ++i)
+        deformed[to + i] = rest[from + i];
+}
