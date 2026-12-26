@@ -316,6 +316,7 @@ namespace york::engine {
           simulation_{world_},
           landscape_{world_, &simulation_},
           fluids_{world_, simulation_},
+          particles_{world_, simulation_},
           waters_{world_, simulation_},
           inputDevice_{window_ ? std::make_unique<input::WindowInputDevice>(window_->input(), window_->gamepad()) : nullptr},
           offscreenInput_{config.offscreen && !config.headless ? std::make_unique<OffscreenInput>() : nullptr},
@@ -2292,6 +2293,7 @@ namespace york::engine {
         if (options.simulate) {
             const CpuSection timed{CpuFrameProfiler::Fluids};
             fluids_.update(deltaSeconds * simulation_.timeScale());
+            particles_.update(deltaSeconds * simulation_.timeScale());
         }
         waters_.update();
         if (options.runScripts) {
@@ -2444,6 +2446,7 @@ namespace york::engine {
         // Liquids: their surfaces for the fluid renderer, their drops'
         // shadows as instanced batches after the vegetation's.
         fluids_.build(frameFluids_);
+        particles_.build(glm::vec3{glm::inverse(renderCamera.view)[3]});
         fluids_.deliver(visualEngine_->takeLiquidResults());
         frameLiquid_ = fluids_.takeFrame();
         render::RenderFrame frame{
@@ -2452,6 +2455,8 @@ namespace york::engine {
             .items = frameItems_,
             .instanced = frameBatches_,
             .fluids = frameFluids_,
+            .particles = particles_.sprites(),
+            .ribbons = particles_.ribbons(),
             .liquid = frameLiquid_ ? &*frameLiquid_ : nullptr,
             .lights = frameLights_,
             .vignettes = visualScene_.vignettes(),
@@ -2479,6 +2484,8 @@ namespace york::engine {
         snapshot.transformStore.clear();
         snapshot.lights.clear();
         snapshot.vignettes.clear();
+        snapshot.particles.clear();
+        snapshot.ribbons.clear();
 
         const CameraInstance *camera = observer_ != nullptr ? observer_->currentCamera() : nullptr;
         applyGraphicsChanges();
@@ -2551,6 +2558,7 @@ namespace york::engine {
         // Liquids: their surfaces for the fluid renderer, their drops'
         // shadows as instanced batches after the vegetation's.
         fluids_.build(frameFluids_);
+        particles_.build(glm::vec3{glm::inverse(renderCamera.view)[3]});
         // The GPU liquid: what it reported since, and this frame's commands.
         fluids_.deliver(visualEngine_->takeLiquidResults());
         snapshot.liquid = fluids_.takeFrame();
@@ -2697,6 +2705,8 @@ namespace york::engine {
             snapshot.fluids.push_back(fluid);
         }
 
+        snapshot.particles.assign(particles_.sprites().begin(), particles_.sprites().end());
+        snapshot.ribbons.assign(particles_.ribbons().begin(), particles_.ribbons().end());
         const auto &sceneVignettes = visualScene_.vignettes();
         snapshot.vignettes.assign(sceneVignettes.begin(), sceneVignettes.end());
         snapshot.camera = renderCamera;
@@ -2725,6 +2735,8 @@ namespace york::engine {
             .items = snapshot.items,
             .instanced = snapshot.batches,
             .fluids = snapshot.fluids,
+            .particles = snapshot.particles,
+            .ribbons = snapshot.ribbons,
             .liquid = snapshot.liquid ? &*snapshot.liquid : nullptr,
             .lights = snapshot.lights,
             .vignettes = snapshot.vignettes,

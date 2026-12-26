@@ -33,6 +33,7 @@
 #include <glm/glm.hpp>
 
 #include "types/uniform_buffer.hxx"
+#include "render/particle_renderer.hxx"
 
 namespace york::render {
     class VisualAssets;
@@ -309,6 +310,7 @@ namespace york::render {
         std::unique_ptr<Atmosphere> atmosphere_;
         std::unique_ptr<PostProcess> postProcess_;
         std::unique_ptr<FluidRenderer> fluidRenderer_;
+        std::unique_ptr<ParticleRenderer> particleRenderer_;
         // Null until a frame asks for liquid, and if it could not be made.
         [[nodiscard]] fluid::LiquidWorld *liquidWorld();
         // The liquid that failed, kept: frames in flight may still read its buffers.

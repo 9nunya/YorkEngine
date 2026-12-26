@@ -217,6 +217,7 @@ namespace york::render {
         boot::mark("  passes: post-process");
         fluidRenderer_ = std::make_unique<FluidRenderer>(device_, pipeline_);
         boot::mark("  passes: fluid renderer");
+        particleRenderer_ = std::make_unique<ParticleRenderer>(device_, pipeline_);
         static_assert(StainAtlases::kSlots >= maxFramesInFlight);
         stainAtlases_ = std::make_unique<StainAtlases>(
             device_, [this](const std::string_view name) { return pipeline_.shaderModule(name); });
@@ -1242,6 +1243,7 @@ namespace york::render {
                                          sets, {});
         drawSceneObjects(commandBuffer, frameIndex, assets, frame, *pipeline_.getPipelineLayout(),
                          true, true, false, pipeline_, glm::mat4{1.0f}, Casters::Moving);
+        particleRenderer_->record(commandBuffer, frameIndex, frame, extent, depthBuffer.view(), frameSet);
         commandBuffer.endRendering();
         writeGpuStage(commandBuffer, frameIndex, AfterFog);
         gpu_markers::mark(commandBuffer, "fogApply+transparent");

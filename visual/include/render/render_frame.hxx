@@ -268,6 +268,26 @@ namespace york::render {
     };
     static_assert(sizeof(FluidSheetVertex) == 32);
 
+    // One particle: a picture facing the camera (particle.frag draws it from
+    // its kind and seed), drawn out along `stretch`.
+    struct ParticleSprite {
+        glm::vec4 position{0.0f}; // World (m), w its radius (m)
+        glm::vec4 stretch{0.0f};  // World (m) from its middle to its end; w its turn (radians)
+        glm::vec4 color{1.0f};    // linear; w opacity
+        glm::vec4 look{0.0f};     // x kind, y seed 0..1, z share of its life gone, w 0 covers .. 1 only adds light
+        glm::vec4 light{1.0f};    // x how much it takes the scene's light, y glow (times the colour), z softness (m) against surfaces, w free
+    };
+    static_assert(sizeof(ParticleSprite) == 80);
+
+    // A corner of a ribbon's triangles: trails of particles and of blades.
+    struct ParticleRibbonVertex {
+        glm::vec4 position{0.0f}; // World (m), w across it -1..1
+        glm::vec4 color{1.0f};    // linear; w opacity
+        glm::vec4 look{0.0f};     // x kind, y seed, z along it 0 newest .. 1 oldest, w as ParticleSprite::look
+        glm::vec4 light{1.0f};    // as ParticleSprite::light
+    };
+    static_assert(sizeof(ParticleRibbonVertex) == 64);
+
     // A body of liquid drawn as one continuous surface (screen-space fluid:
     // the particles are splatted as ellipsoids, their depth smoothed into a
     // surface and shaded as a liquid). The look is physical, so any liquid
@@ -513,6 +533,9 @@ namespace york::render {
         std::span<const InstanceBatch> instanced;
         // Liquids, each drawn as one surface after the transparent pass.
         std::span<const FluidDraw> fluids;
+        // Particles, furthest first, and ribbons (triangles).
+        std::span<const ParticleSprite> particles;
+        std::span<const ParticleRibbonVertex> ribbons;
         // This frame's commands for the renderer's GPU liquid (what the
         // FluidDraws with a run draw), applied before the frame can be
         // skipped; stepped before the shadow pass.

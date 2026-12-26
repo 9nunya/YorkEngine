@@ -128,6 +128,7 @@ namespace york::editor {
                 {"Terrain", "A square procedural heightfield centred on the World origin."},
                 {"Forest", "Scatters instanced trees over its parent Terrain, choosing LODs by distance."},
                 {"Grass", "Draws procedural grass blades around the camera over its parent Terrain."},
+                {"ParticleEmitter", "Gives off particles in layers: dust, sparks, smoke, mist, chips, blade trails, auras."},
                 {"Fluid", "A body of liquid simulated on the GPU against parts and Terrain, drawn as one surface."},
                 {"WaterBody", "A box of water (pond, river, sea) with waves from the wind; floating bodies get buoyancy and drag."},
                 {"FluidMaterial", "What a Fluid is made of: density, viscosity, elasticity, colour; presets Water to Mud."},

@@ -25,6 +25,7 @@
 #include "engine/audio/sound_instance.hxx"
 #include "engine/core/model_instance.hxx"
 #include "engine/reflection/reflection.hxx"
+#include "engine/particles/particle_emitter.hxx"
 #include "engine/render/vignette_instance.hxx"
 #include "engine/core/world/world.hxx"
 #include "engine/physics/simulation.hxx"
@@ -65,7 +66,7 @@ namespace york::engine {
         // The classes with members of their own in indexModel. All are final and
         // straight under Instance, so no part, constraint or UI object is one.
         static bool isScenic(Instance &instance) {
-            return dynamic_cast<TerrainInstance *>(&instance) || dynamic_cast<WaterBodyInstance *>(&instance) ||
+            return dynamic_cast<ParticleEmitter *>(&instance) || dynamic_cast<TerrainInstance *>(&instance) || dynamic_cast<WaterBodyInstance *>(&instance) ||
                    dynamic_cast<ForestInstance *>(&instance) || dynamic_cast<FluidInstance *>(&instance) ||
                    dynamic_cast<GrassInstance *>(&instance) || dynamic_cast<ModelInstance *>(&instance);
         }
@@ -263,6 +264,7 @@ namespace york::engine {
             else if (type == "MotorConstraint") instance = std::make_unique<MotorConstraint>();
             else if (type == "PrismaticConstraint") instance = std::make_unique<PrismaticConstraint>();
             else if (type == "Sound") instance = std::make_unique<SoundInstance>();
+            else if (type == "ParticleEmitter") instance = std::make_unique<ParticleEmitter>();
             else if (type == "Vignette") instance = std::make_unique<VignetteInstance>();
             else if (type == "Animator") instance = std::make_unique<AnimatorInstance>();
             else if (type == "MotionMatcher") instance = std::make_unique<MotionMatcherInstance>();
@@ -666,6 +668,87 @@ namespace york::engine {
             return 1;
         }
 
+        // ---- Particles -----------------------------------------------------
+
+        static ParticleEmitter &requireEmitter(lua_State *state) {
+            auto *emitter = dynamic_cast<ParticleEmitter *>(requireInstance(state, 1));
+            if (!emitter) luaL_error(state, "method does not apply to this Instance");
+            return *emitter;
+        }
+
+        // emitter:SetLayers({ { Kind = "Smoke", Count = 12, ... }, ... })
+        static int emitterSetLayers(lua_State *state) {
+            ParticleEmitter &emitter = requireEmitter(state);
+            luaL_checktype(state, 2, LUA_TTABLE);
+            const int count = lua_objlen(state, 2);
+            if (count > static_cast<int>(ParticleEmitter::kMaxLayers)) luaL_error(state, "too many particle layers");
+            // Errors are raised past every C++ object: a string of our own first.
+            char problem[160]{};
+            {
+                std::vector<ParticleLayer> layers(static_cast<std::size_t>(count));
+                for (int i = 1; i <= count && problem[0] == 0; ++i) {
+                    lua_rawgeti(state, 2, i);
+                    if (!lua_istable(state, -1)) std::snprintf(problem, sizeof problem, "particle layer %d is not a table", i);
+                    else for (lua_pushnil(state); problem[0] == 0 && lua_next(state, -2) != 0; lua_pop(state, 1)) {
+                        const char *key = lua_type(state, -2) == LUA_TSTRING ? lua_tostring(state, -2) : "?";
+                        ParticleLayer &layer = layers[static_cast<std::size_t>(i - 1)];
+                        bool known = false;
+                        try {
+                            if (lua_isboolean(state, -1)) known = layer.set(key, lua_toboolean(state, -1) != 0 ? 1.0f : 0.0f);
+                            else if (lua_type(state, -1) == LUA_TNUMBER) known = layer.set(key, static_cast<float>(lua_tonumber(state, -1)));
+                            else if (lua_type(state, -1) == LUA_TSTRING) known = layer.set(key, std::string_view{lua_tostring(state, -1)});
+                            else if (const float *v = lua_tovector(state, -1)) known = layer.set(key, glm::vec3{v[0], v[1], v[2]});
+                        } catch (const std::invalid_argument &error) {
+                            std::snprintf(problem, sizeof problem, "%s", error.what());
+                            known = true;
+                        }
+                        if (!known) std::snprintf(problem, sizeof problem, "particle layer %d: unknown field or wrong type '%s'", i, key);
+                    }
+                    lua_settop(state, 2);
+                }
+                if (problem[0] == 0) emitter.setLayers(std::move(layers));
+            }
+            if (problem[0] != 0) luaL_error(state, "%s", problem);
+            return 0;
+        }
+
+        // emitter:Burst(frame, velocity?, amount?)
+        static int emitterBurst(lua_State *state) {
+            ParticleEmitter &emitter = requireEmitter(state);
+            const PFrame frame = scripting::detail::checkPFrame(state, 2);
+            const glm::vec3 velocity = lua_isnoneornil(state, 3) ? glm::vec3{0.0f} : checkVector(state, 3);
+            const float amount = lua_isnoneornil(state, 4) ? 1.0f : checkFinite(state, 4);
+            if (amount < 0.0f) luaL_error(state, "Burst needs an amount of 0 or more");
+            emitter.burst(frame, velocity, amount);
+            return 0;
+        }
+
+        // emitter:SetFrame(frame)
+        static int emitterSetFrame(lua_State *state) {
+            ParticleEmitter &emitter = requireEmitter(state);
+            emitter.setFrame(scripting::detail::checkPFrame(state, 2));
+            return 0;
+        }
+
+        // emitter:Sweep(root, tip, color, life, glow, last?)
+        static int emitterSweep(lua_State *state) {
+            ParticleEmitter &emitter = requireEmitter(state);
+            const glm::vec3 root = checkVector(state, 2), tip = checkVector(state, 3), color = checkVector(state, 4);
+            const float life = checkFinite(state, 5), glow = checkFinite(state, 6);
+            emitter.sweep(root, tip, color, life, glow, lua_toboolean(state, 7) != 0);
+            return 0;
+        }
+
+        static int emitterClear(lua_State *state) {
+            requireEmitter(state).clear();
+            return 0;
+        }
+
+        static int emitterGetParticleCount(lua_State *state) {
+            lua_pushnumber(state, static_cast<double>(requireEmitter(state).particleCount()));
+            return 1;
+        }
+
         static int fluidClear(lua_State *state) {
             requireFluid(state).clear();
             return 0;
@@ -695,6 +778,13 @@ namespace york::engine {
                 if (key == "GetTreesNear") { pushMethod(state, forestGetTreesNear, "GetTreesNear"); return true; }
                 if (key == "PlaceTree") { pushMethod(state, forestPlaceTree, "PlaceTree"); return true; }
                 if (key == "ClearPlacedTrees") { pushMethod(state, forestClearPlacedTrees, "ClearPlacedTrees"); return true; }
+            } else if (dynamic_cast<ParticleEmitter *>(&instance) != nullptr) {
+                if (key == "SetLayers") { pushMethod(state, emitterSetLayers, "SetLayers"); return true; }
+                if (key == "Burst") { pushMethod(state, emitterBurst, "Burst"); return true; }
+                if (key == "SetFrame") { pushMethod(state, emitterSetFrame, "SetFrame"); return true; }
+                if (key == "Sweep") { pushMethod(state, emitterSweep, "Sweep"); return true; }
+                if (key == "Clear") { pushMethod(state, emitterClear, "Clear"); return true; }
+                if (key == "GetParticleCount") { pushMethod(state, emitterGetParticleCount, "GetParticleCount"); return true; }
             } else if (dynamic_cast<FluidInstance *>(&instance) != nullptr) {
                 if (key == "Emit") { pushMethod(state, fluidEmit, "Emit"); return true; }
                 if (key == "EmitStream") { pushMethod(state, fluidEmitStream, "EmitStream"); return true; }

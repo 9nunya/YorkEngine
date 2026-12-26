@@ -776,6 +776,35 @@ end
 declare extern type FluidImpactedSignal with
     function Connect(self, callback: (position: Vector3, normal: Vector3, speed: number, volume: number, hit: YorkInstance?) -> ()): Connection
 end
+
+-- Gives off particles: dust, sparks, smoke, mist, chips, auras. An effect is
+-- a list of layers (up to 16), each a table of any of:
+--   Kind = "Soft" | "Smoke" | "Dust" | "Spark" | "Droplet" | "Mist" | "Chip" |
+--          "Leaf" | "Flame" | "Ring" | "Flash" | "Star"
+--   Count (at each Burst), Rate (a second while Enabled), Delay, Life, LifeSpread
+--   Radius, Ring, Height (where they start, m), Speed, SpeedSpread, Spread
+--   (radians round the frame's forward), Outward, Rise, Inherit
+--   Gravity (times the World's), Drag, Turbulence, TurbulenceScale, Orbit, Pull
+--   Size, SizeEnd, SizeSpread, Stretch (s of its travel), Spin
+--   Color, ColorEnd (Vector3, linear), Alpha, AlphaEnd, FadeIn
+--   Glow (0: lit by the scene), Additive 0..1, Lit, Softness
+--   Bounce 0..1, Dies (where it hits), Attached (moves with the emitter)
+--   Trail (s of ribbon), TrailWidth, TrailKind (0 soft, 1 blade, 2 wisp)
+declare extern type ParticleEmitter extends YorkInstance with
+    Enabled: boolean
+    Scale: number
+    Speed: number
+    Tint: Color3
+    function SetLayers(self, layers: { { [string]: number | string | boolean | Vector3 } }): ()
+    -- Every layer's Count, times `amount` (1), thrown out at `frame`.
+    function Burst(self, frame: PFrame, velocity: Vector3?, amount: number?): ()
+    -- Where it gives them off while Enabled; call it as what it follows moves.
+    function SetFrame(self, frame: PFrame): ()
+    -- A blade's edge this frame, joined to the last one as a ribbon.
+    function Sweep(self, root: Vector3, tip: Vector3, color: Vector3, life: number, glow: number, last: boolean?): ()
+    function Clear(self): ()
+    function GetParticleCount(self): number
+end
 declare extern type Fluid extends YorkInstance with
     -- The FluidMaterial it is made of (nil: its first FluidMaterial child, else water).
     Material: FluidMaterial?
@@ -1646,6 +1675,7 @@ type InstanceClasses = {
     Forest: Forest,
     Grass: Grass,
     Fluid: Fluid,
+    ParticleEmitter: ParticleEmitter,
     FluidMaterial: FluidMaterial,
     WaterBody: WaterBody,
     BloomEffect: BloomEffect,

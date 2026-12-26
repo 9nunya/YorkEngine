@@ -13,6 +13,7 @@
 #include "engine/animation/animator_instance.hxx"
 #include "engine/animation/motion_matcher_instance.hxx"
 #include "engine/audio/sound_instance.hxx"
+#include "engine/particles/particle_emitter.hxx"
 #include "engine/render/vignette_instance.hxx"
 #include "engine/core/instance.hxx"
 #include "engine/core/model_instance.hxx"
@@ -892,6 +893,25 @@ namespace york::engine::reflection {
     }
 
     namespace {
+        ClassInfo particleEmitterClass() {
+            using P = ParticleEmitter;
+            ClassInfo info{.name = "ParticleEmitter", .base = "Instance", .insertCategory = "Rendering",
+                           .create = factory<P>("ParticleEmitter"), .matches = isA<P>()};
+            info.properties.push_back(property<P>("Enabled", "ParticleEmitter", PropertyType::Bool,
+                [](const P &i) -> PropertyValue { return i.enabled(); },
+                [](P &i, const PropertyValue &v) { i.setEnabled(asBool(v)); }));
+            info.properties.push_back(withRange(property<P>("Scale", "ParticleEmitter", PropertyType::Number,
+                [](const P &i) -> PropertyValue { return static_cast<double>(i.scale()); },
+                [](P &i, const PropertyValue &v) { i.setScale(asFloat(v)); }), 0.01, 100.0, 0.05));
+            info.properties.push_back(withRange(property<P>("Speed", "ParticleEmitter", PropertyType::Number,
+                [](const P &i) -> PropertyValue { return static_cast<double>(i.speed()); },
+                [](P &i, const PropertyValue &v) { i.setSpeed(asFloat(v)); }), 0.0, 10.0, 0.05));
+            info.properties.push_back(property<P>("Tint", "ParticleEmitter", PropertyType::Color,
+                [](const P &i) -> PropertyValue { return i.tint(); },
+                [](P &i, const PropertyValue &v) { i.setTint(asVector(v)); }));
+            return info;
+        }
+
         ClassInfo vignetteClass() {
             ClassInfo info{
                 .name = "Vignette",
@@ -1590,6 +1610,7 @@ namespace york::engine::reflection {
         for (ClassInfo &effect : effectClasses())
             classes_.push_back(std::move(effect));
         classes_.push_back(vignetteClass());
+        classes_.push_back(particleEmitterClass());
         classes_.push_back(attachmentClass());
         classes_.push_back(weldClass());
         classes_.push_back(ballSocketClass());
