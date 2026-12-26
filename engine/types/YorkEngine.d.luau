@@ -788,6 +788,10 @@ declare extern type Fluid extends YorkInstance with
     -- Fast drops that fly off on their own break up into spray droplets of
     -- the same volume (a breaking jet, a splash crown). On by default.
     SprayBreakup: boolean
+    -- Little liquid (an Emit up to 6 ml, an EmitStream under 4.5 mm in radius)
+    -- flies as threads that stay joined, stretch and part, instead of the
+    -- solver's 7.5 mm particles. On by default.
+    Threads: boolean
     -- Whether its drops cast shadows.
     CastShadows: boolean
     -- What it strikes is stained: MeshParts with StainResolution in its
@@ -812,6 +816,14 @@ declare extern type Fluid extends YorkInstance with
     function EmitSpray(self, origin: Vector3, velocity: Vector3, volume: number, spread: number?, minDiameter: number?, maxDiameter: number?): number
     -- Spray droplets in flight (one to two frames late).
     function GetSprayCount(self): number
+    -- `volume` m^3 thrown out at once within `spread` radians (0.4) of
+    -- `velocity`: ligaments that stretch, part and gather into drops, as
+    -- liquid struck out of something does.
+    function Splash(self, origin: Vector3, velocity: Vector3, volume: number, spread: number?): ()
+    -- `volume` m^3 let out on a skinned MeshPart at a skin vertex: it runs
+    -- down the skin, follows the pose, leaves a trail and drips where it can
+    -- go no lower. Call it every frame a wound bleeds. False: no such vertex.
+    function Bleed(self, mesh: MeshPart, vertex: number, volume: number): boolean
     -- A block filling `size` at `frame`, at rest density. Returns particles added.
     function EmitBox(self, frame: PFrame, size: Vector3, velocity: Vector3?): number
     function Clear(self): ()

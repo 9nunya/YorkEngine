@@ -11,6 +11,8 @@
 #include "engine/core/event.hxx"
 #include "engine/core/instance.hxx"
 #include "engine/fluid/fluid_material.hxx"
+#include "engine/fluid/fluid_skin_runs.hxx"
+#include "engine/fluid/fluid_threads.hxx"
 #include "engine/fluid/fluid_wall_runs.hxx"
 #include "engine/math/pframe.hxx"
 
@@ -98,7 +100,25 @@ namespace york::engine {
         [[nodiscard]] bool sprayBreakup() const noexcept { return sprayBreakup_; }
         void setSprayBreakup(bool value) { sprayBreakup_ = value; }
 
+        // Little liquid is threads (fluid_threads.hxx) instead of the solver's
+        // 7.5 mm particles: an Emit of at most kMostThreaded, an EmitStream
+        // thinner than kThinStream. They stay joined as they fly, and cost
+        // the GPU solver nothing. Off, everything goes to the solver.
+        static constexpr float kMostThreaded = 6.0e-6f; // m^3
+        static constexpr float kThinStream = 0.0045f;   // m, radius
+        [[nodiscard]] bool threadsEnabled() const noexcept { return threadsOn_; }
+        void setThreadsEnabled(bool value) { threadsOn_ = value; }
+
         // ---- Pouring ---------------------------------------------------------
+        // `volume` m^3 thrown out of `origin` all at once, within `spread`
+        // radians of `velocity`: ligaments that stretch, part and gather into
+        // drops, as liquid struck out of something does.
+        void splash(glm::vec3 origin, glm::vec3 velocity, float volume, float spread);
+        // `volume` m^3 let out on a skinned MeshPart's surface at `vertex`: it
+        // runs down the skin from there, follows the pose, leaves a trail, and
+        // drips where it can go no lower. Call it every frame a wound bleeds.
+        // False when the part has no such vertex.
+        bool bleed(MeshPartInstance &mesh, std::uint32_t vertex, float volume);
         // `volume` m^3 of liquid at `origin` moving at `velocity`: a ball of
         // particles at the solver's spacing, each thrown within `spread`
         // radians of `velocity` (a cone; 0 keeps them together as one blob).
@@ -178,6 +198,15 @@ namespace york::engine {
         // Its liquid on walls (the surface layer holds the rest).
         [[nodiscard]] fluid::WallRuns &wallRuns() noexcept { return wallRuns_; }
         [[nodiscard]] const fluid::WallRuns &wallRuns() const noexcept { return wallRuns_; }
+        [[nodiscard]] fluid::Threads &threads() noexcept { return threads_; }
+        [[nodiscard]] fluid::SkinRuns &skinRuns() noexcept { return skinRuns_; }
+        [[nodiscard]] fluid::LandingMarks &marks() noexcept { return marks_; }
+        // Advances the streams that are threads.
+        void pourThreads(float seconds);
+        // Drawn or moving without the solver.
+        [[nodiscard]] bool threadsBusy() const noexcept {
+            return !threads_.empty() || !skinRuns_.empty() || !thinStreams_.empty();
+        }
 
     private:
         double lastSprayVolume_{0.0};
@@ -204,6 +233,17 @@ namespace york::engine {
         int reported_{0};
         int sinceReport_{0};
         fluid::WallRuns wallRuns_;
+        bool threadsOn_{true};
+        fluid::Threads threads_;
+        fluid::SkinRuns skinRuns_;
+        fluid::LandingMarks marks_;
+        struct ThinStream {
+            std::uint64_t id{0};
+            glm::vec3 origin{0.0f}, velocity{0.0f};
+            float flowRate{0.0f}, remaining{0.0f};
+        };
+        std::vector<ThinStream> thinStreams_;
+        std::uint64_t streamId_{0};
     };
 }
 

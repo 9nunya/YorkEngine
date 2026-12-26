@@ -1292,6 +1292,10 @@ namespace york::engine::reflection {
                 [](const F &i) -> PropertyValue { return i.sprayBreakup(); },
                 [](F &i, const PropertyValue &v) { i.setSprayBreakup(asBool(v)); }));
             info.properties.push_back(property<F>(
+                "Threads", "Fluid", PropertyType::Bool,
+                [](const F &i) -> PropertyValue { return i.threadsEnabled(); },
+                [](F &i, const PropertyValue &v) { i.setThreadsEnabled(asBool(v)); }));
+            info.properties.push_back(property<F>(
                 "CastShadows", "Look", PropertyType::Bool,
                 [](const F &i) -> PropertyValue { return i.castShadows(); },
                 [](F &i, const PropertyValue &v) { i.setCastShadows(asBool(v)); }));

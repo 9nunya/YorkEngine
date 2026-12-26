@@ -173,6 +173,10 @@ namespace york::engine {
         // The fixed ground and terrain the surface layer lies on, over the box.
         void gatherGround(::york::fluid::LiquidFrame &frame, glm::vec3 low, glm::vec3 high);
         // The surface layer's report: which slots it holds liquid of.
+        // The threads, skin runs and landing marks of every Fluid, `seconds` on.
+        void stepThreads(float seconds);
+        // The Fluid's slot, a free one taken for it if it has none.
+        std::optional<uint32_t> claimSlot(FluidInstance &fluid);
         void processSurface(const ::york::fluid::SurfaceReport &report);
         // Frees the slots of Fluids with nothing left anywhere.
         void releaseIdle();
@@ -245,6 +249,11 @@ namespace york::engine {
 
         // The wall runs' decals per drawn Fluid, until the next build.
         std::vector<std::vector<render::FluidStain>> stainStore_;
+        std::vector<std::vector<render::FluidSegment>> threadStore_;
+        std::vector<std::vector<render::FluidSegment>> trailStore_;
+        // Frames a slot is kept after liquid was put on the surface for it by
+        // hand: until the layer has reported it.
+        std::array<int, ::york::fluid::MpmSolver::kMaxMaterials> justDrained_{};
     };
 }
 

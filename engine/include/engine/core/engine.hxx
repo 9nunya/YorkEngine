@@ -472,6 +472,7 @@ namespace york::engine {
             std::vector<render::FluidDraw> fluids;
             // Backing store for every liquid's stains span, concatenated.
             std::vector<render::FluidStain> stainStore;
+            std::vector<render::FluidSegment> segmentStore;
             // The GPU liquid's commands for this frame (FluidSystem::takeFrame).
             std::optional<::york::fluid::LiquidFrame> liquid;
             std::vector<types::Light> lights;

@@ -258,6 +258,7 @@ namespace york::editor {
                 {"Fluid.EmitStream", "Pours a coherent jet of radius and flow rate for duration seconds."},
                 {"Fluid.EmitBox", "Fills a box at a PFrame with liquid at rest density."},
                 {"Fluid.EmitSpray", "Throws volume m^3 of millimetre droplets within spread radians of velocity."},
+                {"Fluid.Threads", "Little liquid flies as threads that stay joined, stretch and part."},
                 {"Fluid.SprayBreakup", "Fast drops flying off on their own break up into spray droplets."},
                 {"Fluid.GetSprayCount", "Spray droplets in flight, one to two frames late."},
                 {"Fluid.Impacted", "Fires with position, normal, speed, volume and the Instance hit."},

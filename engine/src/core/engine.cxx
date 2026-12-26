@@ -2668,6 +2668,16 @@ namespace york::engine {
         std::size_t stainTotal = 0;
         for (const render::FluidDraw &fluid : frameFluids_)
             stainTotal += fluid.stains.size();
+        std::size_t segmentTotal = 0;
+        for (const render::FluidDraw &fluid : frameFluids_)
+            segmentTotal += fluid.threads.size() + fluid.trails.size();
+        snapshot.segmentStore.clear();
+        snapshot.segmentStore.reserve(segmentTotal);
+        const auto keepSegments = [&snapshot](const std::span<const render::FluidSegment> segments) {
+            const std::size_t offset = snapshot.segmentStore.size();
+            snapshot.segmentStore.insert(snapshot.segmentStore.end(), segments.begin(), segments.end());
+            return std::span<const render::FluidSegment>(snapshot.segmentStore.data() + offset, segments.size());
+        };
         snapshot.stainStore.clear();
         snapshot.stainStore.reserve(stainTotal);
         for (render::FluidDraw fluid : frameFluids_) {
@@ -2675,6 +2685,8 @@ namespace york::engine {
             snapshot.stainStore.insert(snapshot.stainStore.end(), fluid.stains.begin(), fluid.stains.end());
             fluid.stains = std::span<const render::FluidStain>(snapshot.stainStore.data() + stainOffset,
                                                                fluid.stains.size());
+            fluid.threads = keepSegments(fluid.threads);
+            fluid.trails = keepSegments(fluid.trails);
             snapshot.fluids.push_back(fluid);
         }
 

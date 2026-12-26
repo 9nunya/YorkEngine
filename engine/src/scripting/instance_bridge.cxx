@@ -616,6 +616,40 @@ namespace york::engine {
             return 1;
         }
 
+        // fluid:Splash(origin, velocity, volume, spread?): thrown out at once as
+        // ligaments that part into drops.
+        static int fluidSplash(lua_State *state) {
+            FluidInstance &fluid = requireFluid(state);
+            const glm::vec3 origin = checkVector(state, 2);
+            const glm::vec3 velocity = checkVector(state, 3);
+            const float volume = checkFinite(state, 4);
+            const float spread = lua_isnoneornil(state, 5) ? 0.4f : checkFinite(state, 5);
+            try {
+                fluid.splash(origin, velocity, volume, spread);
+            } catch (const std::invalid_argument &error) {
+                luaL_error(state, "%s", error.what());
+            }
+            return 0;
+        }
+
+        // fluid:Bleed(mesh, vertex, volume) -> boolean: let out on the skin.
+        static int fluidBleed(lua_State *state) {
+            FluidInstance &fluid = requireFluid(state);
+            auto *mesh = dynamic_cast<MeshPartInstance *>(requireInstance(state, 2));
+            if (mesh == nullptr || !mesh->skinned()) luaL_error(state, "Bleed needs a skinned MeshPart");
+            const float vertex = checkFinite(state, 3);
+            const float volume = checkFinite(state, 4);
+            if (vertex < 0.0f) luaL_error(state, "Bleed needs a vertex of 0 or more");
+            bool bled = false;
+            try {
+                bled = fluid.bleed(*mesh, static_cast<std::uint32_t>(vertex), volume);
+            } catch (const std::invalid_argument &error) {
+                luaL_error(state, "%s", error.what());
+            }
+            lua_pushboolean(state, bled);
+            return 1;
+        }
+
         static int fluidClear(lua_State *state) {
             requireFluid(state).clear();
             return 0;
@@ -649,6 +683,8 @@ namespace york::engine {
                 if (key == "Emit") { pushMethod(state, fluidEmit, "Emit"); return true; }
                 if (key == "EmitStream") { pushMethod(state, fluidEmitStream, "EmitStream"); return true; }
                 if (key == "EmitBox") { pushMethod(state, fluidEmitBox, "EmitBox"); return true; }
+                if (key == "Splash") { pushMethod(state, fluidSplash, "Splash"); return true; }
+                if (key == "Bleed") { pushMethod(state, fluidBleed, "Bleed"); return true; }
                 if (key == "EmitSpray") { pushMethod(state, fluidEmitSpray, "EmitSpray"); return true; }
                 if (key == "GetSprayCount") { pushMethod(state, fluidGetSprayCount, "GetSprayCount"); return true; }
                 if (key == "Clear") { pushMethod(state, fluidClear, "Clear"); return true; }
