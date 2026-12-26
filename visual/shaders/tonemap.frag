@@ -74,5 +74,6 @@ void main() {
     vec3 plain = toneMapAces(color);
     color = tonemap.film.x > 0.0 ? mix(plain, toneMapFilm(color), tonemap.film.x) : plain;
     color = filmGrain(color, gl_FragCoord.xy, tonemap.params.w, tonemap.film2.x);
-    outColor = vec4(tonemap.params.z > 0.5 ? encodeSrgb(color) : color, 1.0);
+    // How bright it looks goes along for the edge search in aa.frag.
+    outColor = vec4(tonemap.params.z > 0.5 ? encodeSrgb(color) : color, dot(sqrt(color), vec3(0.299, 0.587, 0.114)));
 }

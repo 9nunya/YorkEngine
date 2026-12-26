@@ -307,6 +307,8 @@ namespace york::render {
         std::unique_ptr<FluidRenderer> fluidRenderer_;
         // Null until a frame asks for liquid, and if it could not be made.
         [[nodiscard]] fluid::LiquidWorld *liquidWorld();
+        // The liquid that failed, kept: frames in flight may still read its buffers.
+        std::unique_ptr<fluid::LiquidWorld> failedLiquid_;
         std::unique_ptr<fluid::LiquidWorld> liquid_;
         bool liquidFailed_{false};
         std::vector<fluid::LiquidResult> liquidResults_;
@@ -337,6 +339,24 @@ namespace york::render {
         // Scratch for drawing solid objects nearest first.
         mutable std::vector<std::pair<uint32_t, std::size_t>> nearFirst_;
         mutable std::vector<std::size_t> nearFirstItems_;
+        // The solid draws of this pass, shaded once all their depth is down.
+        struct ObjectConstants {
+            glm::mat4 model;
+            glm::vec4 color;
+            glm::vec4 params;
+        };
+        struct LaterDraw {
+            vk::Pipeline pipeline;
+            vk::DescriptorSet material, wound, stain;
+            uint32_t object, indexCount, firstIndex;
+        };
+        struct LaterObject {
+            vk::Buffer vertices, indices;
+            vk::DeviceSize vertexOffset;
+            ObjectConstants constants;
+        };
+        mutable std::vector<LaterDraw> laterDraws_;
+        mutable std::vector<LaterObject> laterObjects_;
         std::unique_ptr<ShadowMap> lampFixed_;
         std::unique_ptr<ShadowMap> lampLive_;
         std::array<LampTile, types::kMaxFrameLights> lampTiles_{};

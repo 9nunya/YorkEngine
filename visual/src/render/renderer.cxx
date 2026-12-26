@@ -191,8 +191,7 @@ namespace york::render {
     Renderer::~Renderer() {
         // A failed device initialization must not turn into a crash during
         // exception unwinding; the null device has nothing to wait for.
-        if (device_.isInitialized())
-            device_.getDevice().waitIdle();
+        device_.drain();
         if (gpuTimingEnabled_)
             gpu_markers::destroy();
     }
@@ -913,7 +912,7 @@ namespace york::render {
                 liquidFrames_[frameIndex] = liquid_->record(*commandBuffer);
             } catch (const std::exception &error) {
                 LOG_ERROR("the GPU liquid could not step and is switched off: {}", error.what());
-                liquid_.reset();
+                failedLiquid_ = std::move(liquid_);
                 liquidFailed_ = true;
             }
         }
@@ -1141,6 +1140,19 @@ namespace york::render {
         if (frame.sky.enabled)
             atmosphere_->recordSky(commandBuffer, frameIndex, frameSet, extent);
         commandBuffer.endRendering();
+        // Intel's Windows driver keeps this pass's number of colour targets, and
+        // crashes in the next pass without depth that has another number (the
+        // screen passes: one). An empty pass with one and the depth resets it.
+        static const bool intel = device_.getPhysicalDevice().getProperties().vendorID == 0x8086u;
+        if (intel) {
+            vk::RenderingAttachmentInfo kept;
+            kept.imageView = depthBuffer.view();
+            kept.imageLayout = vk::ImageLayout::eDepthStencilAttachmentOptimal;
+            kept.loadOp = vk::AttachmentLoadOp::eLoad;
+            kept.storeOp = vk::AttachmentStoreOp::eStore;
+            commandBuffer.beginRendering(RenderPipeline::depthOnlyRendering(vk::Rect2D{{0, 0}, {1, 1}}, kept));
+            commandBuffer.endRendering();
+        }
         writeGpuStage(commandBuffer, frameIndex, AfterOpaque);
         gpu_markers::mark(commandBuffer, "opaque: sky");
 
@@ -2311,6 +2323,21 @@ namespace york::render {
                 nearFirstItems_.push_back(index);
             visible = &nearFirstItems_;
         }
+        // Even so most pixels were shaded twice and more (2.4 times on the
+        // measured scene): draw the depth of it all first, which costs next to
+        // nothing, then shade only what is in sight.
+        static const bool depthFirstAllowed = [] {
+            const char *forced = std::getenv("YORK_DEPTH_FIRST");
+            return forced == nullptr || forced[0] != '0';
+        }();
+        const bool depthFirst = depthFirstAllowed && nearFirst && !shadowPass && !transparentPass && bindMaterials &&
+                                surfaces == Surfaces::Solid && pipeline.getDepthFirstPipeline();
+        if (depthFirst) {
+            laterDraws_.clear();
+            laterObjects_.clear();
+            boundPipeline = pipeline.getDepthFirstPipeline();
+            commandBuffer.bindPipeline(vk::PipelineBindPoint::eGraphics, boundPipeline);
+        }
         const auto candidateCount = visible ? visible->size() : frame.items.size();
         for (std::size_t index = 0; index < candidateCount; ++index) {
             const auto itemIndex = visible ? (*visible)[index] : index;
@@ -2365,11 +2392,7 @@ namespace york::render {
                     sizeof(clip),
                     &clip);
             } else {
-                struct ObjectConstants {
-                    glm::mat4 model;
-                    glm::vec4 color;
-                    glm::vec4 params;
-                } constants{item.worldTransform, item.color,
+                const ObjectConstants constants{item.worldTransform, item.color,
                             {item.roughnessOverride, item.stainAbsorbency,
                              // Bit 0 open water, then the lights it need not ask.
                              static_cast<float>((item.waterSurface ? 1u : 0u) |
@@ -2382,6 +2405,8 @@ namespace york::render {
                     0,
                     sizeof(constants),
                     &constants);
+                if (depthFirst)
+                    laterObjects_.push_back({vertexBuffer, geometry.getIndexBuffer(), vertexOffset, constants});
             }
 
             // A deformed (skinned) item always draws its full-detail indices.
@@ -2436,6 +2461,7 @@ namespace york::render {
                         variant.marked = woundSet != woundAtlases_->defaultSampleSet() ||
                                          stainSet != stainAtlases_->defaultSampleSet();
                         variant.lite = lite_;
+                        variant.colourOnly = frame.post.ambientOcclusion <= 0.0f && frame.post.reflections <= 0.0f;
                         variant.cut = !solid && !isTransparent;
                         variant.blended = isTransparent;
                         return pipeline.getMaterialPipeline(variant);
@@ -2443,6 +2469,14 @@ namespace york::render {
                     const vk::Pipeline wantedPipeline = shadowPass
                         ? solid ? *pipeline.getSolidShadowPipeline() : *pipeline.getShadowPipeline()
                         : materialPipeline();
+                    if (depthFirst) {
+                        commandBuffer.drawIndexed(range->indexCount, 1, range->firstIndex, 0, 0);
+                        laterDraws_.push_back({wantedPipeline, materialSet, woundSet, stainSet,
+                                               static_cast<uint32_t>(laterObjects_.size() - 1),
+                                               range->indexCount, range->firstIndex});
+                        gTriangles.scene += range->indexCount / 3;
+                        continue;
+                    }
                     if (wantedPipeline != boundPipeline) {
                         commandBuffer.bindPipeline(vk::PipelineBindPoint::eGraphics, wantedPipeline);
                         boundPipeline = wantedPipeline;
@@ -2484,6 +2518,34 @@ namespace york::render {
                     range->indexCount / 3;
             }
         }
+        if (!depthFirst)
+            return;
+        uint32_t boundObject = ~0u;
+        const auto bindSet = [&](const uint32_t slot, vk::DescriptorSet &bound, const vk::DescriptorSet wanted) {
+            if (bound == wanted)
+                return;
+            commandBuffer.bindDescriptorSets(vk::PipelineBindPoint::eGraphics, pipelineLayout, slot, std::array{wanted}, {});
+            bound = wanted;
+        };
+        for (const LaterDraw &draw : laterDraws_) {
+            if (draw.object != boundObject) {
+                const LaterObject &object = laterObjects_[draw.object];
+                commandBuffer.bindVertexBuffers(0, object.vertices, object.vertexOffset);
+                commandBuffer.bindIndexBuffer(object.indices, 0, vk::IndexType::eUint32);
+                commandBuffer.pushConstants<ObjectConstants>(
+                    pipelineLayout, vk::ShaderStageFlagBits::eVertex | vk::ShaderStageFlagBits::eFragment, 0,
+                    object.constants);
+                boundObject = draw.object;
+            }
+            if (draw.pipeline != boundPipeline) {
+                commandBuffer.bindPipeline(vk::PipelineBindPoint::eGraphics, draw.pipeline);
+                boundPipeline = draw.pipeline;
+            }
+            bindSet(1, boundMaterial, draw.material);
+            bindSet(2, boundStain, draw.stain);
+            bindSet(3, boundWound, draw.wound);
+            commandBuffer.drawIndexed(draw.indexCount, 1, draw.firstIndex, 0, 0);
+        }
     }
 
     void Renderer::recordVelocity(vk::raii::CommandBuffer &commandBuffer, const uint32_t frameIndex,
@@ -2492,6 +2554,11 @@ namespace york::render {
         postProcess_->setPartsMoved(false);
         if (frame.post.motionBlur <= 0.0f && frame.post.antiAliasing != AntiAliasing::TAA) {
             previousPartsViewProj_.reset();
+            // FXAA's shader names it without reading it.
+            transitionImageLayout(commandBuffer, postProcess_->velocityImage(frameIndex), vk::ImageAspectFlagBits::eColor,
+                                  vk::ImageLayout::eUndefined, vk::ImageLayout::eShaderReadOnlyOptimal,
+                                  vk::PipelineStageFlagBits::eFragmentShader, vk::AccessFlagBits::eNone,
+                                  vk::PipelineStageFlagBits::eFragmentShader, vk::AccessFlagBits::eShaderRead);
             return;
         }
         transitionImageLayout(commandBuffer, postProcess_->velocityImage(frameIndex), vk::ImageAspectFlagBits::eColor,
@@ -2708,7 +2775,7 @@ namespace york::render {
             depth.loadOp = casters == Casters::Fixed ? vk::AttachmentLoadOp::eClear : vk::AttachmentLoadOp::eLoad;
             depth.storeOp = vk::AttachmentStoreOp::eStore;
             depth.clearValue = {.depthStencil = {.depth = 1.0f, .stencil = 0}};
-            commandBuffer.beginRendering(vk::RenderingInfo{.renderArea = rect, .layerCount = 1, .pDepthAttachment = &depth});
+            commandBuffer.beginRendering(RenderPipeline::depthOnlyRendering(rect, depth));
             commandBuffer.bindPipeline(vk::PipelineBindPoint::eGraphics, pipeline_.getShadowPipeline());
             commandBuffer.bindDescriptorSets(vk::PipelineBindPoint::eGraphics, *pipeline_.getShadowPipelineLayout(), 0,
                                              *descriptorSets_[frameIndex], {});
@@ -2833,11 +2900,8 @@ namespace york::render {
             depthAttachment.imageLayout = drawLayout;
             depthAttachment.loadOp = vk::AttachmentLoadOp::eLoad;
             depthAttachment.storeOp = vk::AttachmentStoreOp::eStore;
-            vk::RenderingInfo renderingInfo;
-            renderingInfo.renderArea = vk::Rect2D{{0, 0}, atlas.extent()};
-            renderingInfo.layerCount = 1;
-            renderingInfo.pDepthAttachment = &depthAttachment;
-            commandBuffer.beginRendering(renderingInfo);
+            commandBuffer.beginRendering(
+                RenderPipeline::depthOnlyRendering(vk::Rect2D{{0, 0}, atlas.extent()}, depthAttachment));
             commandBuffer.bindPipeline(vk::PipelineBindPoint::eGraphics, pipeline_.getShadowPipeline());
             const std::array sets{*descriptorSets_[frameIndex]};
             commandBuffer.bindDescriptorSets(vk::PipelineBindPoint::eGraphics, *pipeline_.getShadowPipelineLayout(),
@@ -2961,15 +3025,7 @@ namespace york::render {
         depthAttachment.clearValue = {.depthStencil = {.depth = 1.0f, .stencil = 0}};
 
         const vk::Extent2D shadowExtent = shadowMap_->extent();
-        vk::RenderingInfo renderingInfo;
-        renderingInfo.renderArea = vk::Rect2D{{0, 0}, shadowExtent};
-        renderingInfo.layerCount = 1;
-        // A depth-only pass: no color attachments at all.
-        renderingInfo.colorAttachmentCount = 0;
-        renderingInfo.pColorAttachments = nullptr;
-        renderingInfo.pDepthAttachment = &depthAttachment;
-
-        commandBuffer.beginRendering(renderingInfo);
+        commandBuffer.beginRendering(RenderPipeline::depthOnlyRendering(vk::Rect2D{{0, 0}, shadowExtent}, depthAttachment));
 
         commandBuffer.bindPipeline(vk::PipelineBindPoint::eGraphics, pipeline_.getShadowPipeline());
 
@@ -3271,7 +3327,7 @@ namespace york::render {
             world->step(frame);
         } catch (const std::exception &error) {
             LOG_ERROR("the GPU liquid could not step and is switched off: {}", error.what());
-            liquid_.reset();
+            failedLiquid_ = std::move(liquid_);
             liquidFailed_ = true;
             return;
         }

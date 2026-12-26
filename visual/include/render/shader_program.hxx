@@ -38,6 +38,8 @@ namespace york::render {
         std::vector<ShaderMeta> shaders;
         std::vector<ShaderVertexAttribute> vertexAttributes; // binding 0
         bool depthOnly{false};
+        // Depth alone, but inside the opaque scene pass, whose colours it leaves be.
+        bool depthFirst{false};
         bool depthWrite{true};
         bool depthBias{false};
         float depthBiasConstantFactor{2.0f};

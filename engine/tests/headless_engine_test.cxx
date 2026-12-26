@@ -35,11 +35,20 @@ namespace {
         check(mac.preset == "High" && drawn(mac, 1280, 720) > 0.92, "an M1 Pro runs High at a full 720p");
         const auto big = pick(0.44, true, true, 3840, 2160, 60);
         check(big.preset == "High" && drawn(big, 3840, 2160) < 8.0, "an M1 Pro scales 4K up");
-        // Whatever the machine, a 720p screen gets every pixel of its own.
-        for (const double passMs : {0.0, 0.05, 0.44, 1.2, 1.5, 6.0, 50.0})
+        // A 720p screen gets every pixel of its own, but for the slowest chips.
+        for (const double passMs : {0.0, 0.05, 0.44, 1.2, 1.5})
             for (const int refresh : {0, 60, 120, 240})
                 check(drawn(pick(passMs, false, true, 1280, 720, refresh), 1280, 720) > 0.92, "720p was scaled up");
-        check(pick(1.2, false, true, 1920, 1080, 60).preset == "Low", "an Iris Xe runs Low");
+        const auto xe = pick(1.2, false, true, 1920, 1080, 60);
+        check(xe.preset == "Low" && drawn(xe, 1920, 1080) > 0.92, "an Iris Xe runs Low at a full 720p");
+        const auto uhd = pick(4.6, false, true, 1920, 1080, 60);
+        check(uhd.preset == "Low" && uhd.pixelBudget >= 0.5f && uhd.pixelBudget < 0.7f, "a UHD 630 draws fewer pixels");
+        {
+            GraphicsService graphics;
+            graphics.setDetectedPreset(uhd);
+            check(graphics.applyPreset("Low") && graphics.settings().pixelBudget == uhd.pixelBudget &&
+                  graphics.settings().preset == "Low", "Low chosen by hand ignored what the GPU can do");
+        }
         check(pick(0.1, false, false, 1920, 1080, 60).preset == "Ultra", "a fast card runs Ultra");
     }
 }

@@ -423,15 +423,16 @@ namespace york::render {
             .depthTestEnable = depthTest, .depthWriteEnable = depthTest, .depthCompareOp = vk::CompareOp::eLess,
         };
         const vk::PipelineColorBlendAttachmentState blend = blendState(additive);
-        const vk::PipelineColorBlendStateCreateInfo colorBlend{.attachmentCount = shadow ? 0u : 1u,
+        const vk::PipelineColorBlendStateCreateInfo colorBlend{.attachmentCount = 1u,
                                                                .pAttachments = &blend};
         constexpr vk::DynamicState dynamicStates[]{vk::DynamicState::eViewport, vk::DynamicState::eScissor};
         const vk::PipelineDynamicStateCreateInfo dynamic{
             .dynamicStateCount = static_cast<uint32_t>(std::size(dynamicStates)), .pDynamicStates = dynamicStates,
         };
         vk::PipelineRenderingCreateInfo rendering;
-        rendering.colorAttachmentCount = shadow ? 0 : 1;
-        rendering.pColorAttachmentFormats = shadow ? nullptr : &color;
+        // Shadow casters: undefined (RenderPipeline::depthOnlyRendering).
+        rendering.colorAttachmentCount = 1;
+        rendering.pColorAttachmentFormats = &color;
         rendering.depthAttachmentFormat = depth;
 
         vk::GraphicsPipelineCreateInfo createInfo;

@@ -527,7 +527,9 @@ namespace york::render {
             .imageType = vk::ImageType::e2D, .format = kLayerFormat, .extent = {extent.width, extent.height, 1},
             .mipLevels = 1, .arrayLayers = 1, .samples = vk::SampleCountFlagBits::e1,
             .tiling = vk::ImageTiling::eOptimal,
-            .usage = vk::ImageUsageFlagBits::eColorAttachment | vk::ImageUsageFlagBits::eSampled,
+            // Cleared before its first use (primeLayer).
+            .usage = vk::ImageUsageFlagBits::eColorAttachment | vk::ImageUsageFlagBits::eSampled |
+                     vk::ImageUsageFlagBits::eTransferDst,
             .sharingMode = vk::SharingMode::eExclusive, .initialLayout = vk::ImageLayout::eUndefined,
         });
         const vk::MemoryRequirements requirements = result.image.getMemoryRequirements();
@@ -566,11 +568,17 @@ namespace york::render {
     }
 
     void Atmosphere::rebuildSlot(Slot &slot, const vk::Extent2D extent) {
+        // The other slot's frame may still read this one's layers as its history.
+        device_.getQueue().waitIdle();
         slot.set = nullptr;
         slot.extent = extent;
         // Clouds are quarter resolution (amortised over time); fog is half, or quarter.
         slot.clouds = createImage2D(quarter(extent));
         slot.fog = createImage2D(fogDivisor_ == 4 ? quarter(extent) : half(extent));
+        // Both are bound whether or not this frame draws them (no fog, no
+        // sky): they must hold something, in the layout they are read in.
+        primeLayer(slot.clouds);
+        primeLayer(slot.fog);
         const vk::DescriptorSetLayout layout = *setLayout_;
         auto sets = device_.getDevice().allocateDescriptorSets(vk::DescriptorSetAllocateInfo{
             .descriptorPool = *pool_, .descriptorSetCount = 1, .pSetLayouts = &layout});

@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "platform/boot_timeline.hxx"
+#include "platform/crash_report.hxx"
 #include "engine/core/engine.hxx"
 #include "engine/pack/game_pack.hxx"
 #include "engine/platform/platform.hxx"
@@ -80,6 +81,7 @@ namespace {
 }
 
 int main(int argc, char **argv) {
+    york::platform::reportCrashes();
     york::platform::boot::begin();
     try {
         const fs::path executable = executableDirectory();

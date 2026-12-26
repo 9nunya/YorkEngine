@@ -20,6 +20,10 @@ namespace york::render {
 
         [[nodiscard]] inline vk::raii::PhysicalDevice getPhysicalDevice() const
             { return physicalDevice_; }
+        // Waits for the GPU to finish, for whoever is about to go away. A GPU the
+        // driver has reset has nothing left to finish: not an error here, where
+        // throwing would end the program on the spot.
+        void drain() const noexcept;
         [[nodiscard]] inline const vk::raii::Device &getDevice() const
             { return device_; }
         [[nodiscard]] inline vk::raii::Queue getQueue() const

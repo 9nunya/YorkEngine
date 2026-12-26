@@ -1,10 +1,15 @@
 #include "render/device.hxx"
+#include <utility>
+#include <cstdio>
+#include <atomic>
+#include <cstdlib>
 #include <limits>
 #include <iostream>
 #include <map>
 #include <string_view>
 #include <vector>
 
+#include "render/gpu_markers.hxx"
 #include "util/logger.hxx"
 #include "render/vulkan_loader.hxx"
 
@@ -52,8 +57,18 @@ namespace york::render {
     }
 
     Device::~Device() {
-        if (initialized_ && !uploads_.empty())
+        if (!uploads_.empty())
+            drain();
+    }
+
+    void Device::drain() const noexcept {
+        if (!initialized_)
+            return;
+        try {
             device_.waitIdle();
+        } catch (const std::exception &error) {
+            LOG_WARN("the GPU could not be waited for: {}", error.what());
+        }
     }
 
     void Device::submitUpload(Upload upload) {
@@ -155,6 +170,43 @@ namespace york::render {
         return supportsVulkan1_3 && supportsGraphics && supportsAllRequiredExtensions && supportsRequiredFeatures;
     }
 
+    namespace {
+        PFN_vkCreateGraphicsPipelines createGraphicsPipelines{};
+        PFN_vkCreateComputePipelines createComputePipelines{};
+        std::atomic<int> pipelinesTraced{};
+
+        void traceLine(const char *what, const int n, const char *state) {
+            std::fprintf(stderr, "[pipeline] %s %d %s\n", what, n, state);
+            std::fflush(stderr);
+        }
+
+        VKAPI_ATTR VkResult VKAPI_CALL tracedGraphics(const VkDevice device, const VkPipelineCache cache,
+                                                      const uint32_t count, const VkGraphicsPipelineCreateInfo *infos,
+                                                      const VkAllocationCallbacks *callbacks, VkPipeline *out) {
+            const int n = ++pipelinesTraced;
+            traceLine("graphics", n, "start");
+            const VkResult result = createGraphicsPipelines(device, cache, count, infos, callbacks, out);
+            traceLine("graphics", n, "made");
+            return result;
+        }
+
+        VKAPI_ATTR VkResult VKAPI_CALL tracedCompute(const VkDevice device, const VkPipelineCache cache,
+                                                     const uint32_t count, const VkComputePipelineCreateInfo *infos,
+                                                     const VkAllocationCallbacks *callbacks, VkPipeline *out) {
+            const int n = ++pipelinesTraced;
+            traceLine("compute", n, "start");
+            const VkResult result = createComputePipelines(device, cache, count, infos, callbacks, out);
+            traceLine("compute", n, "made");
+            return result;
+        }
+
+        void tracePipelines(const vk::raii::Device &device) {
+            auto *table = const_cast<vk::raii::detail::DeviceDispatcher *>(device.getDispatcher());
+            createGraphicsPipelines = std::exchange(table->vkCreateGraphicsPipelines, &tracedGraphics);
+            createComputePipelines = std::exchange(table->vkCreateComputePipelines, &tracedCompute);
+        }
+    }
+
     void Device::pickPhysicalDevice() {
         const auto physicalDevices = instance_.enumeratePhysicalDevices();
         if (physicalDevices.empty())
@@ -170,6 +222,10 @@ namespace york::render {
 
             if (deviceProperties.deviceType == vk::PhysicalDeviceType::eDiscreteGpu) score += 1000;
             score += deviceProperties.limits.maxImageDimension2D;
+            // YORK_GPU: part of the name of the one to use, where there are several.
+            if (const char *wanted = std::getenv("YORK_GPU"); wanted != nullptr && *wanted &&
+                std::string_view{deviceProperties.deviceName.data()}.find(wanted) != std::string_view::npos)
+                score += 1000000;
             if (!isDeviceSuitable(pd)) continue;
 
             candidates.insert(std::make_pair(score, pd));
@@ -326,11 +382,30 @@ namespace york::render {
             capabilities_.drawIndirectFirstInstance;
         featureChain.get<vk::PhysicalDeviceFeatures2>().features.samplerAnisotropy =
             capabilities_.maxSamplerAnisotropy > 1.0f;
+        // Reads and writes past a buffer's end do nothing, where otherwise the driver
+        // resets the GPU and the game with it. No cost could be measured on a Quadro
+        // RTX 3000 or a UHD 630; Apple's GPUs are left as they are. YORK_ROBUST=0 or 1
+        // decides it by hand.
+#if defined(__APPLE__)
+        constexpr bool kRobust = false;
+#else
+        constexpr bool kRobust = true;
+#endif
+        const char *robust = std::getenv("YORK_ROBUST");
+        if (robust != nullptr ? robust[0] == '1' : kRobust)
+            featureChain.get<vk::PhysicalDeviceFeatures2>().features.robustBufferAccess = vk::True;
         vk::PhysicalDeviceVulkan12Features vulkan12{};
         vulkan12.timelineSemaphore = capabilities_.timelineSemaphore;
         vulkan12.pNext = featureChain.get<vk::PhysicalDeviceVulkan13Features>().pNext;
         featureChain.get<vk::PhysicalDeviceVulkan13Features>().pNext = &vulkan12;
-        const auto extensions = requiredDeviceExtensions();
+        auto extensions = requiredDeviceExtensions();
+        // Costs nothing, and says which pass a GPU was in when the driver reset it.
+        const bool checkpoints = std::ranges::any_of(physicalDevice_.enumerateDeviceExtensionProperties(), [](const auto &has) {
+            return std::strcmp(has.extensionName, vk::NVDeviceDiagnosticCheckpointsExtensionName) == 0;
+        });
+        if (checkpoints)
+            extensions.push_back(vk::NVDeviceDiagnosticCheckpointsExtensionName);
+        gpu_markers::useCheckpoints(checkpoints);
         vk::DeviceCreateInfo deviceCreateInfo{
             .pNext = &featureChain.get<vk::PhysicalDeviceFeatures2>(),
             .queueCreateInfoCount = static_cast<uint32_t>(queueCreateInfos.size()),
@@ -340,6 +415,10 @@ namespace york::render {
         };
 
         device_ = vk::raii::Device(physicalDevice_, deviceCreateInfo);
+        // YORK_TRACE_PIPELINES=1: a line before and after each pipeline is made,
+        // to name the one a driver dies on.
+        if (const char *trace = std::getenv("YORK_TRACE_PIPELINES"); trace != nullptr && trace[0] == '1')
+            tracePipelines(device_);
         queue_ = vk::raii::Queue(device_, gQueueIndex, 0);
         transferQueue_ = vk::raii::Queue(device_, transferQueueIndex, 0);
     }

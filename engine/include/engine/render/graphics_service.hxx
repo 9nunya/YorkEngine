@@ -87,10 +87,12 @@ namespace york::engine {
         // The most a GPU can run smoothly on a screen of `pixels`: a preset,
         // and how many million pixels it may render of them (0 = every one).
         // Fits the screen's refresh if it can: just missing it shows some
-        // frames twice as long as others. Never under 1280x720, so a 720p screen is never scaled up to.
+        // frames twice as long as others. Under 1280x720 only on the slowest chips.
         struct Pick {
             std::string preset;
             float pixelBudget{0.0f};
+            // What Low may draw here, whether it was picked or chosen by hand.
+            float lowBudget{0.95f};
         };
         [[nodiscard]] static Pick presetFor(const render::GpuRating &gpu, double pixels, int refreshHz = 0);
         // Remembers what "Auto" stands for.

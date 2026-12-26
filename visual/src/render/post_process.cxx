@@ -71,6 +71,12 @@ namespace york::render {
         [[nodiscard]] bool isSrgb(const vk::Format format) {
             return format == vk::Format::eB8G8R8A8Srgb || format == vk::Format::eR8G8B8A8Srgb;
         }
+
+        // FXAA's tonemapped picture: encoded the way the output is, by the format
+        // or by the tonemap shader, its luma in alpha.
+        vk::Format fxaaFormat(const vk::Format output) {
+            return isSrgb(output) ? vk::Format::eR8G8B8A8Srgb : vk::Format::eR8G8B8A8Unorm;
+        }
     }
 
     PostProcess::PostProcess(Device &device, const RenderPipeline &pipeline)
@@ -261,6 +267,7 @@ namespace york::render {
         tonemapPipeline_ = buildPipeline("tonemap.frag", outputFormat_, tonemapPipelineLayout_, false);
         tonemapLdrPipeline_ = buildPipeline("tonemap.frag", RenderPipeline::kSceneColorFormat, tonemapPipelineLayout_, false);
         presentPipeline_ = buildPipeline("aa_present.frag", outputFormat_, singlePipelineLayout_, false);
+        tonemapFxaaPipeline_ = buildPipeline("tonemap.frag", fxaaFormat(outputFormat_), tonemapPipelineLayout_, false);
 
         const vk::PushConstantRange cinematicPush{
             .stageFlags = vk::ShaderStageFlagBits::eFragment, .offset = 0, .size = sizeof(CinematicConstants),
@@ -282,6 +289,7 @@ namespace york::render {
         gtaoPipeline_ = buildPipeline("gtao.frag", kLuminanceFormat, cinematicPipelineLayout_, false);
         aoApplyPipeline_ = buildPipeline("ao_apply.frag", hdr, cinematicPipelineLayout_, false, true);
         aaPipeline_ = buildPipeline("aa.frag", hdr, cinematicPipelineLayout_, false);
+        fxaaPipeline_ = buildPipeline("aa.frag", outputFormat_, cinematicPipelineLayout_, false);
 
         const vk::PushConstantRange reflectionPush{
             .stageFlags = vk::ShaderStageFlagBits::eFragment, .offset = 0, .size = sizeof(ReflectionConstants),
@@ -535,7 +543,7 @@ namespace york::render {
         if (!*slot.tonemapSet || slot.extent != extent)
             rebuildSlot(slot, extent);
         if (settings.antiAliasing != AntiAliasing::None)
-            prepareAntiAliasing(extent, outputExtent);
+            prepareAntiAliasing(extent, outputExtent, settings.antiAliasing == AntiAliasing::TAA);
         // The depth buffer is remade on resize: point the sets at this one.
         if (slot.depthView != depthView) {
             slot.depthView = depthView;
@@ -767,12 +775,14 @@ namespace york::render {
         }
     }
 
-    void PostProcess::prepareAntiAliasing(const vk::Extent2D sceneExtent, const vk::Extent2D outputExtent) {
+    void PostProcess::prepareAntiAliasing(const vk::Extent2D sceneExtent, const vk::Extent2D outputExtent,
+                                          const bool temporal) {
         if (outputExtent.width == 0 || outputExtent.height == 0)
             return;
         const vk::Extent2D ldr = ldrExtent(sceneExtent, outputExtent);
-        const vk::Extent2D resolve = resolveExtent(sceneExtent, outputExtent);
-        if (historyExtent_ == resolve && *history_[0].image && *slots_[0].ldr.image && slots_[0].ldr.extent == ldr)
+        // Without a history the images of one are only there to fill the set.
+        const vk::Extent2D resolve = temporal ? resolveExtent(sceneExtent, outputExtent) : vk::Extent2D{1, 1};
+        if (aaTemporal_ == temporal && historyExtent_ == resolve && *history_[0].image && *slots_[0].ldr.image && slots_[0].ldr.extent == ldr)
             return;
         // Both slots' sets reference these images, and the other slot may
         // still be rendering: idle, then rebuild everything that shares them.
@@ -783,12 +793,13 @@ namespace york::render {
         for (Slot &slot : slots_)
             slot.aaSet = {vk::raii::DescriptorSet{nullptr}, vk::raii::DescriptorSet{nullptr}};
         for (Slot &slot : slots_)
-            slot.ldr = createImage(ldr, format, usage);
+            slot.ldr = createImage(ldr, temporal ? format : fxaaFormat(outputFormat_), usage);
         for (Image &image : history_)
             image = createImage(resolve, format, usage);
         for (uint32_t parity = 0; parity < 2; ++parity)
             presentSet_[parity] = singleImageSet(*history_[parity].view);
         historyExtent_ = resolve;
+        aaTemporal_ = temporal;
         historyPrimed_ = {false, false};
         historyValid_ = false;
         aaPreviousViewProjection_.reset();
@@ -1134,7 +1145,8 @@ namespace york::render {
         filmFrame_ = std::fmod(filmFrame_ + 1.0f, 4096.0f);
         const bool aaOn = settings.antiAliasing != AntiAliasing::None && *slot.ldr.image && *slot.aaSet[0] &&
                           *slot.aaSet[1] && slot.ldr.extent == ldrExtent(slot.extent, extent) &&
-                          historyExtent_ == resolveExtent(slot.extent, extent);
+                          aaTemporal_ == (settings.antiAliasing == AntiAliasing::TAA) &&
+                          (!aaTemporal_ || historyExtent_ == resolveExtent(slot.extent, extent));
         if (aaOn) {
             recordAntiAliasing(commandBuffer, slot, output, outputView, extent, frame, bloomMix);
             return;
@@ -1157,9 +1169,10 @@ namespace york::render {
     }
 
     PostProcess::TonemapConstants PostProcess::tonemapConstants(const PostProcessSettings &settings,
-                                                                const float bloomMix, const bool finalPicture) const {
+                                                                const float bloomMix, const bool finalPicture,
+                                                                const bool encoded) const {
         // Grain goes on last: before the resolve it would be averaged away.
-        return {.params = {exposure_, bloomMix, finalPicture && !isSrgb(outputFormat_) ? 1.0f : 0.0f,
+        return {.params = {exposure_, bloomMix, (finalPicture || encoded) && !isSrgb(outputFormat_) ? 1.0f : 0.0f,
                            finalPicture ? std::max(settings.filmGrain, 0.0f) : 0.0f},
                 .film = {std::clamp(settings.filmStrength, 0.0f, 1.0f), settings.filmContrast,
                          settings.filmSaturation, settings.filmWarmth},
@@ -1179,11 +1192,11 @@ namespace york::render {
                 vk::PipelineStageFlagBits::eFragmentShader, vk::AccessFlagBits::eNone,
                 vk::PipelineStageFlagBits::eColorAttachmentOutput, vk::AccessFlagBits::eColorAttachmentWrite);
         beginColorPass(commandBuffer, *slot.ldr.view, slot.ldr.extent, vk::AttachmentLoadOp::eDontCare);
-        commandBuffer.bindPipeline(vk::PipelineBindPoint::eGraphics, *tonemapLdrPipeline_);
+        commandBuffer.bindPipeline(vk::PipelineBindPoint::eGraphics, temporal ? *tonemapLdrPipeline_ : *tonemapFxaaPipeline_);
         commandBuffer.bindDescriptorSets(vk::PipelineBindPoint::eGraphics, *tonemapPipelineLayout_, 0,
                                          *slot.tonemapSet, {});
         commandBuffer.pushConstants<TonemapConstants>(*tonemapPipelineLayout_, vk::ShaderStageFlagBits::eFragment, 0,
-                                                      tonemapConstants(settings, bloomMix, false));
+                                                      tonemapConstants(settings, bloomMix, false, !temporal));
         commandBuffer.draw(3, 1, 0, 0);
         commandBuffer.endRendering();
         barrier(commandBuffer, *slot.ldr.image, vk::ImageLayout::eColorAttachmentOptimal,
@@ -1201,6 +1214,26 @@ namespace york::render {
                     vk::PipelineStageFlagBits::eFragmentShader, vk::AccessFlagBits::eShaderRead);
             historyPrimed_[previous] = true;
         }
+        if (!temporal) {
+            // FXAA, stretched over the output and encoded for it.
+            barrier(commandBuffer, output, vk::ImageLayout::eUndefined, vk::ImageLayout::eColorAttachmentOptimal,
+                    vk::PipelineStageFlagBits::eColorAttachmentOutput | vk::PipelineStageFlagBits::eFragmentShader,
+                    vk::AccessFlagBits::eNone,
+                    vk::PipelineStageFlagBits::eColorAttachmentOutput, vk::AccessFlagBits::eColorAttachmentWrite);
+            CinematicConstants constants;
+            constants.amounts = {1.0f, std::max(settings.filmGrain, 0.0f), isSrgb(outputFormat_) ? 0.0f : 1.0f, filmFrame_};
+            beginColorPass(commandBuffer, outputView, extent, vk::AttachmentLoadOp::eDontCare);
+            commandBuffer.bindPipeline(vk::PipelineBindPoint::eGraphics, *fxaaPipeline_);
+            commandBuffer.bindDescriptorSets(vk::PipelineBindPoint::eGraphics, *cinematicPipelineLayout_, 0,
+                                             *slot.aaSet[current], {});
+            commandBuffer.pushConstants<CinematicConstants>(*cinematicPipelineLayout_, vk::ShaderStageFlagBits::eFragment,
+                                                            0, constants);
+            commandBuffer.draw(3, 1, 0, 0);
+            commandBuffer.endRendering();
+            historyValid_ = false;
+            aaPreviousViewProjection_.reset();
+            return;
+        }
         barrier(commandBuffer, *history_[current].image, vk::ImageLayout::eUndefined,
                 vk::ImageLayout::eColorAttachmentOptimal,
                 vk::PipelineStageFlagBits::eFragmentShader, vk::AccessFlagBits::eNone,
@@ -1210,11 +1243,11 @@ namespace york::render {
         // scene was sampled, not where things are.
         const glm::mat4 viewProjection = frame.projectionUnjittered * frame.camera.view;
         CinematicConstants constants;
-        const bool usable = temporal && historyValid_ && aaPreviousViewProjection_.has_value();
+        const bool usable = historyValid_ && aaPreviousViewProjection_.has_value();
         if (usable)
             constants.reprojection = *aaPreviousViewProjection_ * glm::inverse(viewProjection);
         aaPreviousViewProjection_ = viewProjection;
-        constants.amounts = {temporal ? 2.0f : 1.0f, usable ? 1.0f : 0.0f,
+        constants.amounts = {2.0f, usable ? 1.0f : 0.0f,
                              std::clamp(settings.taaFeedback, 0.0f, 0.97f), 0.0f};
         constants.extra = {0.0f, 0.0f, 1.0f / static_cast<float>(historyExtent_.width),
                            1.0f / static_cast<float>(historyExtent_.height)};
@@ -1225,10 +1258,10 @@ namespace york::render {
                 vk::PipelineStageFlagBits::eColorAttachmentOutput, vk::AccessFlagBits::eColorAttachmentWrite,
                 vk::PipelineStageFlagBits::eFragmentShader, vk::AccessFlagBits::eShaderRead);
         historyPrimed_[current] = true;
-        historyValid_ = temporal;
+        historyValid_ = true;
         historyIndex_ ^= 1u;
 
-        // 3. Sharpen (TAA only) and encode onto the output.
+        // 3. Sharpen and encode onto the output.
         barrier(commandBuffer, output, vk::ImageLayout::eUndefined, vk::ImageLayout::eColorAttachmentOptimal,
                 vk::PipelineStageFlagBits::eColorAttachmentOutput | vk::PipelineStageFlagBits::eFragmentShader,
                 vk::AccessFlagBits::eNone,
@@ -1238,7 +1271,7 @@ namespace york::render {
         commandBuffer.bindDescriptorSets(vk::PipelineBindPoint::eGraphics, *singlePipelineLayout_, 0,
                                          *presentSet_[current], {});
         commandBuffer.pushConstants<glm::vec4>(*singlePipelineLayout_, vk::ShaderStageFlagBits::eFragment, 0,
-                                               glm::vec4{temporal ? std::clamp(settings.aaSharpness, 0.0f, 1.0f) : 0.0f,
+                                               glm::vec4{std::clamp(settings.aaSharpness, 0.0f, 1.0f),
                                                          std::max(settings.filmGrain, 0.0f),
                                                          isSrgb(outputFormat_) ? 0.0f : 1.0f, filmFrame_});
         commandBuffer.draw(3, 1, 0, 0);
