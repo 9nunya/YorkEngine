@@ -9,7 +9,7 @@ namespace york::engine::fluid {
         constexpr float kPi = std::numbers::pi_v<float>;
         constexpr float kPlaceGap = 0.007f;   // m between the places of a trail
         constexpr float kWidth = 0.0024f;     // m, half a run's width
-        constexpr float kFilm = 0.00055f;     // m deep in its middle, wet
+        constexpr float kFilm = 0.0011f;      // m deep in its middle, wet
         constexpr float kLetGo = 5.5e-8f;     // m^3: a hanging drop falls (4.7 mm across)
         constexpr float kFlows = 1.1e-8f;     // m^3 a head needs to move on
         constexpr float kDryAfter = 14.0f;    // s unfed until a trail is let go into the skin
@@ -32,6 +32,7 @@ namespace york::engine::fluid {
     }
 
     void SkinRuns::remove(const MeshPartInstance *mesh) {
+        for (Run &run : runs_) run.into = -1;
         std::erase_if(runs_, [mesh](const Run &run) { return run.mesh == mesh; });
     }
 
@@ -40,6 +41,7 @@ namespace york::engine::fluid {
             // The one longest unfed goes.
             const auto oldest = std::ranges::max_element(runs_, {}, &Run::quiet);
             if (oldest->quiet < 1.0f) return nullptr;
+            for (Run &other : runs_) other.into = -1;
             *oldest = std::move(runs_.back());
             runs_.pop_back();
         }
@@ -103,7 +105,8 @@ namespace york::engine::fluid {
             const auto put = [&] {
                 const float along = run.places.empty() ? 0.0f : run.places.back().along + kPlaceGap;
                 // It starts as wide as the wound lets it and settles.
-                const float wide = kWidth * run.size * (0.85f + 0.45f * random(run.seed)) * (along < 0.02f ? 1.25f : 1.0f);
+                const float wide = kWidth * run.size * (0.6f + 0.35f * random(run.seed) + 0.5f * std::pow(random(run.seed), 4.0f)) *
+                                   (along < 0.02f ? 1.25f : 1.0f) * (0.75f + 0.25f * std::min(run.volume / (kFlows * 2.0f), 2.0f));
                 run.places.push_back({run.head, at.position, at.normal, wide, kFilm, along});
                 run.mesh->stainAt(run.head, wide * 2.1f, look.color, 0.35f, 0.8f, look.residue, look.clot, look.dryRate);
             };
@@ -116,8 +119,11 @@ namespace york::engine::fluid {
             if (run.volume > kFlows && steep > (under ? 0.32f : 0.1f) && run.places.size() < kMaxPlaces && run.hang <= 0.0f) {
                 // Down, a little the way it was going, and never quite straight.
                 const glm::vec3 side = glm::cross(at.normal, slope / steep);
-                const float sway = std::sin(run.places.back().along * 95.0f + static_cast<float>(run.seed % 628u) * 0.01f) * 0.22f +
-                                   (random(run.seed) - 0.5f) * 0.5f;
+                // Dry skin holds its edge here and there, so it wanders by its own
+                // length, not by the frame.
+                const float s = run.places.back().along + run.owed, own = static_cast<float>(run.source.triangle % 97u) + run.size * 40.0f;
+                const float sway = std::sin(s * 61.0f + own) * 0.34f + std::sin(s * 143.0f + own * 2.7f) * 0.3f +
+                                   std::sin(s * 317.0f + own * 5.1f) * 0.22f;
                 run.way = glm::normalize(run.way * 0.35f + slope / steep + side * sway);
                 const float speed = std::min(0.05f * steep * std::sqrt(run.volume / kFlows), 0.35f);
                 float left = std::min(speed * seconds, 0.03f);
@@ -131,13 +137,31 @@ namespace york::engine::fluid {
                     run.owed += went;
                     left -= stride;
                     // The film it leaves behind is out of the head.
-                    run.volume = std::max(run.volume - went * kWidth * 2.0f * run.size * kFilm * 0.55f, 0.0f);
+                    run.volume = std::max(run.volume - went * kWidth * 2.0f * run.size * 0.0003f, 0.0f);
                     if (run.owed >= kPlaceGap * 0.98f) {
                         run.owed = 0.0f;
                         put();
                     }
                     if (!on || run.volume < kFlows * 0.5f) break;
                 }
+            }
+            // Into another's wet trail: the two are one from there.
+            if (moved > 1.0e-5f && run.places.size() > 3)
+                for (Run &other : runs_) {
+                    if (&other == &run || other.mesh != run.mesh || other.into == &run - runs_.data() || other.places.size() < 4) continue;
+                    const auto met = std::ranges::find_if(other.places, [&](const Place &place) {
+                        return place.along > 0.02f && glm::distance(place.position, at.position) < 0.0055f;
+                    });
+                    if (met == other.places.end()) continue;
+                    run.into = static_cast<int>(&other - runs_.data());
+                    break;
+                }
+            if (run.into >= 0) {
+                Run &other = runs_[static_cast<std::size_t>(run.into)];
+                other.volume += run.volume;
+                other.quiet = std::min(other.quiet, run.quiet);
+                run.volume = 0.0f;
+                continue;
             }
             run.stuck = moved > 1.0e-5f ? 0.0f : run.stuck + seconds;
             // As low as it can get and hanging: it gathers there and lets go.
@@ -162,6 +186,10 @@ namespace york::engine::fluid {
                 run.volume = std::max(run.volume - seconds * 1.5e-8f, 0.0f);
             }
         }
+        // (Places in runs_ change below: whoever ran into another is on its own again,
+        // and finds it at its next step.)
+        if (std::ranges::any_of(runs_, [](const Run &run) { return run.quiet >= kDryAfter + kDrying; }))
+            for (Run &run : runs_) run.into = -1;
         std::erase_if(runs_, [&](Run &run) {
             if (run.quiet < kDryAfter + kDrying) return false;
             // Dry: into the skin's own stain.

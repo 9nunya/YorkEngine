@@ -55,11 +55,12 @@ void main() {
     if (forward >= texelFetch(opaqueDistance, ivec2(gl_FragCoord.xy), 0).r + 0.002)
         discard;
     mat3 toWorld = transpose(mat3(ubo.view));
-    vec3 normal = normalize(away - ray * max(half_, 0.05 * drawn));
+    vec3 normal = normalize(away - ray * max(half_, 0.4 * drawn));
     vec3 N = toWorld * normal;
     vec3 P = ubo.cameraPosition.xyz + toWorld * (ray * (t - half_));
     vec3 V = -(toWorld * ray);
     float confidence = smoothstep(0.6, 3.0, drawn / pixel);
+    // (Never edge on: its rim would mirror the sky as a pale outline.)
     // Light crosses a drop many times over before it leaves: it is darker
     // than a film as deep.
     float chord = 2.0 * half_ * 1.8 + 0.0006;

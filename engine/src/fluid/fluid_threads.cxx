@@ -113,6 +113,8 @@ namespace york::engine::fluid {
             const glm::vec3 bend = (u * (random() - 0.5f) + w * (random() - 0.5f)) * fast * 0.22f;
             const glm::vec3 start = origin + (u * (random() - 0.5f) + w * (random() - 0.5f)) * 0.012f;
             const float length = std::cbrt(own) * (2.0f + 3.0f * random());
+            // As thick as its volume makes a strand that long, not a row of balls.
+            const float slim = std::sqrt(own / (kPi * length));
             Thread thread;
             float weight = 0.0f;
             std::vector<float> weights(static_cast<std::size_t>(count));
@@ -121,7 +123,7 @@ namespace york::engine::fluid {
                 const float back = static_cast<float>(k) / static_cast<float>(count - 1);
                 const float part = own * weights[static_cast<std::size_t>(k)] / weight;
                 thread.points.push_back({start - way * (length * back), way * (fast * (1.12f - 0.3f * back)) + bend * (back - 0.5f) * (back - 0.2f) * 2.0f,
-                                         part, ballRadius(part) * 0.8f, snapLength(), k + 1 < count});
+                                         part, slim * (0.8f + 0.4f * random()), snapLength(), k + 1 < count});
             }
             points_ += thread.points.size();
             threads_.push_back(std::move(thread));

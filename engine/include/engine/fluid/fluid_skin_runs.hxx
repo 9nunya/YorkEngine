@@ -62,6 +62,7 @@ namespace york::engine::fluid {
             float stuck{0.0f};   // s the head has not moved
             float hang{0.0f};    // m^3 in the drop hanging from it
             float held{0.0f};    // m its hanging drop has stretched
+            int into{-1};        // the run it has joined, whose head takes what it is fed
             bool fed{false};     // by a wound, not by a drop that landed
             std::uint32_t seed{0};
         };
