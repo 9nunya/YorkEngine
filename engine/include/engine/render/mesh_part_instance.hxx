@@ -246,6 +246,7 @@ namespace york::engine {
 
         inline static bool gpuSkinning_{false};
         std::shared_ptr<const render::SkinBind> bind_;
+        glm::vec3 rigidLow_{0.0f}, rigidHigh_{0.0f}; // round the vertices no joint moves; low > high without any
         std::vector<float> jointReach_; // per joint, how far from it its vertices rest
         glm::vec4 skinBounds_{0.0f};
         bool drawDirty_{false}; // the pose changed since prepareSkin

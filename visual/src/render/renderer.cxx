@@ -1164,6 +1164,13 @@ namespace york::render {
         // screen passes: one). An empty pass with one and the depth resets it.
         static const bool intel = device_.getPhysicalDevice().getProperties().vendorID == 0x8086u;
         if (intel) {
+            constexpr auto depthTests = vk::PipelineStageFlagBits::eEarlyFragmentTests |
+                                        vk::PipelineStageFlagBits::eLateFragmentTests;
+            const vk::MemoryBarrier written{
+                .srcAccessMask = vk::AccessFlagBits::eDepthStencilAttachmentWrite,
+                .dstAccessMask = vk::AccessFlagBits::eDepthStencilAttachmentRead |
+                                 vk::AccessFlagBits::eDepthStencilAttachmentWrite};
+            commandBuffer.pipelineBarrier(depthTests, depthTests, {}, written, {}, {});
             vk::RenderingAttachmentInfo kept;
             kept.imageView = depthBuffer.view();
             kept.imageLayout = vk::ImageLayout::eDepthStencilAttachmentOptimal;

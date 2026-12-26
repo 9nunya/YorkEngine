@@ -104,6 +104,7 @@ namespace york::render {
         void waitIdle() const;
 
     private:
+        void reportReset() const;
         platform::Window *window_{nullptr};
         Device device_;
         types::UniformRegistry uniformRegistry_{};
