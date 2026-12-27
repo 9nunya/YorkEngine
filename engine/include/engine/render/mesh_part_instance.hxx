@@ -153,17 +153,20 @@ namespace york::engine {
             // surface: 1 for a garment (the body is under that), 0 for hair,
             // whose cards face every way.
             float backstop{1.0f};
+            // Above 0, it is kept this far (m) outside the body it is worn on
+            // (wearOn): the hull of every bone's skin.
+            float bodyMargin{0.0f};
+            // Hair: each point hangs from the nearest held one by as much as lies
+            // between them along the mesh, wherever that lets it fall, and only
+            // what lies close to where it is held keeps its shape.
+            bool strands{false};
         };
-        // A capsule on a joint (points and radius in metres, in the joint's
-        // frame) that free cloth is pushed out of, past its max distance if
-        // it has to be: long hair on the shoulders and back it hangs over.
-        struct ClothCollider {
-            uint32_t joint{0};
-            glm::vec3 from{0.0f}, to{0.0f};
-            float radius{0.0f};
-        };
-        // Kept while the cloth is on (enableCloth starts without any).
-        void setClothColliders(std::vector<ClothCollider> colliders);
+        // The ground free cloth comes to rest on: a plane in the World, or none.
+        void setClothFloor(const glm::vec3 &point, const glm::vec3 &normal);
+        void clearClothFloor() noexcept;
+        // Reads where the body it is worn on stands, for the next stepCloth to
+        // keep it out of (bodyMargin). On the owning thread: the body is shared.
+        void prepareCloth();
         bool enableCloth(const ClothSettings &settings);
         bool enableCloth() { return enableCloth(ClothSettings{}); }
         void disableCloth();

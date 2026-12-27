@@ -173,6 +173,7 @@ namespace york::engine {
                 mesh->resetCloth();
                 continue;
             }
+            mesh->prepareCloth();
             cloth_.push_back(mesh);
         }
         garments += cloth_.size();

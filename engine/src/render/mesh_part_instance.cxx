@@ -1,5 +1,9 @@
 #include "engine/render/mesh_part_instance.hxx"
 
+#include <string>
+#include <optional>
+#include <bit>
+#include <queue>
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -28,9 +32,30 @@ namespace york::engine {
         std::vector<glm::vec3> base;      // per vertex: skinned position, model space
         std::vector<glm::vec3> position, previous, target, normal, offset;
         std::vector<glm::vec3> goal, fall, substepGoal; // per-step scratch, kept to avoid reallocating
-        struct Capsule { glm::vec3 from, along; float radius, inverseLength2; };
-        std::vector<ClothCollider> colliders;
-        std::vector<Capsule> capsules, capsulesBefore, capsulesNow; // World: this step's, the last one's, the substep's
+        // The bones of the body it is worn on, in the World: where each is
+        // now, was at the last step, and is in this substep.
+        struct Bone {
+            uint32_t joint;
+            float radius;     // round `middle`, in the joint's frame
+            glm::vec3 middle;
+            std::vector<glm::vec4> planes;
+            uint32_t open; // a bit per plane: that way lies outside, not the next bone
+            glm::vec3 position{0.0f}, before{0.0f}, at{0.0f};
+            glm::quat rotation{1, 0, 0, 0}, rotationBefore{1, 0, 0, 0}, turned{1, 0, 0, 0};
+            // Per particle, how deep it lies in this bone as it was made (0 or
+            // less): hair may lie as close to its own head as it was cut.
+            std::vector<float> made;
+        };
+        std::vector<Bone> bones;
+        std::vector<uint32_t> near;  // the bones within reach of it in this step
+        std::vector<uint32_t> meets; // per particle, a bit for each of those it may touch in this substep
+        const MeshPartInstance *bonesOf{nullptr};
+        glm::vec3 bonesSize{0.0f};
+        bool bonesPlaced{false};
+        std::vector<uint32_t> holder; // per particle: the held one it hangs from (itself: none)
+        std::vector<float> length;    // per particle: how far from it along the mesh, model units
+        std::optional<glm::vec4> floor; // n, d: World points with dot(n, x) > d are above it
+        void hang(const std::vector<types::Vertex> &vertices);
         glm::vec3 origin{0.0f};
         glm::vec2 motion{0.0f};
         bool primed{false};
@@ -1213,21 +1238,187 @@ namespace york::engine {
         const auto in = [](const float v, const float lo, const float hi) { return std::isfinite(v) && v >= lo && v <= hi; };
         if (!in(settings.maxDistanceScale, 0.0f, 10.0f) || !in(settings.gravity, -100.0f, 100.0f) ||
             !in(settings.damping, 0.0f, 1.0f) || !in(settings.inertia, 0.0f, 1.0f) || !in(settings.shape, 0.0f, 1.0f) ||
-            !in(settings.stretch, 0.0f, 1.0f) || !in(settings.backstop, 0.0f, 1.0f) || !in(settings.compression, 0.0f, 1.0f) || settings.iterations < 1 || settings.iterations > 16)
+            !in(settings.stretch, 0.0f, 1.0f) || !in(settings.backstop, 0.0f, 1.0f) || !in(settings.bodyMargin, 0.0f, 0.1f) || !in(settings.compression, 0.0f, 1.0f) || settings.iterations < 1 || settings.iterations > 16)
             throw std::invalid_argument("invalid cloth settings");
-        if (cloth_) cloth_->settings = settings;
+        if (!cloth_) return;
+        cloth_->settings = settings;
+        if (settings.strands && cloth_->holder.empty() && skin_) cloth_->hang(skin_->vertices);
     }
 
-    void MeshPartInstance::setClothColliders(std::vector<ClothCollider> colliders) {
-        if (!cloth_) throw std::invalid_argument("SetClothColliders needs EnableCloth first");
-        for (const ClothCollider &collider : colliders) {
-            const auto finite = [](const glm::vec3 &v) { return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z); };
-            if (collider.joint >= skinMatrices_.size() || !finite(collider.from) || !finite(collider.to) ||
-                !std::isfinite(collider.radius) || collider.radius <= 0.0f)
-                throw std::invalid_argument("invalid cloth collider");
+    // Finds what every free particle hangs from: the nearest held one along the
+    // mesh. A piece nothing holds is first tied to the piece nearest to it.
+    void MeshPartInstance::Cloth::hang(const std::vector<types::Vertex> &vertices) {
+        const std::size_t count = seed.size();
+        constexpr float far = std::numeric_limits<float>::max();
+        const auto at = [&](const std::size_t p) { return vertices[seed[p]].position; };
+        std::vector<std::vector<std::pair<uint32_t, float>>> beside(count);
+        for (const Edge &edge : edges) {
+            beside[edge.a].emplace_back(edge.b, edge.rest);
+            beside[edge.b].emplace_back(edge.a, edge.rest);
         }
-        cloth_->colliders = std::move(colliders);
-        cloth_->capsulesBefore.clear();
+        length.assign(count, far);
+        holder.resize(count);
+        using Entry = std::pair<float, uint32_t>;
+        std::priority_queue<Entry, std::vector<Entry>, std::greater<>> open;
+        for (uint32_t p = 0; p < count; ++p) {
+            holder[p] = p;
+            if (maxDistance[p] <= 1.0e-4f) open.emplace(length[p] = 0.0f, p);
+        }
+        if (open.empty()) return;
+        const auto spread = [&] {
+            while (!open.empty()) {
+                const auto [so, p] = open.top();
+                open.pop();
+                if (so > length[p]) continue;
+                for (const auto &[next, rest] : beside[p])
+                    if (so + rest < length[next]) {
+                        holder[next] = holder[p];
+                        open.emplace(length[next] = so + rest, next);
+                    }
+            }
+        };
+        spread();
+        std::vector<uint32_t> piece;
+        for (uint32_t first = 0; first < count; ++first) {
+            if (length[first] < far) continue;
+            piece.assign(1, first);
+            std::unordered_set<uint32_t> in{first};
+            for (std::size_t i = 0; i < piece.size(); ++i)
+                for (const auto &[next, rest] : beside[piece[i]])
+                    if (in.insert(next).second) piece.push_back(next);
+            struct Tie { float distance; uint32_t from, to; };
+            std::vector<Tie> ties;
+            for (const uint32_t p : piece) {
+                Tie tie{far, p, p};
+                for (uint32_t q = 0; q < count; ++q)
+                    if (length[q] < far)
+                        if (const float d = glm::distance(at(p), at(q)); d < tie.distance) tie = {d, p, q};
+                ties.push_back(tie);
+            }
+            const std::size_t kept = std::min<std::size_t>(3, ties.size());
+            std::partial_sort(ties.begin(), ties.begin() + static_cast<std::ptrdiff_t>(kept), ties.end(),
+                              [](const Tie &a, const Tie &b) { return a.distance < b.distance; });
+            for (std::size_t i = 0; i < kept; ++i) {
+                const Tie &tie = ties[i];
+                edges.push_back({tie.from, tie.to, tie.distance, maxDistance[tie.to] > 1.0e-4f ? 0.5f : 1.0f});
+                beside[tie.from].emplace_back(tie.to, tie.distance);
+                beside[tie.to].emplace_back(tie.from, tie.distance);
+                if (const float so = length[tie.to] + tie.distance; so < length[tie.from]) {
+                    holder[tie.from] = holder[tie.to];
+                    open.emplace(length[tie.from] = so, tie.from);
+                }
+            }
+            spread();
+        }
+    }
+
+    void MeshPartInstance::setClothFloor(const glm::vec3 &point, const glm::vec3 &normal) {
+        const float length = glm::length(normal);
+        if (!std::isfinite(glm::dot(point, point)) || !std::isfinite(length) || length < 1.0e-6f)
+            throw std::invalid_argument("SetClothFloor needs a finite point and a normal");
+        if (cloth_) cloth_->floor = glm::vec4{normal / length, glm::dot(normal / length, point)};
+    }
+
+    void MeshPartInstance::clearClothFloor() noexcept {
+        if (cloth_) cloth_->floor.reset();
+    }
+
+    void MeshPartInstance::prepareCloth() {
+        if (!cloth_ || !skin_) return;
+        Cloth &c = *cloth_;
+        MeshPartInstance *body = c.settings.bodyMargin > 0.0f ? wornOn_ : nullptr;
+        if (body == nullptr || !body->skin_) {
+            c.bones.clear();
+            c.bonesOf = nullptr;
+            return;
+        }
+        // Once for a body: a face that moves changes its skin, not what hair lies on.
+        if (c.bonesOf != body || c.bonesSize != body->size()) {
+            c.bonesOf = body;
+            c.bonesSize = body->size();
+            c.bonesPlaced = false;
+            c.bones.clear();
+            // The joints its held points are on.
+            std::unordered_set<std::string> own;
+            for (std::size_t p = 0; p < c.seed.size(); ++p) {
+                if (c.maxDistance[p] > 1.0e-4f) continue;
+                const types::SkinVertex &influence = skin_->influences[c.seed[p]];
+                for (int slot = 0; slot < 4; ++slot)
+                    if (influence.weights[slot] > 0.5f) own.emplace(skin_->skeleton->jointName(influence.joints[slot]));
+            }
+            // Every point of the skin is in the hull of the bone that moves it
+            // most, so that none lies between two of them.
+            const SkinnedMeshSource &worn = *body->skin_;
+            const glm::vec3 size = body->size();
+            std::vector<std::vector<glm::vec3>> points(worn.skeleton->jointCount());
+            for (std::size_t i = 0; i < std::min(worn.vertices.size(), worn.influences.size()); ++i) {
+                const types::SkinVertex &influence = worn.influences[i];
+                int most = 0;
+                for (int slot = 1; slot < 4; ++slot)
+                    if (influence.weights[slot] > influence.weights[most]) most = slot;
+                if (influence.joints[most] < points.size()) points[influence.joints[most]].push_back(worn.vertices[i].position);
+            }
+            const auto toBone = [&](const uint32_t joint, const glm::vec3 &at) {
+                return glm::vec3{worn.skeleton->inverseBind(joint) * glm::vec4{at, 1.0f}} * size;
+            };
+            const auto outside = [](const Cloth::Bone &bone, const glm::vec3 &x) {
+                float most = -std::numeric_limits<float>::max();
+                for (const glm::vec4 &plane : bone.planes) most = std::max(most, glm::dot(glm::vec3{plane}, x) - plane.w);
+                return most;
+            };
+            for (uint32_t joint = 0; joint < points.size(); ++joint) {
+                if (points[joint].size() < 4) continue;
+                Cloth::Bone bone{.joint = joint, .radius = 0.0f, .middle = glm::vec3{0.0f}, .planes = {}, .open = ~0u};
+                glm::vec3 low{std::numeric_limits<float>::max()}, high{std::numeric_limits<float>::lowest()};
+                for (const glm::vec3 &point : points[joint]) {
+                    low = glm::min(low, toBone(joint, point));
+                    high = glm::max(high, toBone(joint, point));
+                }
+                bone.middle = (low + high) * 0.5f;
+                for (const glm::vec3 &point : points[joint]) bone.radius = std::max(bone.radius, glm::distance(toBone(joint, point), bone.middle));
+                // Not a finger: they are many, and thinner than what would lie on them.
+                if (bone.radius < 0.04f * size.y) continue;
+                // The 26 directions of a cube's faces, edges and corners.
+                for (int x = -1; x <= 1; ++x)
+                    for (int y = -1; y <= 1; ++y)
+                        for (int z = -1; z <= 1; ++z) {
+                            if (x == 0 && y == 0 && z == 0) continue;
+                            const glm::vec3 way = glm::normalize(glm::vec3{float(x), float(y), float(z)});
+                            float most = -std::numeric_limits<float>::max();
+                            for (const glm::vec3 &point : points[joint]) most = std::max(most, glm::dot(toBone(joint, point), way));
+                            bone.planes.emplace_back(way, most);
+                        }
+                if (own.contains(std::string{worn.skeleton->jointName(joint)}))
+                    for (const uint32_t vertex : c.seed)
+                        bone.made.push_back(std::min(outside(bone, toBone(joint, skin_->vertices[vertex].position)) - c.settings.bodyMargin, 0.0f));
+                c.bones.push_back(std::move(bone));
+            }
+            // Just past a face, as the body was made: inside another bone, it is no way out.
+            for (Cloth::Bone &bone : c.bones) {
+                glm::vec3 middle{0.0f};
+                for (const glm::vec3 &point : points[bone.joint]) middle += toBone(bone.joint, point);
+                middle /= static_cast<float>(points[bone.joint].size());
+                const glm::mat4 back = glm::inverse(worn.skeleton->inverseBind(bone.joint));
+                for (std::size_t i = 0; i < bone.planes.size(); ++i) {
+                    const glm::vec3 way{bone.planes[i]};
+                    const glm::vec3 past = middle + way * (bone.planes[i].w - glm::dot(way, middle) + 0.01f);
+                    const glm::vec3 bind{back * glm::vec4{past / size, 1.0f}};
+                    for (const Cloth::Bone &other : c.bones)
+                        if (&other != &bone && outside(other, toBone(other.joint, bind)) < 0.0f) bone.open &= ~(1u << i);
+                }
+                if (bone.open == 0) bone.open = ~0u;
+            }
+        }
+        for (Cloth::Bone &bone : c.bones) {
+            const PFrame frame = body->jointWorldPFrame(bone.joint);
+            bone.position = frame.position;
+            bone.rotation = frame.rotation;
+            if (!c.bonesPlaced) {
+                bone.before = bone.position;
+                bone.rotationBefore = bone.rotation;
+            }
+        }
+        c.bonesPlaced = true;
     }
 
     void MeshPartInstance::resetCloth() {
@@ -1273,12 +1464,13 @@ namespace york::engine {
             c.target = goal;
             std::fill(c.offset.begin(), c.offset.end(), glm::vec3{0.0f});
             c.primed = true;
-            c.capsulesBefore.clear();
+            c.bonesPlaced = false;
             applyCloth();
             return;
         }
 
-        const auto limit = [&](const std::size_t p, const glm::vec3 &at) {
+        const auto limit = [&](const std::size_t p, const std::vector<glm::vec3> &goals) {
+            const glm::vec3 &at = goals[p];
             const float reach = c.maxDistance[p] * k.maxDistanceScale * scale;
             glm::vec3 &x = c.position[p];
             if (reach <= 1.0e-5f) { x = at; return; }
@@ -1291,44 +1483,90 @@ namespace york::engine {
             const float distance2 = glm::dot(d, d);
             if (distance2 > reach * reach)
                 x = at + d * (reach * glm::inversesqrt(distance2));
-        };
-
-        // What it is pushed out of, where the joints have it now. It moves
-        // along with the substeps, or a fast turn would jump past the cloth.
-        c.capsules.clear();
-        for (const ClothCollider &collider : c.colliders) {
-            const PFrame joint = jointWorldPFrame(collider.joint);
-            const glm::vec3 from = joint.transformPoint(collider.from * scale), to = joint.transformPoint(collider.to * scale);
-            c.capsules.push_back({from, to - from, collider.radius * scale, 0.0f});
-        }
-        if (c.capsulesBefore.size() != c.capsules.size()) c.capsulesBefore = c.capsules;
-        const auto capsulesAt = [&](const float t) {
-            c.capsulesNow.resize(c.capsules.size());
-            for (std::size_t i = 0; i < c.capsules.size(); ++i) {
-                const Cloth::Capsule &was = c.capsulesBefore[i], &is = c.capsules[i];
-                const glm::vec3 along = glm::mix(was.along, is.along, t);
-                const float length2 = glm::dot(along, along);
-                c.capsulesNow[i] = {glm::mix(was.from, is.from, t), along, is.radius, length2 > 1.0e-12f ? 1.0f / length2 : 0.0f};
+            if (k.strands && c.holder[p] != p) {
+                const glm::vec3 &from = goals[c.holder[p]];
+                const glm::vec3 out = x - from;
+                const float length = c.length[p] * scale, so2 = glm::dot(out, out);
+                if (so2 > length * length) x = from + out * (length * glm::inversesqrt(so2));
             }
         };
+
+        // The bones it may meet in this step: any that comes near where it is.
+        c.near.clear();
+        if (!c.bones.empty()) {
+            glm::vec3 low{std::numeric_limits<float>::max()}, high{std::numeric_limits<float>::lowest()};
+            for (std::size_t p = 0; p < count; ++p) {
+                low = glm::min(low, glm::min(c.position[p], goal[p]));
+                high = glm::max(high, glm::max(c.position[p], goal[p]));
+            }
+            for (uint32_t i = 0; i < c.bones.size(); ++i) {
+                const Cloth::Bone &bone = c.bones[i];
+                const glm::vec3 middle = bone.position + bone.rotation * bone.middle;
+                const glm::vec3 away = middle - glm::clamp(middle, low, high);
+                const float reach = bone.radius + k.bodyMargin + glm::distance(bone.position, bone.before) + 0.05f;
+                if (glm::dot(away, away) < reach * reach && c.near.size() < 32) c.near.push_back(i);
+            }
+        }
+        // They move along with the substeps, or a fast turn would jump past it.
+        const auto bonesAt = [&](const float t) {
+            for (const uint32_t i : c.near) {
+                Cloth::Bone &bone = c.bones[i];
+                bone.at = glm::mix(bone.before, bone.position, t);
+                const float same = glm::dot(bone.rotationBefore, bone.rotation) < 0.0f ? -1.0f : 1.0f;
+                bone.turned = glm::normalize(bone.rotationBefore * (1.0f - t) + bone.rotation * (same * t));
+            }
+            // Which each point could touch, once for all the passes over it.
+            c.meets.assign(count, 0u);
+            for (std::size_t n = 0; n < c.near.size(); ++n) {
+                const Cloth::Bone &bone = c.bones[c.near[n]];
+                const glm::vec3 middle = bone.at + bone.turned * bone.middle;
+                const float reach = bone.radius + k.bodyMargin + 0.03f;
+                for (std::size_t p = 0; p < count; ++p) {
+                    const glm::vec3 from = c.position[p] - middle;
+                    c.meets[p] |= static_cast<uint32_t>(glm::dot(from, from) < reach * reach) << n;
+                }
+            }
+        };
+        // Out of the body and up from the ground. What that moves it by is no
+        // speed, and what it touches slows it.
         const auto pushOut = [&](const std::size_t p) {
             if (c.maxDistance[p] <= 1.0e-4f) return;
             glm::vec3 &x = c.position[p];
-            for (const Cloth::Capsule &capsule : c.capsulesNow) {
-                const float t = std::clamp(glm::dot(x - capsule.from, capsule.along) * capsule.inverseLength2, 0.0f, 1.0f);
-                const glm::vec3 out = x - (capsule.from + capsule.along * t);
-                const float distance2 = glm::dot(out, out);
-                if (distance2 >= capsule.radius * capsule.radius) continue;
-                if (distance2 < 1.0e-12f) {
-                    // On the axis no way out is nearer than another: any across it.
-                    const glm::vec3 side = std::abs(capsule.along.x) <= std::abs(capsule.along.z) ? glm::vec3{1, 0, 0} : glm::vec3{0, 0, 1};
-                    const glm::vec3 across = side - capsule.along * (glm::dot(side, capsule.along) * capsule.inverseLength2);
-                    x += across * (capsule.radius * glm::inversesqrt(glm::dot(across, across)));
-                    continue;
+            glm::vec3 &prev = c.previous[p];
+            for (uint32_t left = c.meets[p]; left != 0; left &= left - 1) {
+                const Cloth::Bone &bone = c.bones[c.near[static_cast<std::size_t>(std::countr_zero(left))]];
+                const glm::vec3 local = glm::conjugate(bone.turned) * (x - bone.at);
+                const float allowed = bone.made.empty() ? 0.0f : bone.made[p];
+                float outside = -std::numeric_limits<float>::max();
+                glm::vec3 way{0.0f};
+                bool inside = true;
+                for (std::size_t face = 0; face < bone.planes.size() && inside; ++face) {
+                    const glm::vec4 &plane = bone.planes[face];
+                    const float so = glm::dot(glm::vec3{plane}, local) - plane.w - k.bodyMargin;
+                    inside = so < allowed;
+                    if (so <= outside || (bone.open >> face & 1u) == 0) continue;
+                    outside = so;
+                    way = glm::vec3{plane};
                 }
-                x += out * (capsule.radius * glm::inversesqrt(distance2) - 1.0f);
+                if (!inside) continue;
+                const glm::vec3 push = bone.turned * way * (allowed - outside);
+                x += push;
+                prev += push;
+                prev = glm::mix(prev, x, 0.1f);
+            }
+            if (c.floor) {
+                const glm::vec3 up{*c.floor};
+                const float above = glm::dot(up, x) - c.floor->w - k.bodyMargin;
+                if (above < 0.0f) {
+                    x -= up * above;
+                    prev -= up * above;
+                    prev = glm::mix(prev, x, 0.4f);
+                }
             }
         };
+
+        // 1 where a strand is held close, less the freer it is.
+        const auto nearHead = [&](const std::size_t p) { return std::min(1.0f, 0.05f / (c.maxDistance[p] * k.maxDistanceScale + 1.0e-6f)); };
 
         // Gravity, less the gravity the garment's drape already holds: the
         // mesh hangs as it did on the upright body, so only a change of
@@ -1349,7 +1587,9 @@ namespace york::engine {
                 const glm::vec3 baked = -column;
                 const float length = glm::length(baked);
                 const glm::vec3 bakedWorld = length > 1.0e-6f ? frame.rotation * (baked / length) : down;
-                fall[p] = (down - bakedWorld) * k.gravity;
+                // Hair weighs all it does but where it is held: what a shoulder has
+                // moved aside hangs from there.
+                fall[p] = (down - bakedWorld * (k.strands ? nearHead(p) : 1.0f)) * k.gravity;
             }
         }
 
@@ -1364,7 +1604,6 @@ namespace york::engine {
             c.substepGoal.resize(count);
             for (int s = 1; s <= substeps; ++s) {
                 const float t0 = static_cast<float>(s - 1) / substeps, t1 = static_cast<float>(s) / substeps;
-                capsulesAt(t1);
                 for (std::size_t p = 0; p < count; ++p) {
                     const glm::vec3 from = glm::mix(c.target[p], goal[p], t0), to = glm::mix(c.target[p], goal[p], t1);
                     c.substepGoal[p] = to;
@@ -1379,8 +1618,11 @@ namespace york::engine {
                     const glm::vec3 velocity = (x - prev) * keep;
                     prev = x;
                     x += velocity + fall[p] * (h * h);
-                    x += (to - x) * pull;
+                    // Hair keeps its cut near the head; further down it only hangs.
+                    const float held = k.strands ? nearHead(p) : 1.0f;
+                    x += (to - x) * (pull * held * held);
                 }
+                bonesAt(t1);
                 for (int iteration = 0; iteration < k.iterations; ++iteration) {
                     for (const auto &edge : c.edges) {
                         glm::vec3 &xa = c.position[edge.a];
@@ -1395,21 +1637,25 @@ namespace york::engine {
                         xa += correction * edge.shareA;
                         xb -= correction * (1.0f - edge.shareA);
                     }
-                    for (std::size_t p = 0; p < count; ++p) limit(p, c.substepGoal[p]);
-                    if (!c.capsulesNow.empty())
+                    for (std::size_t p = 0; p < count; ++p) limit(p, c.substepGoal);
+                    // The last passes settle it against what it lies on.
+                    if ((!c.near.empty() || c.floor) && iteration + 3 > k.iterations)
                         for (std::size_t p = 0; p < count; ++p) pushOut(p);
                 }
             }
         } else {
             // Paused, it still stays out of what it was pushed out of.
-            capsulesAt(1.0f);
+            bonesAt(1.0f);
             for (std::size_t p = 0; p < count; ++p) {
-                limit(p, goal[p]);
+                limit(p, goal);
                 pushOut(p);
             }
         }
         c.target = goal;
-        c.capsulesBefore = c.capsules;
+        for (Cloth::Bone &bone : c.bones) {
+            bone.before = bone.position;
+            bone.rotationBefore = bone.rotation;
+        }
         float sum = 0.0f, largest = 0.0f;
         std::size_t free = 0;
         for (std::size_t p = 0; p < count; ++p) {

@@ -529,6 +529,10 @@ namespace york::engine {
             field("Stretch", base.stretch);
             field("Compression", base.compression);
             field("Backstop", base.backstop);
+            field("BodyMargin", base.bodyMargin);
+            float strands = base.strands ? 1.0f : 0.0f;
+            field("Strands", strands);
+            base.strands = strands > 0.5f;
             float iterations = static_cast<float>(base.iterations);
             field("Iterations", iterations);
             base.iterations = static_cast<int>(iterations);
@@ -551,44 +555,21 @@ namespace york::engine {
             return 0;
         }
 
-        // { { Joint = "chest", From = Vector3, To = Vector3, Radius = 0.12 }, ... }
-        int meshSetClothColliders(lua_State *state) {
+        // mesh:SetClothFloor(point, normal?): the ground its cloth rests on; nil takes it away.
+        int meshSetClothFloor(lua_State *state) {
             MeshPartInstance &mesh = requireSkinned(state);
-            luaL_checktype(state, 2, LUA_TTABLE);
-            const int count = lua_objlen(state, 2);
-            for (int i = 1; i <= count; ++i) {
-                lua_rawgeti(state, 2, i);
-                luaL_checktype(state, -1, LUA_TTABLE);
-                lua_pop(state, 1);
+            if (lua_isnoneornil(state, 2)) {
+                mesh.clearClothFloor();
+                return 0;
             }
-            std::vector<MeshPartInstance::ClothCollider> colliders;
-            guarded(state, [&] {
-                for (int i = 1; i <= count; ++i) {
-                    lua_rawgeti(state, 2, i);
-                    MeshPartInstance::ClothCollider collider;
-                    lua_getfield(state, -1, "Joint");
-                    const char *name = lua_tostring(state, -1);
-                    const auto joint = name ? mesh.findJoint(name) : std::nullopt;
-                    if (!joint) throw std::invalid_argument("SetClothColliders: no such Joint");
-                    collider.joint = *joint;
-                    lua_pop(state, 1);
-                    const auto point = [&](const char *key) {
-                        lua_getfield(state, -1, key);
-                        const float *v = lua_tovector(state, -1);
-                        if (!v) throw std::invalid_argument("SetClothColliders: From and To are Vector3s");
-                        const glm::vec3 at{v[0], v[1], v[2]};
-                        lua_pop(state, 1);
-                        return at;
-                    };
-                    collider.from = point("From");
-                    collider.to = point("To");
-                    lua_getfield(state, -1, "Radius");
-                    collider.radius = static_cast<float>(lua_tonumber(state, -1));
-                    lua_pop(state, 2);
-                    colliders.push_back(collider);
-                }
-                mesh.setClothColliders(std::move(colliders));
-            });
+            const float *at = luaL_checkvector(state, 2);
+            const glm::vec3 point{at[0], at[1], at[2]};
+            glm::vec3 normal{0.0f, 1.0f, 0.0f};
+            if (!lua_isnoneornil(state, 3)) {
+                const float *up = luaL_checkvector(state, 3);
+                normal = {up[0], up[1], up[2]};
+            }
+            guarded(state, [&] { mesh.setClothFloor(point, normal); });
             return 0;
         }
 
@@ -979,7 +960,7 @@ namespace york::engine {
             else if (key == "SetHandCurl") lua_pushcfunction(state, meshSetHandCurl, "SetHandCurl");
             else if (key == "EnableCloth") lua_pushcfunction(state, meshEnableCloth, "EnableCloth");
             else if (key == "SetClothSettings") lua_pushcfunction(state, meshSetClothSettings, "SetClothSettings");
-            else if (key == "SetClothColliders") lua_pushcfunction(state, meshSetClothColliders, "SetClothColliders");
+            else if (key == "SetClothFloor") lua_pushcfunction(state, meshSetClothFloor, "SetClothFloor");
             else if (key == "DisableCloth") lua_pushcfunction(state, meshDisableCloth, "DisableCloth");
             else if (key == "ResetCloth") lua_pushcfunction(state, meshResetCloth, "ResetCloth");
             else if (key == "ClothParticles") lua_pushnumber(state, static_cast<double>(mesh->clothParticleCount()));

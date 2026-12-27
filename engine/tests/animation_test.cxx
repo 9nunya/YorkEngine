@@ -880,41 +880,71 @@ namespace {
         mesh.stepCloth(1.0f / 60.0f);
         check(near(deformed()[side * side - 1].position, source->vertices[side * side - 1].position, 1.0e-5f),
               "a teleport snaps the cloth onto the pose");
-        // A capsule where the loose rows hang pushes them out in front of it,
-        // further than their max distance; the pinned row stays.
+        // Worn on a body that stands where its loose rows hang, it is pushed out
+        // in front of it; the pinned row stays, and a pause changes nothing.
         mesh.setLocalPFrame(PFrame{});
-        mesh.setClothSettings({.backstop = 0.0f});
-        mesh.setClothColliders({{.joint = 0, .from = {-0.2f, 1.7f, -0.05f}, .to = {0.6f, 1.7f, -0.05f}, .radius = 0.15f}});
-        mesh.resetCloth();
-        stepFor(0.5f);
         {
-            const auto v = deformed();
-            bool out = true, pinned = true;
-            for (int i = 0; i < side * side; ++i) {
-                const glm::vec2 from{v[i].position.y - 1.7f, v[i].position.z + 0.05f};
-                if (i < side) pinned = pinned && near(v[i].position, source->vertices[i].position, 1.0e-5f);
-                else out = out && glm::length(from) >= 0.149f;
-            }
-            check(out, "free cloth is pushed out of its colliders");
-            check(pinned, "a collider does not move pinned cloth");
-            mesh.stepCloth(0.0f);
-            const auto paused = deformed();
-            bool still = true;
-            for (int i = side; i < side * side; ++i)
-                still = still && glm::length(glm::vec2{paused[i].position.y - 1.7f, paused[i].position.z + 0.05f}) >= 0.149f;
-            check(still, "a step of no time leaves cloth outside its colliders");
-        }
-        // A capsule whose axis runs through a loose corner still pushes it out.
-        {
-            const glm::vec3 corner = source->vertices[side * side - 1].position;
-            mesh.setClothSettings({.gravity = 0.0f, .stretch = 0.0f, .backstop = 0.0f, .compression = 0.0f});
-            mesh.setClothColliders({{.joint = 0, .from = corner, .to = corner, .radius = 0.02f}});
+            auto block = std::make_shared<SkinnedMeshSource>();
+            // On a bone of its own: cloth may lie as deep as it was made in the bone that holds it.
+            types::SkinData frame;
+            frame.name = "Block";
+            frame.joints = {{.name = "Root"}, {.name = "Chest"}};
+            block->skeleton = std::make_shared<const Skeleton>(frame);
+            for (const float x : {-0.2f, 0.6f})
+                for (const float y : {1.5f, 1.85f})
+                    for (const float z : {-0.15f, 0.03f}) block->vertices.push_back({{x, y, z}, {0, 0, 1}, {0, 0}, {1, 0, 0, 1}});
+            block->influences.assign(8, {.joints = {1, 0, 0, 0}, .weights = {1, 0, 0, 0}});
+            block->indices = {0, 1, 2, 1, 3, 2, 4, 6, 5, 5, 6, 7};
+            MeshPartInstance body{render::MeshId{2}, "Block"};
+            body.setSkin(block);
+            mesh.wearOn(&body);
+            mesh.setClothSettings({.backstop = 0.0f, .bodyMargin = 0.005f});
             mesh.resetCloth();
-            stepFor(0.1f);
-            check(glm::distance(glm::vec3{deformed()[side * side - 1].position}, corner) >= 0.019f,
-                  "cloth on a collider's axis is pushed out");
+            const auto outside = [&] {
+                const auto v = deformed();
+                bool out = true;
+                for (int i = 2 * side; i < side * side; ++i) out = out && v[i].position.z >= 0.0345f;
+                return out;
+            };
+            for (int i = 0; i < 30; ++i) mesh.prepareCloth(), mesh.stepCloth(1.0f / 60.0f);
+            check(outside(), "free cloth is pushed out of the body it is worn on");
+            check(near(deformed()[2].position, source->vertices[2].position, 1.0e-5f), "a body does not move pinned cloth");
+            mesh.prepareCloth();
+            mesh.stepCloth(0.0f);
+            check(outside(), "a step of no time leaves cloth outside the body");
+            mesh.wearOn(nullptr);
+            mesh.prepareCloth();
         }
-        mesh.setClothColliders({});
+        // Hair on a head laid flat falls as far as its strands are long, and no
+        // further than the ground.
+        {
+            mesh.setClothSettings({.maxDistanceScale = 10.0f, .shape = 0.02f, .stretch = 0.9f, .iterations = 4, .backstop = 0.0f, .strands = true});
+            const PFrame flat{{0, 0, 0}, glm::angleAxis(glm::radians(-90.0f), glm::vec3{1, 0, 0})};
+            mesh.setLocalPFrame(flat);
+            mesh.resetCloth();
+            const auto lie = [&](const float seconds, const float slack, float &lowest) {
+                stepFor(seconds);
+                const auto v = deformed();
+                const float held = flat.transformPoint(v[2].position).y;
+                lowest = 0.0f;
+                bool whole = true;
+                for (int i = 0; i < side * side; ++i) {
+                    lowest = std::min(lowest, flat.transformPoint(v[i].position).y - held);
+                    whole = whole && glm::distance(v[i].position, v[i % side].position) <= static_cast<float>(i / side) * 0.1f + slack;
+                }
+                return whole;
+            };
+            float lowest = 0.0f;
+            check(lie(3.0f, 0.15f, lowest), "a strand is never longer than it was made");
+            check(lowest < -0.25f, "hair falls when the head lies down: " + std::to_string(lowest));
+            const float held = flat.transformPoint(source->vertices[2].position).y;
+            mesh.setClothFloor({0, held - 0.12f, 0}, {0, 1, 0});
+            stepFor(1.0f);
+            check(lie(1.0f, 0.15f, lowest) && lowest > -0.1205f && lowest < -0.1f, "it comes to rest on the ground: " + std::to_string(lowest));
+            mesh.clearClothFloor();
+            mesh.setLocalPFrame(PFrame{});
+            mesh.resetCloth();
+        }
         bool rejected = false;
         try { mesh.setClothSettings({.damping = 2.0f}); } catch (const std::invalid_argument &) { rejected = true; }
         check(rejected, "invalid cloth settings are rejected");
