@@ -568,7 +568,7 @@ namespace york::engine {
                     MeshPartInstance::ClothCollider collider;
                     lua_getfield(state, -1, "Joint");
                     const char *name = lua_tostring(state, -1);
-                    const auto joint = name ? mesh.skin()->skeleton->findJoint(name) : std::nullopt;
+                    const auto joint = name ? mesh.findJoint(name) : std::nullopt;
                     if (!joint) throw std::invalid_argument("SetClothColliders: no such Joint");
                     collider.joint = *joint;
                     lua_pop(state, 1);

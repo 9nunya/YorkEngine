@@ -571,7 +571,15 @@ void main() {
     if (hair) {
         vec2 twice = texture(normalMap, normalUv + shift).xy * 2.0 - 1.0;
         float angle = 0.5 * atan(twice.y, twice.x + 1.0e-5);
-        strand = normalize(T * cos(angle) + B * sin(angle));
+        // The two shines lean to either end of the strand, so its sign must
+        // not jump: up the picture, which turns over only where strands lie
+        // level across it, not where they hang.
+        vec2 way = vec2(cos(angle), sin(angle));
+        if (way.y < 0.0)
+            way = -way;
+        // B turned over with N on a card's back; the strands there are the same.
+        vec3 up = !gl_FrontFacing && material.doubleSided != 0u ? -B : B;
+        strand = normalize(T * way.x + up * way.y);
         // No two strands lie quite alike: the picture's own light and dark
         // breaks the shine up into them.
         strandShade = dot(texture(baseColorMap, baseColorUv).rgb, vec3(0.3333));

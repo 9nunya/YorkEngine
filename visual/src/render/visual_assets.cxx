@@ -79,7 +79,15 @@ namespace york::render {
         // Hair is cut out of cards as leaves are, so it is asked for by both:
         // its name, and a normal map, which holds the way its strands run.
         [[nodiscard]] bool isHairMaterial(const types::SceneMaterialData &data) {
-            return data.normalMapTextureIndex.has_value() && isNamed(data.name, "hair");
+            if (!data.normalMapTextureIndex) return false;
+            // A word of its own ("Hair_long", "LongHair"), or a chair is hair too.
+            const std::string &name = data.name;
+            const auto is = [&](const std::size_t i, int (*kind)(int)) { return kind(static_cast<unsigned char>(name[i])) != 0; };
+            for (std::size_t at = 0; at + 4 <= name.size(); ++at)
+                if (isNamed(std::string_view{name}.substr(at, 4), "hair") &&
+                    (at == 0 || !is(at - 1, std::isalpha) || (is(at, std::isupper) && is(at - 1, std::islower))))
+                    return true;
+            return false;
         }
 
         [[nodiscard]] types::FragmentMaterialParams buildMaterialParams(

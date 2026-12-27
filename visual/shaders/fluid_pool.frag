@@ -189,15 +189,18 @@ void main() {
     if (wet > 0.0 && dried <= 0.0)
         dryness = 0.0;
     float cover = max(coverLiquid, coverResidue);
+    float onlyDamp = 0.0;
     if (cover <= 0.0 && damp > 0.0) {
         // Damp: no film left, the surface still darkened as it dries.
         thickness = 1.0e-6;
         dryness = 1.0 - damp;
         cover = damp;
+        onlyDamp = damp;
     }
     if (!inside || s.weight <= 0.0 || cover <= 0.0) {
         outFilm = vec4(0.0);
         return;
     }
-    outFilm = vec4(thickness, thickness * dryness, cover, 0.0);
+    // a: how much of the cover is damp ground, which has no film to be thin.
+    outFilm = vec4(thickness, thickness * dryness, cover, onlyDamp);
 }

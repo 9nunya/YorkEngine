@@ -88,8 +88,9 @@ void main() {
     if (cover <= 0.001)
         discard;
     // A film of a few microns is not seen; drawn, it was a pale blot with the
-    // grid's outline round every small mark.
-    cover *= smoothstep(4.0e-6, 3.0e-5, t);
+    // grid's outline round every small mark. Ground still damp (a) has no film
+    // and is seen all the same.
+    cover = max(cover * smoothstep(4.0e-6, 3.0e-5, t), min(cover, film.a));
     if (cover <= 0.001)
         discard;
     t = max(t, 1.0e-6);

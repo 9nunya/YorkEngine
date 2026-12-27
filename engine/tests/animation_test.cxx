@@ -897,6 +897,22 @@ namespace {
             }
             check(out, "free cloth is pushed out of its colliders");
             check(pinned, "a collider does not move pinned cloth");
+            mesh.stepCloth(0.0f);
+            const auto paused = deformed();
+            bool still = true;
+            for (int i = side; i < side * side; ++i)
+                still = still && glm::length(glm::vec2{paused[i].position.y - 1.7f, paused[i].position.z + 0.05f}) >= 0.149f;
+            check(still, "a step of no time leaves cloth outside its colliders");
+        }
+        // A capsule whose axis runs through a loose corner still pushes it out.
+        {
+            const glm::vec3 corner = source->vertices[side * side - 1].position;
+            mesh.setClothSettings({.gravity = 0.0f, .stretch = 0.0f, .backstop = 0.0f, .compression = 0.0f});
+            mesh.setClothColliders({{.joint = 0, .from = corner, .to = corner, .radius = 0.02f}});
+            mesh.resetCloth();
+            stepFor(0.1f);
+            check(glm::distance(glm::vec3{deformed()[side * side - 1].position}, corner) >= 0.019f,
+                  "cloth on a collider's axis is pushed out");
         }
         mesh.setClothColliders({});
         bool rejected = false;

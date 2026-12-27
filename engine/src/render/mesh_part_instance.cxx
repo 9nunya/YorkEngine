@@ -1318,7 +1318,14 @@ namespace york::engine {
                 const float t = std::clamp(glm::dot(x - capsule.from, capsule.along) * capsule.inverseLength2, 0.0f, 1.0f);
                 const glm::vec3 out = x - (capsule.from + capsule.along * t);
                 const float distance2 = glm::dot(out, out);
-                if (distance2 >= capsule.radius * capsule.radius || distance2 < 1.0e-12f) continue;
+                if (distance2 >= capsule.radius * capsule.radius) continue;
+                if (distance2 < 1.0e-12f) {
+                    // On the axis no way out is nearer than another: any across it.
+                    const glm::vec3 side = std::abs(capsule.along.x) <= std::abs(capsule.along.z) ? glm::vec3{1, 0, 0} : glm::vec3{0, 0, 1};
+                    const glm::vec3 across = side - capsule.along * (glm::dot(side, capsule.along) * capsule.inverseLength2);
+                    x += across * (capsule.radius * glm::inversesqrt(glm::dot(across, across)));
+                    continue;
+                }
                 x += out * (capsule.radius * glm::inversesqrt(distance2) - 1.0f);
             }
         };
@@ -1394,7 +1401,12 @@ namespace york::engine {
                 }
             }
         } else {
-            for (std::size_t p = 0; p < count; ++p) limit(p, goal[p]);
+            // Paused, it still stays out of what it was pushed out of.
+            capsulesAt(1.0f);
+            for (std::size_t p = 0; p < count; ++p) {
+                limit(p, goal[p]);
+                pushOut(p);
+            }
         }
         c.target = goal;
         c.capsulesBefore = c.capsules;
