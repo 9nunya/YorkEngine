@@ -432,7 +432,10 @@ namespace york::engine::fluid {
                 const int down = std::clamp(static_cast<int>(std::ceil(longest / 0.008f)), 1, 6);
                 for (std::size_t k = 0; k + 1 < columns; ++k) {
                     const Knot *corner[]{&rows[r][k], &rows[r][k + 1], &rows[r + 1][k + 1], &rows[r + 1][k]};
-                    if (std::ranges::none_of(corner, [](const Knot *knot) { return knot->alive; })) continue;
+                    // Nothing of it left here, unless the tear it lies in has closed.
+                    if (std::ranges::none_of(corner, [](const Knot *knot) { return knot->alive; }) &&
+                        !(torn(rows[r][k]) && closed(r, k)) && !(torn(rows[r][k + 1]) && closed(r, k + 1)) &&
+                        !(torn(rows[r + 1][k]) && closed(r + 1, k)) && !(torn(rows[r + 1][k + 1]) && closed(r + 1, k + 1))) continue;
                     const std::size_t here = r * columns + k;
                     if (glm::distance(places[here], places[here + columns]) > 0.07f || glm::distance(places[here + 1], places[here + columns + 1]) > 0.07f ||
                         glm::distance(places[here], places[here + 1]) > 0.05f) continue;
