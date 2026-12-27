@@ -89,8 +89,9 @@ void main() {
         discard;
     // A film of a few microns is not seen; drawn, it was a pale blot with the
     // grid's outline round every small mark. Ground still damp (a) has no film
-    // and is seen all the same.
-    cover = max(cover * smoothstep(4.0e-6, 3.0e-5, t), min(cover, film.a));
+    // and is seen all the same, where the liquid is one that soaks in: water
+    // does, blood hardly (what it leaves is its crust).
+    cover = max(cover * smoothstep(4.0e-6, 3.0e-5, t), min(cover, film.a) * smoothstep(0.15, 0.6, c.dried.w));
     if (cover <= 0.001)
         discard;
     t = max(t, 1.0e-6);
