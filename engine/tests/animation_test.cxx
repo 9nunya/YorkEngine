@@ -912,6 +912,22 @@ namespace {
             mesh.prepareCloth();
             mesh.stepCloth(0.0f);
             check(outside(), "a step of no time leaves cloth outside the body");
+            // The body's mesh changes under it, to one with fewer joints: it meets that one.
+            auto lean = std::make_shared<SkinnedMeshSource>(*block);
+            lean->skeleton = source->skeleton;
+            lean->influences.assign(8, {.joints = {0, 0, 0, 0}, .weights = {1, 0, 0, 0}});
+            body.setSkin(lean);
+            mesh.prepareCloth();
+            mesh.stepCloth(1.0f / 60.0f);
+            check(mesh.clothEnabled(), "cloth outlives a change of the body it is worn on");
+            // Paused while pressed against it, it does not gather speed.
+            body.setSkin(block);
+            for (int i = 0; i < 30; ++i) mesh.prepareCloth(), mesh.stepCloth(1.0f / 60.0f);
+            const auto before = deformed()[side * side - 1].position;
+            for (int i = 0; i < 60; ++i) mesh.prepareCloth(), mesh.stepCloth(0.0f);
+            mesh.prepareCloth();
+            mesh.stepCloth(1.0f / 60.0f);
+            check(glm::distance(before, deformed()[side * side - 1].position) < 0.01f, "a pause leaves cloth at rest");
             mesh.wearOn(nullptr);
             mesh.prepareCloth();
         }

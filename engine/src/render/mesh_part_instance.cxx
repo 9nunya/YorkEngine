@@ -3,6 +3,7 @@
 #include <string>
 #include <optional>
 #include <bit>
+#include <functional>
 #include <queue>
 #include <algorithm>
 #include <array>
@@ -49,11 +50,12 @@ namespace york::engine {
         std::vector<Bone> bones;
         std::vector<uint32_t> near;  // the bones within reach of it in this step
         std::vector<uint32_t> meets; // per particle, a bit for each of those it may touch in this substep
-        const MeshPartInstance *bonesOf{nullptr};
+        std::shared_ptr<const SkinnedMeshSource> bonesOf; // the body's mesh they were made from, before morphs
         glm::vec3 bonesSize{0.0f};
         bool bonesPlaced{false};
         std::vector<uint32_t> holder; // per particle: the held one it hangs from (itself: none)
         std::vector<float> length;    // per particle: how far from it along the mesh, model units
+        std::size_t sewn{0};          // edges of the mesh itself; hang() adds ties after them
         std::optional<glm::vec4> floor; // n, d: World points with dot(n, x) > d are above it
         void hang(const std::vector<types::Vertex> &vertices);
         glm::vec3 origin{0.0f};
@@ -1210,6 +1212,7 @@ namespace york::engine {
         cloth->offset.assign(count, glm::vec3{0.0f});
         cloth->goal.resize(count);
         cloth->fall.resize(count);
+        if (cloth_) cloth->floor = cloth_->floor;
         cloth_ = std::move(cloth);
         setClothSettings(settings);
         poseDirty_ = drawDirty_ = true;
@@ -1241,8 +1244,18 @@ namespace york::engine {
             !in(settings.stretch, 0.0f, 1.0f) || !in(settings.backstop, 0.0f, 1.0f) || !in(settings.bodyMargin, 0.0f, 0.1f) || !in(settings.compression, 0.0f, 1.0f) || settings.iterations < 1 || settings.iterations > 16)
             throw std::invalid_argument("invalid cloth settings");
         if (!cloth_) return;
-        cloth_->settings = settings;
-        if (settings.strands && cloth_->holder.empty() && skin_) cloth_->hang(skin_->vertices);
+        Cloth &c = *cloth_;
+        // How deep it lay in its own head was measured with the margin.
+        if (settings.bodyMargin != c.settings.bodyMargin) c.bonesOf.reset();
+        c.settings = settings;
+        if (settings.strands && c.holder.empty() && skin_) {
+            c.sewn = c.edges.size();
+            c.hang(skin_->vertices);
+        } else if (!settings.strands && !c.holder.empty()) {
+            c.edges.resize(c.sewn);
+            c.holder.clear();
+            c.length.clear();
+        }
     }
 
     // Finds what every free particle hangs from: the nearest held one along the
@@ -1329,12 +1342,13 @@ namespace york::engine {
         MeshPartInstance *body = c.settings.bodyMargin > 0.0f ? wornOn_ : nullptr;
         if (body == nullptr || !body->skin_) {
             c.bones.clear();
-            c.bonesOf = nullptr;
+            c.bonesOf.reset();
             return;
         }
         // Once for a body: a face that moves changes its skin, not what hair lies on.
-        if (c.bonesOf != body || c.bonesSize != body->size()) {
-            c.bonesOf = body;
+        const std::shared_ptr<const SkinnedMeshSource> &made = body->unmorphed_ ? body->unmorphed_ : body->skin_;
+        if (c.bonesOf != made || c.bonesSize != body->size()) {
+            c.bonesOf = made;
             c.bonesSize = body->size();
             c.bonesPlaced = false;
             c.bones.clear();
@@ -1504,7 +1518,14 @@ namespace york::engine {
                 const glm::vec3 middle = bone.position + bone.rotation * bone.middle;
                 const glm::vec3 away = middle - glm::clamp(middle, low, high);
                 const float reach = bone.radius + k.bodyMargin + glm::distance(bone.position, bone.before) + 0.05f;
-                if (glm::dot(away, away) < reach * reach && c.near.size() < 32) c.near.push_back(i);
+                if (glm::dot(away, away) < reach * reach) c.near.push_back(i);
+            }
+            // A bit each in `meets`: were there more, those nearest to its middle.
+            if (c.near.size() > 32) {
+                const glm::vec3 middle = (low + high) * 0.5f;
+                const auto so = [&](const uint32_t i) { return glm::distance(c.bones[i].position, middle) - c.bones[i].radius; };
+                std::ranges::nth_element(c.near, c.near.begin() + 32, {}, so);
+                c.near.resize(32);
             }
         }
         // They move along with the substeps, or a fast turn would jump past it.
@@ -1647,8 +1668,11 @@ namespace york::engine {
             // Paused, it still stays out of what it was pushed out of.
             bonesAt(1.0f);
             for (std::size_t p = 0; p < count; ++p) {
+                // Being put right is no speed it goes on with afterwards.
+                const glm::vec3 speed = c.position[p] - c.previous[p];
                 limit(p, goal);
                 pushOut(p);
+                c.previous[p] = c.position[p] - speed;
             }
         }
         c.target = goal;

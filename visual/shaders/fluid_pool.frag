@@ -190,8 +190,8 @@ void main() {
         dryness = 0.0;
     float cover = max(coverLiquid, coverResidue);
     float onlyDamp = 0.0;
-    if (cover <= 0.0 && damp > 0.0) {
-        // Damp: no film left, the surface still darkened as it dries.
+    if ((cover <= 0.0 || thickness < 4.0e-6) && damp > 0.0) {
+        // Damp: no film left (or none that is seen), the surface still darkened as it dries.
         thickness = 1.0e-6;
         dryness = 1.0 - damp;
         cover = damp;
