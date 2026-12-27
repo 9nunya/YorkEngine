@@ -880,6 +880,87 @@ namespace {
         mesh.stepCloth(1.0f / 60.0f);
         check(near(deformed()[side * side - 1].position, source->vertices[side * side - 1].position, 1.0e-5f),
               "a teleport snaps the cloth onto the pose");
+        // Worn on a body that stands where its loose rows hang, it is pushed out
+        // in front of it; the pinned row stays, and a pause changes nothing.
+        mesh.setLocalPFrame(PFrame{});
+        {
+            auto block = std::make_shared<SkinnedMeshSource>();
+            // On a bone of its own: cloth may lie as deep as it was made in the bone that holds it.
+            types::SkinData frame;
+            frame.name = "Block";
+            frame.joints = {{.name = "Root"}, {.name = "Chest"}};
+            block->skeleton = std::make_shared<const Skeleton>(frame);
+            for (const float x : {-0.2f, 0.6f})
+                for (const float y : {1.5f, 1.85f})
+                    for (const float z : {-0.15f, 0.03f}) block->vertices.push_back({{x, y, z}, {0, 0, 1}, {0, 0}, {1, 0, 0, 1}});
+            block->influences.assign(8, {.joints = {1, 0, 0, 0}, .weights = {1, 0, 0, 0}});
+            block->indices = {0, 1, 2, 1, 3, 2, 4, 6, 5, 5, 6, 7};
+            MeshPartInstance body{render::MeshId{2}, "Block"};
+            body.setSkin(block);
+            mesh.wearOn(&body);
+            mesh.setClothSettings({.backstop = 0.0f, .bodyMargin = 0.005f});
+            mesh.resetCloth();
+            const auto outside = [&] {
+                const auto v = deformed();
+                bool out = true;
+                for (int i = 2 * side; i < side * side; ++i) out = out && v[i].position.z >= 0.0345f;
+                return out;
+            };
+            for (int i = 0; i < 30; ++i) mesh.prepareCloth(), mesh.stepCloth(1.0f / 60.0f);
+            check(outside(), "free cloth is pushed out of the body it is worn on");
+            check(near(deformed()[2].position, source->vertices[2].position, 1.0e-5f), "a body does not move pinned cloth");
+            mesh.prepareCloth();
+            mesh.stepCloth(0.0f);
+            check(outside(), "a step of no time leaves cloth outside the body");
+            // The body's mesh changes under it, to one with fewer joints: it meets that one.
+            auto lean = std::make_shared<SkinnedMeshSource>(*block);
+            lean->skeleton = source->skeleton;
+            lean->influences.assign(8, {.joints = {0, 0, 0, 0}, .weights = {1, 0, 0, 0}});
+            body.setSkin(lean);
+            mesh.prepareCloth();
+            mesh.stepCloth(1.0f / 60.0f);
+            check(mesh.clothEnabled(), "cloth outlives a change of the body it is worn on");
+            // Paused while pressed against it, it does not gather speed.
+            body.setSkin(block);
+            for (int i = 0; i < 30; ++i) mesh.prepareCloth(), mesh.stepCloth(1.0f / 60.0f);
+            const auto before = deformed()[side * side - 1].position;
+            for (int i = 0; i < 60; ++i) mesh.prepareCloth(), mesh.stepCloth(0.0f);
+            mesh.prepareCloth();
+            mesh.stepCloth(1.0f / 60.0f);
+            check(glm::distance(before, deformed()[side * side - 1].position) < 0.01f, "a pause leaves cloth at rest");
+            mesh.wearOn(nullptr);
+            mesh.prepareCloth();
+        }
+        // Hair on a head laid flat falls as far as its strands are long, and no
+        // further than the ground.
+        {
+            mesh.setClothSettings({.maxDistanceScale = 10.0f, .shape = 0.02f, .stretch = 0.9f, .iterations = 4, .backstop = 0.0f, .strands = true});
+            const PFrame flat{{0, 0, 0}, glm::angleAxis(glm::radians(-90.0f), glm::vec3{1, 0, 0})};
+            mesh.setLocalPFrame(flat);
+            mesh.resetCloth();
+            const auto lie = [&](const float seconds, const float slack, float &lowest) {
+                stepFor(seconds);
+                const auto v = deformed();
+                const float held = flat.transformPoint(v[2].position).y;
+                lowest = 0.0f;
+                bool whole = true;
+                for (int i = 0; i < side * side; ++i) {
+                    lowest = std::min(lowest, flat.transformPoint(v[i].position).y - held);
+                    whole = whole && glm::distance(v[i].position, v[i % side].position) <= static_cast<float>(i / side) * 0.1f + slack;
+                }
+                return whole;
+            };
+            float lowest = 0.0f;
+            check(lie(3.0f, 0.15f, lowest), "a strand is never longer than it was made");
+            check(lowest < -0.25f, "hair falls when the head lies down: " + std::to_string(lowest));
+            const float held = flat.transformPoint(source->vertices[2].position).y;
+            mesh.setClothFloor({0, held - 0.12f, 0}, {0, 1, 0});
+            stepFor(1.0f);
+            check(lie(1.0f, 0.15f, lowest) && lowest > -0.1205f && lowest < -0.1f, "it comes to rest on the ground: " + std::to_string(lowest));
+            mesh.clearClothFloor();
+            mesh.setLocalPFrame(PFrame{});
+            mesh.resetCloth();
+        }
         bool rejected = false;
         try { mesh.setClothSettings({.damping = 2.0f}); } catch (const std::invalid_argument &) { rejected = true; }
         check(rejected, "invalid cloth settings are rejected");

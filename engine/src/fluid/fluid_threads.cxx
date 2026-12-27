@@ -345,6 +345,31 @@ namespace york::engine::fluid {
         for (const Curtain &curtain : curtains_) {
             const auto &rows = curtain.rows;
             const std::size_t columns = curtain.columns;
+            // Where each knot is drawn. One torn out has no place of its own any
+            // more: it lies evenly between what is left round its hole.
+            std::vector<glm::vec3> places;
+            places.reserve(rows.size() * columns);
+            for (const auto &row : rows)
+                for (const Knot &knot : row) places.push_back(knot.position);
+            const auto torn = [](const Knot &knot) { return !knot.alive && knot.was == Knot::Was::Torn; };
+            for (int pass = 0; pass < 12; ++pass)
+                for (std::size_t r = 0; r < rows.size(); ++r)
+                    for (std::size_t k = 0; k < columns; ++k) {
+                        if (!torn(rows[r][k])) continue;
+                        const std::size_t here = r * columns + k;
+                        glm::vec3 sum{0.0f};
+                        float count = 0.0f;
+                        if (k > 0 && k + 1 < columns) sum += places[here - 1] + places[here + 1], count += 2.0f;
+                        if (r > 0 && r + 1 < rows.size()) sum += places[here - columns] + places[here + columns], count += 2.0f;
+                        if (count > 0.0f) places[here] = sum / count;
+                    }
+            // A tear drawn shut has closed: its two sides are one again.
+            const auto closed = [&](const std::size_t r, const std::size_t k) {
+                std::size_t from = k, to = k;
+                while (from > 0 && torn(rows[r][from])) --from;
+                while (to + 1 < columns && torn(rows[r][to])) ++to;
+                return !torn(rows[r][from]) && !torn(rows[r][to]) && glm::distance(places[r * columns + from], places[r * columns + to]) < 0.03f;
+            };
             // How whole the sheet is at a knot, from what is left round it: its
             // outline is where that passes one half, a smooth line through the
             // cells and never along them.
@@ -353,32 +378,101 @@ namespace york::engine::fluid {
                     const auto rr = static_cast<std::ptrdiff_t>(r) + dr, kk = static_cast<std::ptrdiff_t>(k) + dk;
                     // Beyond the first and last rows it goes on: it is being poured, or lands.
                     if (kk < 0 || kk >= static_cast<std::ptrdiff_t>(columns)) return 0.0f;
-                    const Knot &knot = rows[static_cast<std::size_t>(std::clamp<std::ptrdiff_t>(rr, 0, static_cast<std::ptrdiff_t>(rows.size()) - 1))][static_cast<std::size_t>(kk)];
-                    return knot.alive || knot.was == Knot::Was::Landed ? 1.0f : 0.0f;
+                    const auto row = static_cast<std::size_t>(std::clamp<std::ptrdiff_t>(rr, 0, static_cast<std::ptrdiff_t>(rows.size()) - 1));
+                    const Knot &knot = rows[row][static_cast<std::size_t>(kk)];
+                    return !torn(knot) || closed(row, static_cast<std::size_t>(kk)) ? 1.0f : 0.0f;
                 };
                 const float round = (is(-1, 0) + is(1, 0) + is(0, -1) + is(0, 1)) * 0.17f + (is(-1, -1) + is(-1, 1) + is(1, -1) + is(1, 1)) * 0.08f;
                 return is(0, 0) > 0.0f ? 0.42f + 0.58f * round : 0.5f * round;
             };
             const auto vertex = [&](const std::size_t r, const std::size_t k) {
                 const Knot &knot = rows[r][k];
-                const glm::vec3 down = rows[std::min(r + 1, rows.size() - 1)][k].position - rows[r > 0 ? r - 1 : 0][k].position;
-                const glm::vec3 over = rows[r][std::min(k + 1, columns - 1)].position - rows[r][k > 0 ? k - 1 : 0].position;
+                const glm::vec3 down = places[std::min(r + 1, rows.size() - 1) * columns + k] - places[(r > 0 ? r - 1 : 0) * columns + k];
+                const glm::vec3 over = places[r * columns + std::min(k + 1, columns - 1)] - places[r * columns + (k > 0 ? k - 1 : 0)];
                 glm::vec3 normal = glm::cross(down, over);
                 const float length = glm::length(normal);
                 normal = length > 1.0e-9f ? normal / length : glm::vec3{0.0f, 1.0f, 0.0f};
                 if (glm::dot(knot.surface, knot.surface) > 0.0f) normal = knot.surface;
-                return render::FluidSheetVertex{glm::vec4{knot.position, std::clamp(knot.depth, 5.0e-5f, 0.002f)}, glm::vec4{normal, held(r, k)}};
+                return render::FluidSheetVertex{glm::vec4{places[r * columns + k], std::clamp(knot.depth, 5.0e-5f, 0.002f)}, glm::vec4{normal, held(r, k)}};
             };
-            for (std::size_t r = 0; r + 1 < rows.size(); ++r)
+            if (rows.size() < 2) continue;
+            std::vector<render::FluidSheetVertex> knots;
+            knots.reserve(rows.size() * columns);
+            for (std::size_t r = 0; r < rows.size(); ++r)
+                for (std::size_t k = 0; k < columns; ++k) knots.push_back(vertex(r, k));
+            // Between four knots along a line, by Catmull and Rom. One that is
+            // gone or far off is left out: the line goes straight on instead.
+            const auto between = [](const glm::vec4 before, const glm::vec4 a, const glm::vec4 b, const glm::vec4 after, const float t) {
+                const glm::vec4 leave = 0.5f * (b - before), arrive = 0.5f * (after - a);
+                const float t2 = t * t, t3 = t2 * t;
+                return a * (2.0f * t3 - 3.0f * t2 + 1.0f) + leave * (t3 - 2.0f * t2 + t) + b * (3.0f * t2 - 2.0f * t3) + arrive * (t3 - t2);
+            };
+            struct Knit {
+                glm::vec4 position{0.0f}, normal{0.0f};
+            };
+            const auto fetch = [&](const std::ptrdiff_t r, const std::ptrdiff_t k, const std::size_t nearR, const std::size_t nearK,
+                                   const std::size_t farR, const std::size_t farK) {
+                const render::FluidSheetVertex &near = knots[nearR * columns + nearK];
+                if (r >= 0 && k >= 0 && r < static_cast<std::ptrdiff_t>(rows.size()) && k < static_cast<std::ptrdiff_t>(columns)) {
+                    const render::FluidSheetVertex &there = knots[static_cast<std::size_t>(r) * columns + static_cast<std::size_t>(k)];
+                    if (glm::distance(glm::vec3{there.position}, glm::vec3{near.position}) < 0.07f) return Knit{there.position, there.normal};
+                }
+                const render::FluidSheetVertex &far = knots[farR * columns + farK];
+                return Knit{2.0f * near.position - far.position, 2.0f * near.normal - far.normal};
+            };
+            // The sheet is one curved surface through its knots: flat from knot
+            // to knot it cut into what it ran over, and tore along straight lines.
+            constexpr int kAcross = 2;
+            for (std::size_t r = 0; r + 1 < rows.size(); ++r) {
+                float longest = 0.0f;
+                for (std::size_t k = 0; k < columns; ++k) {
+                    const float length = glm::distance(places[r * columns + k], places[(r + 1) * columns + k]);
+                    if (length <= 0.07f) longest = std::max(longest, length);
+                }
+                const int down = std::clamp(static_cast<int>(std::ceil(longest / 0.008f)), 1, 6);
                 for (std::size_t k = 0; k + 1 < columns; ++k) {
                     const Knot *corner[]{&rows[r][k], &rows[r][k + 1], &rows[r + 1][k + 1], &rows[r + 1][k]};
-                    if (std::ranges::none_of(corner, [](const Knot *knot) { return knot->alive; }) ||
-                        std::ranges::any_of(corner, [](const Knot *knot) { return !knot->alive && knot->was == Knot::Was::Gone; })) continue;
-                    if (glm::distance(corner[0]->position, corner[3]->position) > 0.07f || glm::distance(corner[1]->position, corner[2]->position) > 0.07f ||
-                        glm::distance(corner[0]->position, corner[1]->position) > 0.05f) continue;
-                    const render::FluidSheetVertex a = vertex(r, k), b = vertex(r, k + 1), c = vertex(r + 1, k + 1), d = vertex(r + 1, k);
-                    out.insert(out.end(), {a, b, c, a, c, d});
+                    if (std::ranges::none_of(corner, [](const Knot *knot) { return knot->alive; })) continue;
+                    const std::size_t here = r * columns + k;
+                    if (glm::distance(places[here], places[here + columns]) > 0.07f || glm::distance(places[here + 1], places[here + columns + 1]) > 0.07f ||
+                        glm::distance(places[here], places[here + 1]) > 0.05f) continue;
+                    // The four rows round this cell, each along its length, then across them.
+                    render::FluidSheetVertex grid[7][kAcross + 1];
+                    for (int x = 0; x <= kAcross; ++x) {
+                        const float u = static_cast<float>(x) / kAcross;
+                        Knit line[4];
+                        for (int y = 0; y < 4; ++y) {
+                            const std::ptrdiff_t rr = static_cast<std::ptrdiff_t>(r) + y - 1;
+                            const std::size_t nearR = y < 2 ? r : r + 1, farR = y < 2 ? r + 1 : r;
+                            Knit four[4];
+                            for (int z = 0; z < 4; ++z) {
+                                const std::ptrdiff_t kk = static_cast<std::ptrdiff_t>(k) + z - 1;
+                                const std::size_t nearK = z < 2 ? k : k + 1, farK = z < 2 ? k + 1 : k;
+                                const bool inRow = y == 1 || y == 2, inColumn = z == 1 || z == 2;
+                                four[z] = inRow ? fetch(rr, kk, nearR, nearK, nearR, farK)
+                                                : inColumn ? fetch(rr, kk, nearR, nearK, farR, nearK) : Knit{};
+                            }
+                            if (y == 0 || y == 3) {
+                                // The outer rows only bend the inner ones: straight between their own knots.
+                                line[y] = {glm::mix(four[1].position, four[2].position, u), glm::mix(four[1].normal, four[2].normal, u)};
+                            } else {
+                                line[y] = {between(four[0].position, four[1].position, four[2].position, four[3].position, u),
+                                           between(four[0].normal, four[1].normal, four[2].normal, four[3].normal, u)};
+                            }
+                        }
+                        for (int y = 0; y <= down; ++y) {
+                            const float v = static_cast<float>(y) / static_cast<float>(down);
+                            glm::vec4 position = between(line[0].position, line[1].position, line[2].position, line[3].position, v);
+                            const glm::vec4 normal = between(line[0].normal, line[1].normal, line[2].normal, line[3].normal, v);
+                            position.w = std::clamp(position.w, 5.0e-5f, 0.002f);
+                            grid[y][x] = {position, glm::vec4{glm::vec3{normal}, std::clamp(normal.w, 0.0f, 1.0f)}};
+                        }
+                    }
+                    for (int y = 0; y < down; ++y)
+                        for (int x = 0; x < kAcross; ++x)
+                            out.insert(out.end(), {grid[y][x], grid[y][x + 1], grid[y + 1][x + 1], grid[y][x], grid[y + 1][x + 1], grid[y + 1][x]});
                 }
+            }
         }
     }
 

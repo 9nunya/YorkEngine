@@ -173,6 +173,13 @@ namespace york::engine {
                 mesh->resetCloth();
                 continue;
             }
+            try {
+                mesh->prepareCloth();
+            } catch (const std::exception &error) {
+                diagnostics_.push_back("Cloth " + mesh->name() + ": " + error.what());
+                mesh->disableCloth();
+                continue;
+            }
             cloth_.push_back(mesh);
         }
         garments += cloth_.size();

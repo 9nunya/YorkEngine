@@ -149,7 +149,24 @@ namespace york::engine {
             float stretch{0.3f};           // 0..1 resistance to edges lengthening (knits give, denim does not)
             float compression{0.25f};     // 0..1 resistance to edges shortening
             int iterations{2};            // constraint passes per substep
+            // How strictly it is kept from sinking inside its own skinned
+            // surface: 1 for a garment (the body is under that), 0 for hair,
+            // whose cards face every way.
+            float backstop{1.0f};
+            // Above 0, it is kept this far (m) outside the body it is worn on
+            // (wearOn): the hull of every bone's skin.
+            float bodyMargin{0.0f};
+            // Hair: each point hangs from the nearest held one by as much as lies
+            // between them along the mesh, wherever that lets it fall, and only
+            // what lies close to where it is held keeps its shape.
+            bool strands{false};
         };
+        // The ground free cloth comes to rest on: a plane in the World, or none.
+        void setClothFloor(const glm::vec3 &point, const glm::vec3 &normal);
+        void clearClothFloor() noexcept;
+        // Reads where the body it is worn on stands, for the next stepCloth to
+        // keep it out of (bodyMargin). On the owning thread: the body is shared.
+        void prepareCloth();
         bool enableCloth(const ClothSettings &settings);
         bool enableCloth() { return enableCloth(ClothSettings{}); }
         void disableCloth();

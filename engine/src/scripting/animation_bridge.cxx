@@ -528,6 +528,11 @@ namespace york::engine {
             field("Shape", base.shape);
             field("Stretch", base.stretch);
             field("Compression", base.compression);
+            field("Backstop", base.backstop);
+            field("BodyMargin", base.bodyMargin);
+            float strands = base.strands ? 1.0f : 0.0f;
+            field("Strands", strands);
+            base.strands = strands > 0.5f;
             float iterations = static_cast<float>(base.iterations);
             field("Iterations", iterations);
             base.iterations = static_cast<int>(iterations);
@@ -547,6 +552,24 @@ namespace york::engine {
             MeshPartInstance &mesh = requireSkinned(state);
             const auto settings = checkClothSettings(state, 2, mesh.clothSettings());
             guarded(state, [&] { mesh.setClothSettings(settings); });
+            return 0;
+        }
+
+        // mesh:SetClothFloor(point, normal?): the ground its cloth rests on; nil takes it away.
+        int meshSetClothFloor(lua_State *state) {
+            MeshPartInstance &mesh = requireSkinned(state);
+            if (lua_isnoneornil(state, 2)) {
+                mesh.clearClothFloor();
+                return 0;
+            }
+            const float *at = luaL_checkvector(state, 2);
+            const glm::vec3 point{at[0], at[1], at[2]};
+            glm::vec3 normal{0.0f, 1.0f, 0.0f};
+            if (!lua_isnoneornil(state, 3)) {
+                const float *up = luaL_checkvector(state, 3);
+                normal = {up[0], up[1], up[2]};
+            }
+            guarded(state, [&] { mesh.setClothFloor(point, normal); });
             return 0;
         }
 
@@ -937,6 +960,7 @@ namespace york::engine {
             else if (key == "SetHandCurl") lua_pushcfunction(state, meshSetHandCurl, "SetHandCurl");
             else if (key == "EnableCloth") lua_pushcfunction(state, meshEnableCloth, "EnableCloth");
             else if (key == "SetClothSettings") lua_pushcfunction(state, meshSetClothSettings, "SetClothSettings");
+            else if (key == "SetClothFloor") lua_pushcfunction(state, meshSetClothFloor, "SetClothFloor");
             else if (key == "DisableCloth") lua_pushcfunction(state, meshDisableCloth, "DisableCloth");
             else if (key == "ResetCloth") lua_pushcfunction(state, meshResetCloth, "ResetCloth");
             else if (key == "ClothParticles") lua_pushnumber(state, static_cast<double>(mesh->clothParticleCount()));
